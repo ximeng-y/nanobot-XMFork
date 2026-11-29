@@ -29,7 +29,13 @@ export function useSessions(): {
     workspaceScope?: WorkspaceScopePayload | null,
     modelPreset?: string | null,
   ) => Promise<string>;
-  forkChat: (sourceChatId: string, beforeUserIndex: number, title?: string) => Promise<string>;
+  forkChat: (
+    sourceChatId: string,
+    beforeUserIndex: number,
+    title?: string,
+    nodeId?: string,
+    includeTarget?: boolean,
+  ) => Promise<string>;
   deleteChat: (
     key: string,
     options?: { deleteAutomations?: boolean },
@@ -147,13 +153,24 @@ export function useSessions(): {
     sourceChatId: string,
     beforeUserIndex: number,
     title?: string,
+    nodeId?: string,
+    includeTarget?: boolean,
   ): Promise<string> => {
-    const chatId = await client.forkChat(
-      sourceChatId,
-      beforeUserIndex,
-      title,
-      CHAT_CREATE_TIMEOUT_MS,
-    );
+    const chatId = nodeId
+      ? await client.forkChat(
+          sourceChatId,
+          beforeUserIndex,
+          title,
+          CHAT_CREATE_TIMEOUT_MS,
+          nodeId,
+          includeTarget,
+        )
+      : await client.forkChat(
+          sourceChatId,
+          beforeUserIndex,
+          title,
+          CHAT_CREATE_TIMEOUT_MS,
+        );
     const key = `websocket:${chatId}`;
     optimisticKeysRef.current.add(key);
     setSessions((prev) => [

@@ -10,6 +10,7 @@ import {
 } from "@/components/thread/AgentActivityCluster";
 import { sameHistoryRowIdentity, type HistoryRowIdentity, type HistoryRowSource } from "@/components/thread/history-row-identity";
 import { AssistantSelectionAction } from "@/components/thread/AssistantSelectionAction";
+import { MessageVersionActions } from "@/components/thread/MessageVersionActions";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -45,7 +46,11 @@ interface ThreadMessagesProps {
   traceDetailScope?: string | null;
   onLoadTraceDetails?: (refs: string[]) => void | Promise<void>;
   onOpenFilePreview?: (path: string) => void;
-  onForkFromMessage?: (beforeUserIndex: number) => void;
+  onEditMessage?: (message: UIMessage) => void;
+  onRetryMessage?: (message: UIMessage) => void;
+  onSelectMessageVersion?: (message: UIMessage, nodeId: string) => void;
+  onForkFromMessage?: (beforeUserIndex: number, nodeId?: string, includeTarget?: boolean) => void;
+  messageOperationsDisabled?: boolean;
   onQuoteSelection?: (text: string) => void;
   onActivityToggle?: () => void;
 }
@@ -59,10 +64,12 @@ export function buildDisplayUnits(messages: UIMessage[]): DisplayUnit[] {
 export function assistantForkFlags(units: DisplayUnit[]): boolean[] {
   const flags = new Array<boolean>(units.length).fill(true);
   let hasLaterUnitBeforeUser = false;
+  const seenAnswerNodes = new Set<string>();
   for (let i = units.length - 1; i >= 0; i -= 1) {
     const unit = units[i];
     if (unit.type === "message" && unit.message.role === "user") {
       hasLaterUnitBeforeUser = false;
+      seenAnswerNodes.clear();
       continue;
     }
     if (
@@ -76,6 +83,21 @@ export function assistantForkFlags(units: DisplayUnit[]): boolean[] {
       continue;
     }
     if (unit.type === "message" && unit.message.role === "assistant") {
+      if (unit.message.nodeId) {
+        const isAnswer = unit.message.kind !== "reasoning"
+          && unit.message.kind !== "progress"
+          && unit.message.kind !== "tool_hint"
+          && unit.message.kind !== "compaction"
+          && unit.message.content.trim().length > 0;
+        if (isAnswer && !seenAnswerNodes.has(unit.message.nodeId)) {
+          flags[i] = true;
+          seenAnswerNodes.add(unit.message.nodeId);
+        } else {
+          flags[i] = false;
+        }
+        hasLaterUnitBeforeUser = true;
+        continue;
+      }
       flags[i] = !hasLaterUnitBeforeUser;
     }
     hasLaterUnitBeforeUser = true;
@@ -104,7 +126,11 @@ export function ThreadMessages({
   traceDetailScope = null,
   onLoadTraceDetails,
   onOpenFilePreview,
+  onEditMessage,
+  onRetryMessage,
+  onSelectMessageVersion,
   onForkFromMessage,
+  messageOperationsDisabled = false,
   onQuoteSelection,
   onActivityToggle,
 }: ThreadMessagesProps) {
@@ -235,6 +261,14 @@ export function ThreadMessages({
           unit.type === "message" && unit.message.role === "assistant" && forkFlags[index]
             ? nextUserIndex
             : undefined;
+        const versionForkIndex = unit.type === "message" && unit.message.nodeId
+          ? unit.message.role === "user"
+            ? nextUserIndex
+            : unit.message.role === "assistant" && forkFlags[index]
+              ? nextUserIndex
+              : undefined
+          : undefined;
+        const showMessageOperations = versionForkIndex !== undefined;
         const unitTurnStreaming = unit.type === "activity"
           ? liveActivityClusterIndices.has(index)
           : isStreaming && (
@@ -285,6 +319,8 @@ export function ThreadMessages({
                 : null
             }
             forkIndex={forkIndex}
+            versionForkIndex={versionForkIndex}
+            showMessageOperations={showMessageOperations}
             showForkBoundary={index === forkBoundaryAfterUnitIndex}
             forkBoundaryLabel={t("thread.forkedFromHistory")}
             temporary={temporary}
@@ -294,7 +330,11 @@ export function ThreadMessages({
             traceDetailScope={traceDetailScope}
             onLoadTraceDetails={onLoadTraceDetails}
             onOpenFilePreview={onOpenFilePreview}
+            onEditMessage={onEditMessage}
+            onRetryMessage={onRetryMessage}
+            onSelectMessageVersion={onSelectMessageVersion}
             onForkFromMessage={onForkFromMessage}
+            messageOperationsDisabled={messageOperationsDisabled}
             onActivityExpandedChange={setActivityExpanded}
             onContextBlockActiveChange={setContextBlockPointed}
             onContextBlockFocusChange={setContextBlockFocused}
@@ -392,6 +432,8 @@ interface ThreadDisplayUnitProps {
   runStartedAtMs?: number;
   retryStatus: RetryStatus | null;
   forkIndex?: number;
+  versionForkIndex?: number;
+  showMessageOperations: boolean;
   showForkBoundary: boolean;
   forkBoundaryLabel: string;
   temporary: boolean;
@@ -401,7 +443,11 @@ interface ThreadDisplayUnitProps {
   traceDetailScope: string | null;
   onLoadTraceDetails?: (refs: string[]) => void | Promise<void>;
   onOpenFilePreview?: (path: string) => void;
-  onForkFromMessage?: (beforeUserIndex: number) => void;
+  onEditMessage?: (message: UIMessage) => void;
+  onRetryMessage?: (message: UIMessage) => void;
+  onSelectMessageVersion?: (message: UIMessage, nodeId: string) => void;
+  onForkFromMessage?: (beforeUserIndex: number, nodeId?: string, includeTarget?: boolean) => void;
+  messageOperationsDisabled: boolean;
   onActivityExpandedChange: (key: string, expanded: boolean) => void;
   onContextBlockActiveChange: (key: string | null) => void;
   onContextBlockFocusChange: (key: string | null) => void;
@@ -596,6 +642,8 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
   runStartedAtMs,
   retryStatus,
   forkIndex,
+  versionForkIndex,
+  showMessageOperations,
   showForkBoundary,
   forkBoundaryLabel,
   temporary,
@@ -605,7 +653,11 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
   traceDetailScope,
   onLoadTraceDetails,
   onOpenFilePreview,
+  onEditMessage,
+  onRetryMessage,
+  onSelectMessageVersion,
   onForkFromMessage,
+  messageOperationsDisabled,
   onActivityExpandedChange,
   onContextBlockActiveChange,
   onContextBlockFocusChange,
@@ -641,8 +693,19 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
     return () => observer.disconnect();
   }, [deferOffscreenRender, interacted]);
   const onForkFromHere = useCallback(() => {
-    if (forkIndex !== undefined) onForkFromMessage?.(forkIndex);
-  }, [forkIndex, onForkFromMessage]);
+    if (forkIndex === undefined) return;
+    if (unit.type === "message" && unit.message.nodeId) {
+      onForkFromMessage?.(forkIndex, unit.message.nodeId, true);
+    } else {
+      onForkFromMessage?.(forkIndex);
+    }
+  }, [forkIndex, onForkFromMessage, unit]);
+  const onVersionForkFromHere = useCallback(() => {
+    if (versionForkIndex === undefined || unit.type !== "message" || !unit.message.nodeId) {
+      return;
+    }
+    onForkFromMessage?.(versionForkIndex, unit.message.nodeId, true);
+  }, [onForkFromMessage, unit, versionForkIndex]);
   const onBlockActivityExpandedChange = useCallback((expanded: boolean) => {
     if (contextBlockKey !== undefined) {
       onActivityExpandedChange(contextBlockKey, expanded);
@@ -781,6 +844,18 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
               onOpenFilePreview={onOpenFilePreview}
               contextMenu={unit.message.role === "user" && !mobileActions ? blockMenu : undefined}
             />
+            {showMessageOperations ? (
+              <MessageVersionActions
+                message={unit.message}
+                disabled={messageOperationsDisabled}
+                onEdit={onEditMessage ? () => onEditMessage(unit.message) : undefined}
+                onRetry={onRetryMessage ? () => onRetryMessage(unit.message) : undefined}
+                onSelectVersion={onSelectMessageVersion
+                  ? (nodeId) => onSelectMessageVersion(unit.message, nodeId)
+                  : undefined}
+                onFork={onForkFromMessage ? onVersionForkFromHere : undefined}
+              />
+            ) : null}
             {mobileActions ? blockMenu : null}
             {unit.message.role === "assistant"
             && unit.message.kind !== "compaction"
@@ -822,6 +897,8 @@ function threadDisplayUnitPropsEqual(
     && previous.runStartedAtMs === next.runStartedAtMs
     && previous.retryStatus === next.retryStatus
     && previous.forkIndex === next.forkIndex
+    && previous.versionForkIndex === next.versionForkIndex
+    && previous.showMessageOperations === next.showMessageOperations
     && previous.showForkBoundary === next.showForkBoundary
     && previous.forkBoundaryLabel === next.forkBoundaryLabel
     && previous.temporary === next.temporary
@@ -831,7 +908,11 @@ function threadDisplayUnitPropsEqual(
     && previous.traceDetailScope === next.traceDetailScope
     && previous.onLoadTraceDetails === next.onLoadTraceDetails
     && previous.onOpenFilePreview === next.onOpenFilePreview
+    && previous.onEditMessage === next.onEditMessage
+    && previous.onRetryMessage === next.onRetryMessage
+    && previous.onSelectMessageVersion === next.onSelectMessageVersion
     && previous.onForkFromMessage === next.onForkFromMessage
+    && previous.messageOperationsDisabled === next.messageOperationsDisabled
     && previous.onActivityExpandedChange === next.onActivityExpandedChange
     && previous.onContextBlockActiveChange === next.onContextBlockActiveChange
     && previous.onContextBlockFocusChange === next.onContextBlockFocusChange

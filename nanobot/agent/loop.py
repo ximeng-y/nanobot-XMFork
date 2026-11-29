@@ -85,6 +85,12 @@ from nanobot.security.workspace_access import (
 )
 from nanobot.session import turn_continuation
 from nanobot.session.automation_turns import automation_history_overrides
+from nanobot.session.conversation import (
+    CONVERSATION_OPERATION_META,
+    CONVERSATION_REPLAY_NODE_META,
+    CONVERSATION_REQUEST_DESCRIPTOR_META,
+    sanitize_request_descriptor,
+)
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.image_attachments import persist_user_image_blocks
 from nanobot.session.manager import SESSION_CACHE_MAX_SIZE, Session, SessionManager, SessionPolicy
@@ -107,6 +113,7 @@ from nanobot.session.recovery import (
 from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.session.state import SessionOperationQueueFullError
 from nanobot.session.summary import (
+    SUMMARY_CONTINUATION_TEXT,
     SessionSummary,
     SessionSummaryCheckpoint,
 )
@@ -595,6 +602,58 @@ class AgentLoop:
             else selection.overrides
         )
         return self.runtime_resolver.apply_model_options(runtime, options)
+
+    async def runtime_for_descriptor(
+        self,
+        session: Session,
+        descriptor: Mapping[str, Any],
+    ) -> LLMRuntime:
+        """Restore a saved non-secret request selection without changing defaults."""
+        preset = descriptor.get("preset")
+        runtime = (
+            self._resolve_session_runtime(session, str(preset), recover_removed=False)
+            if isinstance(preset, str) and preset
+            else self.llm_runtime()
+        )
+        model = descriptor.get("model")
+        if isinstance(model, str) and model and model != runtime.model:
+            runtime = dataclasses.replace(runtime, model=model)
+        provider = descriptor.get("provider")
+        if (
+            isinstance(provider, str)
+            and provider
+            and provider != getattr(runtime.provider, "provider_name", None)
+        ):
+            raise ValueError(
+                "the configured model connection no longer matches this message"
+            )
+        options = descriptor.get("model_options")
+        if isinstance(options, Mapping):
+            runtime = self.runtime_resolver.apply_model_options(
+                runtime,
+                ModelOptions.parse(options),
+            )
+        generation = descriptor.get("generation")
+        if isinstance(generation, Mapping):
+            temperature = generation.get("temperature")
+            max_tokens = generation.get("max_tokens")
+            reasoning_effort = generation.get("reasoning_effort")
+            runtime = runtime.with_generation_overrides(
+                temperature=float(temperature) if isinstance(temperature, (int, float)) else None,
+                max_tokens=int(max_tokens) if isinstance(max_tokens, int) else None,
+                reasoning_effort=(
+                    str(reasoning_effort)
+                    if isinstance(reasoning_effort, str)
+                    else None
+                ),
+            )
+        context_window = descriptor.get("context_window")
+        if isinstance(context_window, int) and context_window > 0:
+            runtime = dataclasses.replace(
+                runtime,
+                context_window_tokens=context_window,
+            )
+        return runtime
 
     async def set_session_model_preset(
         self,
@@ -1328,6 +1387,11 @@ class AgentLoop:
                     session_key=consolidation_session_key,
                     tools=effective_tools.get_definitions(),
                     persist=session is not None and not ephemeral,
+                    source_ids_resolver=(
+                        session.conversation.source_ids_for_messages
+                        if session is not None and session.conversation is not None
+                        else None
+                    ),
                 ),
                 consolidate_provider_compaction=partial(
                     self.consolidator.summarize_provider_compaction,
@@ -1335,6 +1399,11 @@ class AgentLoop:
                     session_key=consolidation_session_key,
                     tools=effective_tools.get_definitions(),
                     persist=session is not None and not ephemeral,
+                    source_ids_resolver=(
+                        session.conversation.source_ids_for_messages
+                        if session is not None and session.conversation is not None
+                        else None
+                    ),
                 ),
                 injection_callback=pending_inputs.drain if pending_inputs is not None else None,
                 terminal_injection_callback=(
@@ -2169,11 +2238,18 @@ class AgentLoop:
     async def _build_turn(self, ctx: TurnContext) -> None:
         session = ctx.require_session()
         runtime = ctx.runtime
-        if runtime is None:
+        request_descriptor = ctx.msg.metadata.get(CONVERSATION_REQUEST_DESCRIPTOR_META)
+        if (
+            ctx.kind is TurnKind.USER
+            and isinstance(request_descriptor, Mapping)
+            and request_descriptor
+        ):
+            runtime = await self.runtime_for_descriptor(session, request_descriptor)
+        elif runtime is None:
             runtime = await self.runtime_for_session(
                 session, input_metadata=ctx.msg.metadata if ctx.kind is TurnKind.USER else None,
             )
-            ctx.runtime = runtime
+        ctx.runtime = runtime
         if ctx.session_key.startswith("dream:"):
             logger.info(
                 "Dream run using model={} (preset={})",
@@ -2184,10 +2260,41 @@ class AgentLoop:
             await ctx.on_runtime_admitted(runtime)
         is_subagent = ctx.kind is TurnKind.SYSTEM and ctx.msg.sender_id == "subagent"
 
+        is_branch_replay = CONVERSATION_OPERATION_META in ctx.msg.metadata
+        replay_node = ctx.msg.metadata.get(CONVERSATION_REPLAY_NODE_META)
+        history_provider = session.get_history
+        if is_branch_replay and session.conversation is not None:
+            path_records = []
+            checkpoint = None
+            if isinstance(replay_node, str) and replay_node:
+                path_records = session.conversation.project_records(replay_node)
+                checkpoint = session.conversation.summary_for_path(replay_node)
+            last_archived = 0
+            if checkpoint is not None:
+                marker = {
+                    "role": "user",
+                    "content": SUMMARY_CONTINUATION_TEXT,
+                    HIDDEN_HISTORY_META: True,
+                }
+                insertion = len(checkpoint.covered_record_ids)
+                path_records.insert(insertion, marker)
+                last_archived = insertion
+            history_session = dataclasses.replace(
+                session,
+                messages=path_records,
+                last_consolidated=last_archived,
+                conversation=None,
+            )
+            history_provider = history_session.get_history
         ctx.history = await self.runner.prepare_prompt(
-            session.get_history, extend_to_user=is_subagent,
+            history_provider, extend_to_user=is_subagent,
         )
-        stored_state = session.provider_state
+        stored_state = None if is_branch_replay else session.provider_state
+        if is_branch_replay:
+            # A branch replay starts a fresh provider conversation.  The old
+            # opaque continuation describes a different path and must not be
+            # sent to the model.
+            session.provider_state = None
         subagent_followup_persisted = False
         if is_subagent:
             # Keep the durable internal delivery as an assistant record, but
@@ -2210,6 +2317,29 @@ class AgentLoop:
         await ctx.delivery.runtime_admitted(runtime)
 
         ctx.request_context = await self._request_context_for_turn(ctx)
+        if ctx.kind is TurnKind.USER and ctx.commit_session:
+            descriptor: dict[str, Any] = {
+                "provider": getattr(runtime.provider, "provider_name", None),
+                "model": runtime.model,
+                "preset": runtime.model_preset,
+                "model_options": runtime.model_options.to_dict(),
+                "generation": dataclasses.asdict(runtime.generation),
+                "context_window": runtime.context_window_tokens,
+                "channel": ctx.delivery.route.channel,
+                "entry_point": ctx.msg.metadata.get("entry_point"),
+                "intent": ctx.msg.metadata.get("intent"),
+                "quoted_context": ctx.msg.metadata.get("quoted_context"),
+                "cli_apps": ctx.msg.metadata.get("cli_apps"),
+                "mcp_presets": ctx.msg.metadata.get("mcp_presets"),
+                "session_mentions": ctx.msg.metadata.get("session_mentions"),
+                "skills": ctx.msg.metadata.get("skills"),
+            }
+            if isinstance(request_descriptor, Mapping):
+                descriptor = {
+                    **descriptor,
+                    **dict(request_descriptor),
+                }
+            session.pending_request_descriptor = sanitize_request_descriptor(descriptor)
         if ctx.kind is TurnKind.USER:
             ctx.runtime_context_blocks = await self._resolve_runtime_context_for_turn(ctx)
         staged_provider_state = False

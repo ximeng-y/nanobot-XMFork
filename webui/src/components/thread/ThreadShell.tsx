@@ -38,6 +38,7 @@ import { ThreadHeader } from "@/components/thread/ThreadHeader";
 import { GoalIsland } from "@/components/thread/GoalIsland";
 import { ThreadLoadingSkeleton } from "@/components/thread/ThreadLoadingSkeleton";
 import { StreamErrorNotice } from "@/components/thread/StreamErrorNotice";
+import { MessageEditor } from "@/components/thread/MessageEditor";
 import { useToast } from "@/components/ui/toast";
 import { isImageRequestFailure, resolveModelRequestFailureCopy } from "@/lib/model-request-failure";
 import { ThreadViewport, type ThreadViewportHandle } from "@/components/thread/ThreadViewport";
@@ -71,6 +72,7 @@ import type { StreamError } from "@/lib/nanobot-client";
 import { isLocalAttachment } from "../../../../packages/client-events/attachments";
 import type {
   ChatSummary,
+  ConversationAttachmentRef,
   FilePreviewPayload,
   FileReferenceMetadata,
   RoundUsage,
@@ -219,7 +221,9 @@ interface ThreadShellProps {
   ) => Promise<string | null>;
   pendingFirstMessage?: PendingFirstMessage & { id: string; chatId: string } | null;
   onPendingFirstMessageConsumed?: (id: string) => void;
-  onForkChat?: (sourceChatId: string, beforeUserIndex: number) => Promise<string | null>;
+  onForkChat?: (
+    sourceChatId: string, beforeUserIndex: number, nodeId?: string, includeTarget?: boolean,
+  ) => Promise<string | null>;
   onTurnEnd?: () => void;
   theme?: "light" | "dark";
   onToggleTheme?: () => void;
@@ -396,6 +400,15 @@ export function ThreadShell({
   const showToast = useToast();
   const chatId = session?.chatId ?? null;
   const historyKey = temporary ? null : session?.key ?? null;
+  const [messageEditor, setMessageEditor] = useState<{
+    chatId: string;
+    message: UIMessage;
+    nodeId: string;
+    expectedRevision: number;
+    attachmentRefs: ConversationAttachmentRef[];
+  } | null>(null);
+  const [messageOperationChatId, setMessageOperationChatId] = useState<string | null>(null);
+  const activeMessageEditor = messageEditor?.chatId === chatId ? messageEditor : null;
   const [visibleWindow, setVisibleWindow] = useState<{ key: string | null; turnIds: string[]; hasMessages: boolean } | null>(null);
   const reportVisibleMessages = useCallback((messages: UIMessage[]) => {
     // Saved results attach to turns, so only the rendered user turns matter here.
@@ -592,6 +605,12 @@ export function ThreadShell({
     refreshHistory,
     loadOlder,
     loadTraceDetails: loadBodyTraceDetails,
+    conversationPathRevision,
+    conversationPathNodes,
+    selectConversationVersion,
+    editUserMessage,
+    editAssistantMessage,
+    retryAssistantMessage,
     streamError,
     dismissStreamError,
   } = useNanobotStream(
@@ -1192,14 +1211,51 @@ export function ThreadShell({
   }, [previewOpen, headerActive, handleCloseFilePreview]);
 
   const handleForkFromMessage = useCallback(
-    async (beforeUserIndex: number) => {
+    async (beforeUserIndex: number, nodeId?: string, includeTarget?: boolean) => {
       if (!chatId || !onForkChat) return;
-      const forkedChatId = await onForkChat(chatId, beforeUserIndex);
+      const forkedChatId = nodeId
+        ? await onForkChat(chatId, beforeUserIndex, nodeId, includeTarget)
+        : await onForkChat(chatId, beforeUserIndex);
       if (!forkedChatId) return;
       messageCacheRef.current.delete(forkedChatId);
     },
     [chatId, onForkChat],
   );
+
+  const messageOperationsDisabled = !online || !messagesReady || !chatId || isStreaming
+    || conversationPathRevision == null || messageOperationChatId === chatId;
+  const handleEditMessage = useCallback((message: UIMessage) => {
+    if (messageOperationsDisabled || !chatId || conversationPathRevision == null || message.readonly) return;
+    const node = conversationPathNodes?.find(({ node_id }) => node_id === message.nodeId);
+    if (!node || node.readonly) return;
+    setMessageEditor({
+      chatId,
+      message: message.role === "user" ? { ...message, content: node.text } : message,
+      nodeId: node.node_id,
+      expectedRevision: conversationPathRevision,
+      attachmentRefs: node.attachment_refs ?? [],
+    });
+  }, [chatId, conversationPathNodes, conversationPathRevision, messageOperationsDisabled]);
+  const runMessageOperation = useCallback(async (operation: () => Promise<unknown>) => {
+    if (!chatId || messageOperationsDisabled) return;
+    setMessageOperationChatId(chatId);
+    try {
+      await operation();
+    } catch {
+      showToast?.({ message: t("thread.messageOperationFailed"), tone: "error" });
+    } finally {
+      setMessageOperationChatId((current) => current === chatId ? null : current);
+    }
+  }, [chatId, messageOperationsDisabled, showToast, t]);
+  const handleRetryMessage = useCallback((message: UIMessage) => {
+    const { nodeId, canRetry, readonly } = message;
+    if (!nodeId || !canRetry || readonly || conversationPathRevision == null) return;
+    void runMessageOperation(() => retryAssistantMessage({ nodeId, expectedRevision: conversationPathRevision }));
+  }, [conversationPathRevision, retryAssistantMessage, runMessageOperation]);
+  const handleSelectMessageVersion = useCallback((message: UIMessage, nodeId: string) => {
+    if (!message.versionIds?.includes(nodeId) || conversationPathRevision == null) return;
+    void runMessageOperation(() => selectConversationVersion({ nodeId, expectedRevision: conversationPathRevision }));
+  }, [conversationPathRevision, runMessageOperation, selectConversationVersion]);
 
   const composer = (renderContextUsage: ComposerUsageControl | undefined) => (
     <div className={composerVariant === "hero" ? "thread-composer-stack is-hero" : "thread-composer-stack"}>
@@ -1475,12 +1531,37 @@ export function ThreadShell({
             onLoadTraceDetails={messagesReady ? loadTraceDetails : undefined}
             onOpenFilePreview={previewSessionKey ? openFilePreview : undefined}
             onForkFromMessage={onForkChat ? handleForkFromMessage : undefined}
+            onEditMessage={handleEditMessage}
+            onRetryMessage={handleRetryMessage}
+            onSelectMessageVersion={handleSelectMessageVersion}
+            messageOperationsDisabled={messageOperationsDisabled}
             onQuoteSelection={session ? handleQuoteSelection : undefined}
           />
           </ExecSessionCommandsContext.Provider>
           </FileActionsProvider>
         </FilePreviewAvailabilityProvider>
       </div>
+      {activeMessageEditor && (
+        <MessageEditor
+          key={`${activeMessageEditor.chatId}:${activeMessageEditor.nodeId}`}
+          message={activeMessageEditor.message}
+          attachmentRefs={activeMessageEditor.attachmentRefs}
+          busy={messageOperationsDisabled}
+          ingressLimits={ingressLimits}
+          workspaceScope={workspaceScope}
+          onInspectAttachment={inspectAttachment}
+          onTranscribeAudio={transcribeAudio}
+          onClose={() => setMessageEditor((current) => current === activeMessageEditor ? null : current)}
+          onSaveUser={async (content, images, retainedRefs) => {
+            const { nodeId, expectedRevision } = activeMessageEditor;
+            await editUserMessage({ nodeId, expectedRevision, content, retainedRefs, media: images.map(({ media }) => media) });
+          }}
+          onSaveAssistant={async (content) => {
+            const { nodeId, expectedRevision } = activeMessageEditor;
+            await editAssistantMessage({ nodeId, expectedRevision, content });
+          }}
+        />
+      )}
       {headerPortalTarget && headerActive
         ? createPortal(threadHeader, headerPortalTarget)
         : null}

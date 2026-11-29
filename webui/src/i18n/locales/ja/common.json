@@ -1829,6 +1829,22 @@
     "error": "接続エラー"
   },
   "thread": {
+    "messageEdit": "編集",
+    "messageRetry": "回答を再生成",
+    "messageVersion": "{{index}} / {{count}}",
+    "messageVersionPrevious": "前のバージョン",
+    "messageVersionNext": "次のバージョン",
+    "messageReadonly": "圧縮済み · 閲覧またはフォークのみ",
+    "messageFork": "フォーク",
+    "messageEditUserTitle": "メッセージを編集",
+    "messageEditAssistantTitle": "AI の回答を編集",
+    "messageEditUserHint": "送信すると新しいバージョンを作成し、回答を生成します。",
+    "messageEditAssistantHint": "保存すると新しいバージョンを作成します。回答は生成しません。",
+    "messageEditExistingAttachments": "添付済みのファイル",
+    "messageEditRemoveAttachment": "取り除く",
+    "messageEditCancel": "キャンセル",
+    "messageEditSave": "変更を保存",
+    "messageOperationFailed": "メッセージを更新できませんでした。もう一度試すか、会話を再読み込みしてください。",
     "subagents": {
       "stopFailed": "このタスクを停止できませんでした。",
       "stopTask": "{{label}} を停止",

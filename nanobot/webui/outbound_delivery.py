@@ -30,6 +30,7 @@ from nanobot.context_graph import ContextGraph, ContextGraphParts, graph_from_pa
 from nanobot.context_sources import PromptSourcesEvent
 from nanobot.events import ModelRequestEvent
 from nanobot.pairing.events import PairingChanged
+from nanobot.session.conversation import CONVERSATION_NODE_META
 from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY
 from nanobot.session.webui_turns import (
     clear_websocket_turn_if_current,
@@ -495,6 +496,9 @@ class WebUIOutboundDelivery:
         turn_id = msg.metadata.get(WEBUI_TURN_METADATA_KEY)
         if isinstance(turn_id, str) and turn_id:
             payload["turn_id"] = turn_id
+        node_id = msg.metadata.get(CONVERSATION_NODE_META)
+        if isinstance(node_id, str) and node_id:
+            payload["node_id"] = node_id
         if msg.media:
             payload["media"] = msg.media
             urls: list[dict[str, str]] = []

@@ -156,6 +156,27 @@ class WebUITemporaryChats:
         self.register_media(owner, chat_id, paths)
         return True
 
+    def release_media(self, owner: object, chat_id: str, paths: list[str]) -> None:
+        """Release only attachment paths added for one discarded mutation."""
+        if not paths or self._owners.get(chat_id) is not owner:
+            return
+        registered = self._media_paths.get(chat_id)
+        if not registered:
+            return
+        released = [path for path in paths if path in registered]
+        if not released:
+            return
+        registered.difference_update(released)
+        if not registered:
+            self._media_paths.pop(chat_id, None)
+        if self._release_attachment_paths is not None:
+            self._release_attachment_paths([Path(path) for path in released])
+        for raw_path in released:
+            try:
+                Path(raw_path).unlink(missing_ok=True)
+            except OSError:
+                self._logger.warning("failed to remove a temporary WebUI attachment")
+
     def chat_ids_for_owner(self, owner: object) -> tuple[str, ...]:
         return tuple(self._owner_chat_ids.get(owner, ()))
 

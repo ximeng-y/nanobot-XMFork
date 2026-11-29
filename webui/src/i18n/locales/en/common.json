@@ -2011,6 +2011,22 @@
     "error": "Connection error"
   },
   "thread": {
+    "messageEdit": "Edit",
+    "messageRetry": "Retry reply",
+    "messageVersion": "{{index}} of {{count}}",
+    "messageVersionPrevious": "Previous version",
+    "messageVersionNext": "Next version",
+    "messageReadonly": "Compacted · view or fork only",
+    "messageFork": "Fork",
+    "messageEditUserTitle": "Edit your message",
+    "messageEditAssistantTitle": "Edit AI reply",
+    "messageEditUserHint": "Sending creates a new version and generates a new reply.",
+    "messageEditAssistantHint": "Saving creates a new version without generating a reply.",
+    "messageEditExistingAttachments": "Existing attachments",
+    "messageEditRemoveAttachment": "Remove",
+    "messageEditCancel": "Cancel",
+    "messageEditSave": "Save changes",
+    "messageOperationFailed": "Could not update this message. Try again or refresh the conversation.",
     "subagents": {
       "stopFailed": "Could not stop this task.",
       "stopTask": "Stop {{label}}",

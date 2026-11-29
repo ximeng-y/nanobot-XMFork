@@ -2011,6 +2011,22 @@
     "error": "连接出错"
   },
   "thread": {
+    "messageEdit": "编辑",
+    "messageRetry": "重试回复",
+    "messageVersion": "{{index}} / {{count}}",
+    "messageVersionPrevious": "上一版本",
+    "messageVersionNext": "下一版本",
+    "messageReadonly": "已压缩，仅可查看或 Fork",
+    "messageFork": "Fork",
+    "messageEditUserTitle": "编辑用户消息",
+    "messageEditAssistantTitle": "编辑 AI 回复",
+    "messageEditUserHint": "发送后会创建一个新版本，并让 AI 重新回复。",
+    "messageEditAssistantHint": "保存为新版本，不会发起新的 AI 请求。",
+    "messageEditExistingAttachments": "原有附件",
+    "messageEditRemoveAttachment": "移除",
+    "messageEditCancel": "取消",
+    "messageEditSave": "保存修改",
+    "messageOperationFailed": "未能更新这条消息，请重试或刷新对话。",
     "subagents": {
       "stopFailed": "无法停止此任务。",
       "stopTask": "停止 {{label}}",

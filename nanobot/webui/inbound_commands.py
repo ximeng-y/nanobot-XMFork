@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -35,7 +36,17 @@ from nanobot.security.workspace_access import (
     WORKSPACE_SCOPE_METADATA_KEY,
     WorkspaceScopeError,
 )
-from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY
+from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY, HistoryReader
+from nanobot.session.manager import Session
+from nanobot.webui.transcript import build_conversation_thread_response
+from nanobot.session.conversation import (
+    CONVERSATION_NODE_META,
+    CONVERSATION_OPERATION_META,
+    CONVERSATION_REQUEST_DESCRIPTOR_META,
+    CONVERSATION_REPLAY_NODE_META,
+)
+from nanobot.session.sqlite_store import SessionConflictError
+from nanobot.session.turn_continuation import SKIP_USER_PERSIST_META
 from nanobot.session.webui_turns import (
     clear_websocket_turn_if_current,
     clear_websocket_turns,
@@ -48,6 +59,12 @@ from nanobot.utils.helpers import detect_image_mime, safe_filename
 from nanobot.utils.prompt_templates import render_template
 from nanobot.webui.attachments import inspect_local_attachment
 from nanobot.webui.cli_apps_api import normalize_cli_app_mentions
+from nanobot.webui.conversation import (
+    ConversationNodeView,
+    PreparedDispatch,
+    WebUIConversationError,
+    WebUIConversationService,
+)
 from nanobot.webui.file_preview import (
     WebUIFilePreviewError,
     file_preview_availability_payload,
@@ -77,6 +94,12 @@ if TYPE_CHECKING:
 _WEBUI_REQUEST_CACHE_TTL_S = 5 * 60.0
 _WEBUI_REQUEST_CACHE_MAX = 256
 _WEBUI_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_CONVERSATION_ACTIONS = {
+    "conversation.select_version",
+    "conversation.edit_user",
+    "conversation.edit_assistant",
+    "conversation.retry",
+}
 
 
 @dataclass(frozen=True)
@@ -92,6 +115,16 @@ class WebUIRequestOperation:
     payload_digest: bytes
     task: asyncio.Task[WebUIRequestResult]
     completed_at: float | None = None
+
+
+@dataclass(frozen=True)
+class _ConversationAttachments:
+    media_paths: tuple[str, ...]
+    metadata: tuple[dict[str, Any], ...]
+    managed_ids: tuple[str, ...]
+    temporary_owner: object | None = None
+    temporary_chat_id: str | None = None
+    temporary_paths: tuple[str, ...] = ()
 
 
 class WebUICommandTransport(Protocol):
@@ -157,6 +190,10 @@ class WebUICommandRouter:
         self._temporary_chats = gateway.temporary_chats
         self._session_projection = gateway.session_projection
         self._webui_connections = gateway.endpoint.webui_connections
+        self._conversation = WebUIConversationService(
+            gateway.session_manager,
+            gateway.attachments,
+        )
         self._session_access = (
             WebuiSessionAccess(gateway.session_manager)
             if gateway.session_manager is not None
@@ -344,7 +381,7 @@ class WebUICommandRouter:
         """Execute one typed WebUI command."""
         command_type = envelope.get("type")
         if command_type == "webui_request":
-            await self.start_webui_request(connection, envelope)
+            await self.start_webui_request(connection, envelope, client_id=client_id)
             return
         request_id: str | None = None
         if command_type in ("new_chat", "new_temporary_chat", "fork_chat") and "request_id" in envelope:
@@ -634,12 +671,18 @@ class WebUICommandRouter:
         connection: ServerConnection,
         client_id: str,
         envelope: dict[str, Any],
-    ) -> None:
+        *,
+        prepared_dispatch: PreparedDispatch | None = None,
+    ) -> bool:
         chat_id = envelope.get("chat_id")
-        content = envelope.get("content")
+        content = (
+            prepared_dispatch.content
+            if prepared_dispatch is not None
+            else envelope.get("content")
+        )
         if not is_valid_webui_chat_id(chat_id):
             await self._transport.webui_send_event(connection, "error", detail="invalid chat_id")
-            return
+            return False
         raw_turn_id = envelope.get("turn_id")
         turn_id = raw_turn_id if isinstance(raw_turn_id, str) and raw_turn_id else None
         rejection_fields = {
@@ -653,7 +696,7 @@ class WebUICommandRouter:
                 detail="access_denied",
                 **rejection_fields,
             )
-            return
+            return False
         if not isinstance(content, str):
             await self._transport.webui_send_event(
                 connection,
@@ -661,7 +704,7 @@ class WebUICommandRouter:
                 detail="missing content",
                 **rejection_fields,
             )
-            return
+            return False
         message_rejection = self._ingress.validate_text(content)
         if message_rejection is not None:
             await self._transport.webui_send_event(
@@ -671,7 +714,7 @@ class WebUICommandRouter:
                 reason=message_rejection,
                 **rejection_fields,
             )
-            return
+            return False
 
         # A client may retry the same turn after an ACK was lost. Check before
         # resolving already-committed refs; never dispatch that turn twice.
@@ -684,7 +727,7 @@ class WebUICommandRouter:
                 connection, "message_accepted", chat_id=chat_id, turn_id=turn_id,
                 starts_turn=False,
             )
-            return
+            return True
 
         try:
             temporary_policy = self._temporary_chats.message_policy(
@@ -699,30 +742,34 @@ class WebUICommandRouter:
                 detail=exc.detail,
                 **rejection_fields,
             )
-            return
+            return False
 
         raw_media = envelope.get("media", [])
         media_paths: list[str] = []
         upload_owner = self._uploads.owner(connection) if raw_media else ""
         try:
-            references, local_paths, media_names, attachment_order = (
-                self._parse_inbound_attachments(raw_media)
-            )
+            if prepared_dispatch is None:
+                references, local_paths, media_names, attachment_order = (
+                    self._parse_inbound_attachments(raw_media)
+                )
+            else:
+                references, local_paths, media_names, attachment_order = [], [], [], []
         except AttachmentUploadError as exc:
             await self._transport.webui_send_event(
                 connection, "error", detail="attachment_rejected", reason=str(exc),
                 **rejection_fields,
             )
-            return
+            return False
 
         if not content.strip() and not attachment_order:
-            await self._transport.webui_send_event(
-                connection,
-                "error",
-                detail="missing content",
-                **rejection_fields,
-            )
-            return
+            if prepared_dispatch is None or not prepared_dispatch.media:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="missing content",
+                    **rejection_fields,
+                )
+                return False
         self._transport.webui_attach(connection, chat_id)
         if temporary_policy is None:
             await self._outbound.hydrate(chat_id)
@@ -741,7 +788,7 @@ class WebUICommandRouter:
             )
         )
         if scope is None:
-            return
+            return False
 
         # Re-check after awaiting scope resolution in case allowlist access was revoked mid-flight.
         if not self._transport.is_allowed(client_id):
@@ -751,14 +798,31 @@ class WebUICommandRouter:
                 detail="access_denied",
                 **rejection_fields,
             )
-            return
+            return False
 
         metadata: dict[str, Any] = {
             "remote": getattr(connection, "remote_address", None)
         }
+        request_descriptor: dict[str, Any] = {}
         if envelope.get("webui") is True:
             metadata["webui"] = True
             metadata.update(self._transcripts.client_turn_metadata(envelope.get("turn_id")))
+            if prepared_dispatch is not None:
+                request_descriptor = prepared_dispatch.trigger.request_descriptor
+                metadata[CONVERSATION_OPERATION_META] = prepared_dispatch.operation
+                metadata[SKIP_USER_PERSIST_META] = True
+                if prepared_dispatch.replay_node_id is not None:
+                    metadata[CONVERSATION_REPLAY_NODE_META] = prepared_dispatch.replay_node_id
+                if prepared_dispatch.pending_node_id is not None:
+                    metadata[CONVERSATION_NODE_META] = prepared_dispatch.pending_node_id
+                metadata[CONVERSATION_REQUEST_DESCRIPTOR_META] = deepcopy(
+                    request_descriptor
+                )
+            else:
+                if envelope.get("quoted_context") is not None:
+                    metadata["quoted_context"] = deepcopy(envelope["quoted_context"])
+                if isinstance(envelope.get("intent"), str):
+                    metadata["intent"] = envelope["intent"]
         trusted_webui = metadata.get("webui") is True and connection in self._webui_connections
         # The settings Restart button uses the existing silent command protocol.
         # Its routing chat ID is not a new conversation or a workspace update.
@@ -778,24 +842,42 @@ class WebUICommandRouter:
         )
         if is_user_shell:
             metadata[INBOUND_META_USER_SHELL] = True
+        option_envelope = envelope
+        if prepared_dispatch is not None and "model_options" in request_descriptor:
+            option_envelope = {
+                **envelope,
+                "model_options": request_descriptor["model_options"],
+            }
         try:
             options = self._model_options_for_message(
-                envelope, content, trusted_webui=trusted_webui, is_user_shell=is_user_shell,
+                option_envelope,
+                content,
+                trusted_webui=trusted_webui,
+                is_user_shell=is_user_shell,
             )
         except ValueError as exc:
             await self._transport.webui_send_event(
                 connection, "error", detail=str(exc), **rejection_fields,
             )
-            return
+            return False
         if options is not None:
             metadata[INBOUND_META_MODEL_OPTIONS] = options
         dispatch_content = (
             f"{USER_SHELL_COMMAND} {content[1:].lstrip()}" if is_user_shell else content
         )
-        cli_apps = normalize_cli_app_mentions(envelope.get("cli_apps"))
+        raw_cli_apps = (
+            request_descriptor.get("cli_apps")
+            if prepared_dispatch is not None
+            else envelope.get("cli_apps")
+        )
+        cli_apps = normalize_cli_app_mentions(raw_cli_apps)
         if cli_apps:
             metadata["cli_apps"] = cli_apps
-        raw_mcp_presets = envelope.get("mcp_presets")
+        raw_mcp_presets = (
+            request_descriptor.get("mcp_presets")
+            if prepared_dispatch is not None
+            else envelope.get("mcp_presets")
+        )
         mcp_presets = (
             await asyncio.to_thread(
                 normalize_mcp_preset_mentions,
@@ -809,8 +891,13 @@ class WebUICommandRouter:
             metadata["mcp_presets"] = mcp_presets
         session_mentions: list[SessionMention] = []
         if trusted_webui and self._session_access is not None:
+            raw_session_mentions = (
+                request_descriptor.get("session_mentions")
+                if prepared_dispatch is not None
+                else envelope.get("session_mentions")
+            )
             session_mentions = await self._session_access.normalize_mentions(
-                envelope.get("session_mentions"),
+                raw_session_mentions,
                 exclude_session_key=webui_session_key(chat_id),
             )
             if session_mentions:
@@ -823,23 +910,30 @@ class WebUICommandRouter:
         managed_ids: list[str] = []
         registered_upload_paths: set[str] = set()
         try:
-            local = [
-                await asyncio.to_thread(
-                    inspect_local_attachment, path, scope=scope, limits=self._uploads.store.limits,
+            if prepared_dispatch is not None:
+                media_paths = list(prepared_dispatch.media)
+                local = []
+                uploaded = []
+                attachment_order = []
+            else:
+                local = [
+                    await asyncio.to_thread(
+                        inspect_local_attachment, path, scope=scope, limits=self._uploads.store.limits,
+                    )
+                    for path in local_paths
+                ]
+                uploaded = self._uploads.store.inspect(references, owner=upload_owner) if references else []
+                validate_attachment_batch(
+                    [item["mime"] for item in local] + [item.mime for item in uploaded],
+                    limits=self._uploads.store.limits,
                 )
-                for path in local_paths
-            ]
-            uploaded = self._uploads.store.inspect(references, owner=upload_owner) if references else []
-            validate_attachment_batch(
-                [item["mime"] for item in local] + [item.mime for item in uploaded],
-                limits=self._uploads.store.limits,
-            )
-            media_paths = [
-                local[index]["path"] if is_local else str(uploaded[index].path)
-                for is_local, index in attachment_order
-            ]
-            if len(set(media_paths)) != len(media_paths):
-                raise AttachmentUploadError("Duplicate attachment reference")
+            if prepared_dispatch is None:
+                media_paths = [
+                    local[index]["path"] if is_local else str(uploaded[index].path)
+                    for is_local, index in attachment_order
+                ]
+                if len(set(media_paths)) != len(media_paths):
+                    raise AttachmentUploadError("Duplicate attachment reference")
             if references:
                 committed_uploads = self._uploads.store.commit_managed(
                     references, owner=upload_owner,
@@ -903,7 +997,7 @@ class WebUICommandRouter:
                 connection, "error", detail="attachment_rejected", reason=str(exc),
                 **rejection_fields,
             )
-            return
+            return False
         self._attachments.protect_borrowed_sources([Path(item["path"]) for item in local])
         if local:
             metadata[INBOUND_META_LOCAL_MEDIA] = [item["path"] for item in local]
@@ -911,7 +1005,11 @@ class WebUICommandRouter:
             self._temporary_chats.register_media(connection, chat_id, [str(item.path) for item in uploaded])
         is_webui = metadata.get("webui") is True
         queued_owner = None
-        if is_webui and not is_user_shell and builtin_command_starts_agent_turn(content):
+        if (
+            is_webui
+            and not is_user_shell
+            and (builtin_command_starts_agent_turn(content) or prepared_dispatch is not None)
+        ):
             queued_owner = register_queued_websocket_turn_if_idle(chat_id, turn_id)
             if queued_owner is not None:
                 metadata[WEBSOCKET_TURN_OWNER_METADATA_KEY] = queued_owner
@@ -942,11 +1040,16 @@ class WebUICommandRouter:
                     turn_id=turn_id,
                 )
                 if admission is None:
-                    return
+                    return False
                 session_generation, session_created = admission
             if session_generation is not None:
                 metadata[HISTORY_GENERATION_METADATA_KEY] = session_generation
-            if is_webui and not restart_control and temporary_policy is None:
+            if (
+                is_webui
+                and not restart_control
+                and temporary_policy is None
+                and prepared_dispatch is None
+            ):
                 await self._transcripts.append_user_message(
                     chat_id,
                     content,
@@ -957,11 +1060,25 @@ class WebUICommandRouter:
                     session_mentions=session_mentions or None,
                 )
             if trusted_webui:
+                context_envelope = envelope
+                if prepared_dispatch is not None:
+                    context_envelope = {
+                        **envelope,
+                        **{
+                            key: request_descriptor[key]
+                            for key in ("intent", "quoted_context")
+                            if key in request_descriptor
+                        },
+                    }
                 context_blocks = self._message_context_blocks(
-                    envelope, session_mentions, is_user_shell=is_user_shell,
+                    context_envelope, session_mentions, is_user_shell=is_user_shell,
                 )
                 if context_blocks:
                     metadata[RUNTIME_CONTEXT_INPUT_META] = context_blocks
+            if prepared_dispatch is not None and isinstance(
+                request_descriptor.get("skills"), list
+            ):
+                metadata["skills"] = deepcopy(request_descriptor["skills"])
             await self._transport.webui_dispatch_message(
                 sender_id=client_id,
                 chat_id=chat_id,
@@ -997,7 +1114,7 @@ class WebUICommandRouter:
         for attachment, name in zip(media, media_names, strict=False):
             if name:
                 attachment["name"] = name
-        if is_webui and not restart_control:
+        if is_webui and not restart_control and prepared_dispatch is None:
             if session_created:
                 await self._outbound.session_updated(chat_id, scope="metadata")
             await self.broadcast_user_message(
@@ -1033,11 +1150,461 @@ class WebUICommandRouter:
                     else {}
                 ),
             )
+        return True
+
+    async def _prepare_conversation_attachments(
+        self,
+        connection: ServerConnection,
+        chat_id: str,
+        raw_media: object,
+    ) -> _ConversationAttachments:
+        """Resolve edit attachments without re-uploading files already in the session."""
+        if raw_media is None:
+            return _ConversationAttachments((), (), ())
+        try:
+            references, local_paths, _, attachment_order = (
+                self._parse_inbound_attachments(raw_media)
+            )
+        except AttachmentUploadError as exc:
+            raise WebUIConversationError(400, str(exc)) from exc
+        if not references and not local_paths:
+            return _ConversationAttachments((), (), ())
+
+        temporary_policy = None
+        try:
+            temporary_policy = self._temporary_chats.message_policy(
+                connection,
+                chat_id,
+                "",
+            )
+        except TemporaryChatError as exc:
+            raise WebUIConversationError(
+                getattr(exc, "status", 403),
+                str(exc),
+            ) from exc
+        if temporary_policy is None:
+            try:
+                scope = await self._workspaces.scope_for_message(
+                    {},
+                    chat_id=chat_id,
+                    chat_running=False,
+                    can_change_project=self.workspace_project_selection_available(connection),
+                )
+            except WorkspaceScopeError as exc:
+                raise WebUIConversationError(
+                    getattr(exc, "status", 403),
+                    str(exc),
+                ) from exc
+        else:
+            scope = temporary_policy.workspace_scope
+
+        upload_owner = self._uploads.owner(connection) if references else ""
+        committed = []
+        managed_ids: list[str] = []
+        metadata: list[dict[str, Any]] = []
+        temporary_registered_paths: tuple[str, ...] = ()
+        try:
+            local = [
+                await asyncio.to_thread(
+                    inspect_local_attachment,
+                    path,
+                    scope=scope,
+                    limits=self._uploads.store.limits,
+                )
+                for path in local_paths
+            ]
+            uploaded = (
+                self._uploads.store.inspect(references, owner=upload_owner)
+                if references
+                else []
+            )
+            validate_attachment_batch(
+                [item["mime"] for item in local]
+                + [item.mime for item in uploaded],
+                limits=self._uploads.store.limits,
+            )
+            media_paths = [
+                local[index]["path"] if is_local else str(uploaded[index].path)
+                for is_local, index in attachment_order
+            ]
+            if len(set(media_paths)) != len(media_paths):
+                raise AttachmentUploadError("Duplicate attachment reference")
+            if references:
+                committed = self._uploads.store.commit_managed(
+                    references,
+                    owner=upload_owner,
+                )
+            session_key = webui_session_key(chat_id)
+            if temporary_policy is not None:
+                temporary_registered_paths = tuple(
+                    str(entry.path) for entry in committed
+                )
+                self._temporary_chats.register_media(
+                    connection,
+                    chat_id,
+                    list(temporary_registered_paths),
+                )
+                for entry in committed:
+                    if entry.managed_reservation is not None:
+                        entry.managed_reservation.release()
+                    if entry.snapshot_reservation is not None:
+                        entry.snapshot_reservation.release()
+            else:
+                for entry in committed:
+                    record = self._attachments.register_upload(
+                        entry.path,
+                        name=entry.path.name,
+                        mime=entry.mime,
+                        session_key=session_key,
+                        reservation=entry.managed_reservation,
+                    )
+                    managed_ids.append(record.id)
+                    metadata.append({
+                        "managed_id": record.id,
+                        "name": record.name,
+                        "kind": record.kind,
+                    })
+                    if entry.mime.startswith("image/"):
+                        snapshot = self._attachments.ensure_image_snapshot(
+                            entry.path,
+                            None,
+                            session_key=session_key,
+                            source_attachment_id=record.id,
+                            reservation=entry.snapshot_reservation,
+                        )
+                        managed_ids.append(snapshot.id)
+            self._attachments.protect_borrowed_sources(
+                [Path(item["path"]) for item in local]
+            )
+            return _ConversationAttachments(
+                tuple(media_paths),
+                tuple(metadata),
+                tuple(managed_ids),
+                (
+                    connection
+                    if temporary_policy is not None and temporary_registered_paths
+                    else None
+                ),
+                (
+                    chat_id
+                    if temporary_policy is not None and temporary_registered_paths
+                    else None
+                ),
+                temporary_registered_paths,
+            )
+        except (ValueError, OSError, WebUIFilePreviewError) as exc:
+            if temporary_registered_paths:
+                self._temporary_chats.release_media(
+                    connection,
+                    chat_id,
+                    list(temporary_registered_paths),
+                )
+            for entry in committed:
+                if entry.managed_reservation is not None:
+                    entry.managed_reservation.release()
+                if entry.snapshot_reservation is not None:
+                    entry.snapshot_reservation.release()
+                entry.path.unlink(missing_ok=True)
+            if managed_ids:
+                await asyncio.to_thread(self._attachments.delete, managed_ids)
+            raise WebUIConversationError(400, str(exc)) from exc
+
+    async def _release_conversation_attachments(
+        self,
+        attachments: _ConversationAttachments,
+    ) -> None:
+        if attachments.managed_ids:
+            await asyncio.to_thread(
+                self._attachments.delete,
+                list(attachments.managed_ids),
+            )
+        if (
+            attachments.temporary_owner is not None
+            and attachments.temporary_chat_id is not None
+            and attachments.temporary_paths
+        ):
+            await asyncio.to_thread(
+                self._temporary_chats.release_media,
+                attachments.temporary_owner,
+                attachments.temporary_chat_id,
+                list(attachments.temporary_paths),
+            )
+
+    async def _broadcast_conversation_path(
+        self,
+        chat_id: str,
+        session: Session,
+        node: ConversationNodeView | None,
+        path: tuple[ConversationNodeView, ...],
+    ) -> dict[str, Any]:
+        self._outbound.discard(chat_id)
+        thread = None
+        conversation = session.conversation
+        if conversation is not None:
+            scope = await self._workspaces.async_scope_for_session_key(session.key)
+            raw_generation = session.metadata.get(HISTORY_GENERATION_METADATA_KEY)
+            history_generation = raw_generation if isinstance(raw_generation, str) else None
+            active_turn_started_at, active_turn_id = (
+                latest_live_websocket_turn(chat_id) or (None, None)
+            )
+            def project(history: HistoryReader | None) -> dict[str, Any] | None:
+                return build_conversation_thread_response(
+                    session_key=session.key,
+                    conversation=conversation,
+                    history=history,
+                    include_model_requests=True,
+                    paginate=session.policy.persist,
+                    augment_user_media=lambda paths, local: self._media.augment_transcript_user_media(
+                        paths,
+                        local,
+                        session_key=session.key,
+                    ),
+                    augment_assistant_media=lambda paths: self._media.augment_transcript_media(
+                        paths,
+                        session_key=session.key,
+                    ),
+                    augment_assistant_text=lambda text: self._media.augment_transcript_assistant_text(
+                        text,
+                        workspace_path=scope.project_path,
+                        session_key=session.key,
+                    ),
+                    attachment_refs_for_node=lambda _tree, node: self._conversation.attachment_refs(
+                        session, node
+                    ),
+                    active_turn_started_at=active_turn_started_at,
+                    active_turn_id=active_turn_id,
+                    path_revision=session.revision,
+                    history_generation=history_generation,
+                )
+
+            thread = (
+                await self._conversation.state.project_history(session.key, project)
+                if session.policy.persist else project(None)
+            )
+        payload = {
+            "path_revision": session.revision,
+            "active_leaf_id": (
+                session.conversation.active_leaf_id
+                if session.conversation is not None
+                else None
+            ),
+            "path": [self._conversation_node_payload(item) for item in path],
+            **(
+                {"node": self._conversation_node_payload(node)}
+                if node is not None
+                else {}
+            ),
+            "thread": thread,
+        }
+        for connection in self._transport.webui_subscribers(chat_id):
+            await self._transport.webui_send_event(
+                connection,
+                "conversation_path_updated",
+                chat_id=chat_id,
+                **payload,
+            )
+        return payload
+
+    async def publish_temporary_conversation_path(self, chat_id: str) -> None:
+        sessions = self._conversation.sessions
+        if sessions is None or self._temporary_chats.should_persist_transcript(chat_id):
+            return
+        recipients = tuple(
+            connection for connection in self._transport.webui_subscribers(chat_id)
+            if self._temporary_chats.owns(connection, chat_id)
+        )
+        if not recipients:
+            return
+        session = sessions.state.peek(webui_session_key(chat_id))
+        if session is None or session.conversation is None:
+            return
+        path = [
+            self._conversation_node_payload(node)
+            for node in self._conversation.path_views(session)
+        ]
+        for connection in recipients:
+            await self._transport.webui_send_event(
+                connection,
+                "conversation_path_updated",
+                chat_id=chat_id,
+                path_revision=session.revision,
+                active_leaf_id=session.conversation.active_leaf_id,
+                path=path,
+                thread=None,
+            )
+
+    @staticmethod
+    def _conversation_node_payload(
+        node: ConversationNodeView,
+    ) -> dict[str, Any]:
+        return {
+            "node_id": node.node_id,
+            "role": node.role,
+            "text": node.text,
+            "version_group_id": node.version_group_id,
+            "version_index": node.version_index,
+            "version_count": node.version_count,
+            "version_ids": list(node.version_ids),
+            "readonly": node.readonly,
+            "can_retry": node.can_retry,
+            "trigger_input_id": node.trigger_input_id,
+            "turn_id": node.turn_id,
+            "attachment_refs": [dict(item) for item in node.attachment_refs],
+        }
+
+    async def _execute_conversation_request(
+        self,
+        connection: ServerConnection,
+        action: str,
+        payload: dict[str, Any],
+        *,
+        client_id: str,
+    ) -> WebUIRequestResult:
+        chat_id = payload.get("chat_id")
+        node_id = payload.get("node_id")
+        if not is_valid_webui_chat_id(chat_id):
+            return WebUIRequestResult(status=400, message="invalid chat_id")
+        if not isinstance(node_id, str) or not node_id:
+            return WebUIRequestResult(status=400, message="invalid node_id")
+        if chat_id not in self._transport.webui_connection_chats(connection):
+            return WebUIRequestResult(status=403, message="chat is not attached")
+        if latest_live_websocket_turn(chat_id) is not None:
+            return WebUIRequestResult(
+                status=409,
+                message="message version operations are unavailable while the agent is running",
+            )
+        raw_revision = payload.get("expected_revision")
+        if not isinstance(raw_revision, int) or isinstance(raw_revision, bool) or raw_revision < 0:
+            return WebUIRequestResult(status=400, message="invalid expected_revision")
+        try:
+            if action == "conversation.select_version":
+                changed, node, path = await self._conversation.select_version(
+                    chat_id,
+                    node_id,
+                    expected_revision=raw_revision,
+                )
+                path_update = await self._broadcast_conversation_path(
+                    chat_id,
+                    changed,
+                    node,
+                    path,
+                )
+                return WebUIRequestResult(result={
+                    "action": action,
+                    **path_update,
+                })
+            if action == "conversation.edit_assistant":
+                content = payload.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    return WebUIRequestResult(status=400, message="missing content")
+                changed, node, path = await self._conversation.save_assistant_edit(
+                    chat_id,
+                    node_id,
+                    content=content,
+                    expected_revision=raw_revision,
+                )
+                path_update = await self._broadcast_conversation_path(
+                    chat_id,
+                    changed,
+                    node,
+                    path,
+                )
+                return WebUIRequestResult(result={
+                    "action": action,
+                    **path_update,
+                })
+
+            content = payload.get("content")
+            if action == "conversation.edit_user":
+                if not isinstance(content, str):
+                    return WebUIRequestResult(status=400, message="missing content")
+                retained = payload.get("retained_refs", [])
+                if not isinstance(retained, list) or not all(
+                    isinstance(item, str) for item in retained
+                ):
+                    return WebUIRequestResult(status=400, message="invalid retained_refs")
+                batch = await self._prepare_conversation_attachments(
+                    connection,
+                    chat_id,
+                    payload.get("media"),
+                )
+            else:
+                batch = _ConversationAttachments((), (), ())
+
+            turn_id = payload.get("turn_id")
+            if not isinstance(turn_id, str) or not _WEBUI_REQUEST_ID_RE.fullmatch(turn_id):
+                turn_id = uuid.uuid4().hex
+            try:
+                if action == "conversation.edit_user":
+                    prepared = await self._conversation.prepare_user_edit(
+                        chat_id,
+                        node_id,
+                        content=content,
+                        media_paths=batch.media_paths,
+                        retained_refs=retained,
+                        attachment_metadata=batch.metadata,
+                        expected_revision=raw_revision,
+                        turn_id=turn_id,
+                    )
+                else:
+                    prepared = await self._conversation.prepare_retry(
+                        chat_id,
+                        node_id,
+                        expected_revision=raw_revision,
+                        turn_id=turn_id,
+                    )
+            except BaseException:
+                await self._release_conversation_attachments(batch)
+                raise
+
+            envelope = {
+                "type": "message",
+                "chat_id": chat_id,
+                "content": prepared.content,
+                "turn_id": turn_id,
+                "webui": True,
+            }
+            try:
+                accepted = await self._dispatch_message_once(
+                    connection,
+                    client_id,
+                    envelope,
+                    prepared_dispatch=prepared,
+                )
+            except BaseException:
+                await self._conversation.rollback_prepared(prepared)
+                await self._release_conversation_attachments(batch)
+                raise
+            if not accepted:
+                await self._conversation.rollback_prepared(prepared)
+                await self._release_conversation_attachments(batch)
+                return WebUIRequestResult(
+                    status=409,
+                    message="message version dispatch was not accepted",
+                )
+            path_update = await self._broadcast_conversation_path(
+                chat_id,
+                prepared.session,
+                prepared.node,
+                prepared.path,
+            )
+            return WebUIRequestResult(result={
+                "action": action,
+                "turn_id": turn_id,
+                **path_update,
+            })
+        except (WebUIConversationError, SessionConflictError) as exc:
+            return WebUIRequestResult(
+                status=getattr(exc, "status", 409),
+                message=str(exc),
+            )
 
     async def start_webui_request(
         self,
         connection: ServerConnection,
         envelope: dict[str, Any],
+        *,
+        client_id: str = "webui",
     ) -> None:
         request_id = envelope.get("request_id")
         if not isinstance(request_id, str) or _WEBUI_REQUEST_ID_RE.fullmatch(request_id) is None:
@@ -1191,6 +1758,7 @@ class WebUICommandRouter:
                     connection,
                     action,
                     payload,
+                    client_id=client_id,
                 )
             )
             new_operation = WebUIRequestOperation(
@@ -1288,10 +1856,19 @@ class WebUICommandRouter:
         connection: ServerConnection,
         action: str,
         payload: dict[str, Any],
+        *,
+        client_id: str | None = None,
     ) -> WebUIRequestResult:
         try:
             lock = self.request_locks.setdefault(connection, asyncio.Lock())
             async with lock:
+                if action in _CONVERSATION_ACTIONS:
+                    return await self._execute_conversation_request(
+                        connection,
+                        action,
+                        payload,
+                        client_id=client_id or "webui",
+                    )
                 if action in {"background.update", "background.delete", "background.style"}:
                     from nanobot.webui.background import (
                         MAX_BYTES,

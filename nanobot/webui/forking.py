@@ -42,7 +42,9 @@ async def create_webui_chat_fork(
     session_manager: SessionManager,
     *,
     source_chat_id: str,
-    before_user_index: int,
+    before_user_index: int | None = None,
+    node_id: str | None = None,
+    include_target: bool = False,
     title: str | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(chat_id, session_key)`` for a new fork, or ``None`` for bad input."""
@@ -50,7 +52,11 @@ async def create_webui_chat_fork(
     source_key = webui_session_key(source_chat_id)
     target_key = webui_session_key(new_id)
     forked = await session_manager.state.fork(
-        source_key, target_key, before_user_index,
+        source_key,
+        target_key,
+        before_user_index,
+        node_id=node_id,
+        include_target=include_target,
         title=clean_generated_title(title), history_projection=session_display_facts,
     )
     if forked is None:
@@ -74,11 +80,25 @@ async def handle_webui_fork_chat(
     request_fields = {"request_id": request_id} if request_id is not None else {}
     source_chat_id = envelope.get("source_chat_id")
     raw_index = envelope.get("before_user_index")
+    raw_node_id = envelope.get("node_id")
+    raw_include_target = envelope.get("include_target", False)
     if not is_valid_webui_chat_id(source_chat_id):
         await channel.send_webui_protocol_error(connection, "invalid source_chat_id", **request_fields)
         return
-    if isinstance(raw_index, bool) or not isinstance(raw_index, int) or raw_index < 0:
-        await channel.send_webui_protocol_error(connection, "invalid before_user_index", **request_fields)
+    if raw_node_id is not None:
+        if not isinstance(raw_node_id, str) or not raw_node_id:
+            await channel.send_webui_protocol_error(connection, "invalid node_id", **request_fields)
+            return
+        before_user_index = None
+    elif isinstance(raw_index, bool) or not isinstance(raw_index, int) or raw_index < 0:
+        await channel.send_webui_protocol_error(
+            connection, "invalid before_user_index or node_id", **request_fields,
+        )
+        return
+    else:
+        before_user_index = raw_index
+    if not isinstance(raw_include_target, bool):
+        await channel.send_webui_protocol_error(connection, "invalid include_target", **request_fields)
         return
 
     session_manager = channel.gateway.session_manager
@@ -90,7 +110,9 @@ async def handle_webui_fork_chat(
         forked = await create_webui_chat_fork(
             session_manager,
             source_chat_id=source_chat_id,
-            before_user_index=raw_index,
+            before_user_index=before_user_index,
+            node_id=raw_node_id if isinstance(raw_node_id, str) else None,
+            include_target=raw_include_target,
             title=envelope.get("title") if isinstance(envelope.get("title"), str) else None,
         )
         if forked is None:

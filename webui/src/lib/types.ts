@@ -1821,7 +1821,7 @@ export type InboundEvent =
       source?: UIMessageSource;
       response_sources?: ResponseSource[];
       response_input_ids?: string[];
-    } & InboundTurnMetadata)
+    } & InboundTurnMetadata & ConversationNodeMetadata)
   | ({
       event: "stream_end";
       chat_id: string;
@@ -1844,7 +1844,7 @@ export type InboundEvent =
       resuming?: boolean;
       /** The next answer segment continues this same assistant message. */
       merge_next?: boolean;
-    } & InboundTurnMetadata)
+    } & InboundTurnMetadata & ConversationNodeMetadata)
   | ({
       event: "reasoning_delta";
       chat_id: string;

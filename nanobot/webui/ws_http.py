@@ -1129,8 +1129,7 @@ class GatewayHTTPHandler:
     def _read_session_conversation(self, key: str):
         if self.session_manager is None:
             return None
-        snapshot = self.session_manager.read_session_snapshot(key)
-        return snapshot.conversation if snapshot is not None else None
+        return self.session_manager.read_session_conversation(key)
 
     async def _project_session_history(
         self, request: WsRequest, key: str, project: _HistoryProjection[_ProjectionResult],

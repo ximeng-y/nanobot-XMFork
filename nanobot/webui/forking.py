@@ -92,7 +92,7 @@ async def handle_webui_fork_chat(
         before_user_index = None
     elif isinstance(raw_index, bool) or not isinstance(raw_index, int) or raw_index < 0:
         await channel.send_webui_protocol_error(
-            connection, "invalid before_user_index or node_id", **request_fields,
+            connection, "invalid before_user_index", **request_fields,
         )
         return
     else:

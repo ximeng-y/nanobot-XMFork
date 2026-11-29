@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { UIMessage } from "@/lib/types";
 
-const NON_ANSWER_KINDS = new Set(["reasoning", "progress", "tool_hint", "compaction"]);
+const NON_ANSWER_KINDS = new Set(["trace", "compaction"]);
 
 export interface MessageVersionActionsProps {
   message: UIMessage;

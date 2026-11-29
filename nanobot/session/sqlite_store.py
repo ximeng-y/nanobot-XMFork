@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from nanobot.providers.base import ProviderConversationState
-from nanobot.session.conversation import ConversationTree
 from nanobot.session import conversation_store
+from nanobot.session.conversation import ConversationTree
 from nanobot.session.display_history import HistoryFact, HistoryImport, HistoryKind, HistoryReader
 from nanobot.session.history_graph import history_record_size
 from nanobot.session.history_visibility import is_hidden_history_message
@@ -380,6 +380,11 @@ class SqliteSessionStore:
                 session.conversation = tree
                 session.project_conversation()
             return session
+
+    def read_conversation(self, key: str) -> ConversationTree | None:
+        """读取消息树，不加载模型历史或会话头。"""
+        with self.transaction(write=False) as db:
+            return conversation_store.load_tree(db, key)
 
     def has_unarchived_messages(self, key: str) -> bool:
         """Check the indexed suffix without loading the archived transcript."""

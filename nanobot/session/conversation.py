@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+from nanobot.runtime_context import public_history_message
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META, is_hidden_history_message
 from nanobot.session.message_content import message_text
 from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT, is_summary_checkpoint
@@ -48,6 +49,7 @@ _SECRET_KEY_MARKERS = frozenset({
     "signature",
     "token",
 })
+_GENERATION_KEYS = frozenset({"temperature", "max_tokens", "reasoning_effort"})
 
 
 def new_conversation_id() -> str:
@@ -59,7 +61,16 @@ def sanitize_request_descriptor(values: Mapping[str, Any] | None) -> dict[str, A
     if not values:
         return {}
     return {
-        key: _sanitize_descriptor_value(values[key])
+        key: (
+            {
+                name: values[key][name]
+                for name in _GENERATION_KEYS
+                if name in values[key]
+                and isinstance(values[key][name], (bool, int, float, str, type(None)))
+            }
+            if key == "generation" and isinstance(values[key], Mapping)
+            else _sanitize_descriptor_value(values[key])
+        )
         for key in _REQUEST_KEYS
         if key in values and values[key] is not None
     }
@@ -71,7 +82,7 @@ def _sanitize_descriptor_value(value: object) -> object:
         return value
     if isinstance(value, Mapping):
         return {
-            str(key): _sanitize_descriptor_value(item)
+            str(key): _sanitize_descriptor_value(cast(object, item))
             for key, item in cast(Mapping[object, object], value).items()
             if isinstance(key, str)
             and not any(marker in key.lower() for marker in _SECRET_KEY_MARKERS)
@@ -79,7 +90,7 @@ def _sanitize_descriptor_value(value: object) -> object:
         }
     if isinstance(value, (list, tuple)):
         return [
-            _sanitize_descriptor_value(item)
+            _sanitize_descriptor_value(cast(object, item))
             for item in cast(Sequence[object], value)
             if isinstance(item, (bool, int, float, str, Mapping, list, tuple))
         ]
@@ -92,7 +103,7 @@ def _message_input_id(message: Mapping[str, Any]) -> str | None:
         return value
     meta = message.get("_meta")
     if isinstance(meta, Mapping):
-        value = meta.get("input_id")
+        value = cast(Mapping[str, Any], meta).get("input_id")
         if isinstance(value, str) and value:
             return value
     return None
@@ -117,16 +128,16 @@ def _message_matches_record(
     incoming_calls = message.get("tool_calls")
     if isinstance(record_calls, list) and isinstance(incoming_calls, list):
         record_ids = [
-            item.get("id")
+            cast(Mapping[str, Any], item).get("id")
             for item in cast(list[object], record_calls)
             if isinstance(item, Mapping)
-            and isinstance(item.get("id"), str)
+            and isinstance(cast(Mapping[str, Any], item).get("id"), str)
         ]
         incoming_ids = [
-            item.get("id")
+            cast(Mapping[str, Any], item).get("id")
             for item in cast(list[object], incoming_calls)
             if isinstance(item, Mapping)
-            and isinstance(item.get("id"), str)
+            and isinstance(cast(Mapping[str, Any], item).get("id"), str)
         ]
         if record_ids or incoming_ids:
             return record_ids == incoming_ids
@@ -139,12 +150,6 @@ def _message_matches_record(
         and bool(incoming_text)
         and (record_text in incoming_text or incoming_text in record_text)
     )
-
-
-def _record_ids(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        return ()
-    return tuple(item for item in cast(list[object], value) if isinstance(item, str))
 
 
 def _attachment_ids(message: Mapping[str, Any]) -> tuple[str, ...]:
@@ -468,7 +473,8 @@ class ConversationTree:
             version_group_id=version_group_id or new_conversation_id(),
             position=actual_position,
             record_ids=(record_id,),
-            text=message_text(message_data.get("content", "")) if is_visible else "",
+            text=message_text(public_history_message(message_data).get("content", ""))
+            if is_visible else "",
             attachment_ids=_attachment_ids(message_data),
             trigger_input_id=trigger,
             turn_id=recorded_turn_id,
@@ -542,7 +548,7 @@ class ConversationTree:
             role="user",
             position=target.position,
             record_ids=(record_id,),
-            text=message_text(message.get("content", "")),
+            text=message_text(public_history_message(message).get("content", "")),
             attachment_ids=_attachment_ids(message),
             trigger_input_id=(
                 str(message["input_id"])
@@ -721,6 +727,9 @@ class ConversationTree:
         if not 0 <= archive_end <= len(messages):
             raise ValueError("invalid summary boundary")
         raw_records = self.project_records()
+        record_ids = [
+            record_id for node in self.selected_path() for record_id in node.record_ids
+        ]
         visible_records = [
             deepcopy(dict(message))
             for message in messages[:archive_end]
@@ -747,7 +756,7 @@ class ConversationTree:
         return self.commit_checkpoint(
             summary,
             covered_node_ids=covered_nodes,
-            covered_record_ids=raw_records[:covered_count],
+            covered_record_ids=record_ids[:covered_count],
             boundary_node_id=boundary_node_id,
             last_active=last_active,
         )
@@ -925,8 +934,8 @@ class ConversationTree:
             and not is_summary_checkpoint(message)
             and not bool(message.get("_command"))
         ]
-        tree = self
-        parent = tree.active_leaf_id
+        tree: ConversationTree = self
+        parent: str | None = tree.active_leaf_id
         cursor = 0
 
         def chunk_presentation(chunk: Sequence[Mapping[str, Any]]) -> tuple[str, bool]:
@@ -1006,6 +1015,7 @@ class ConversationTree:
                 request_descriptor=request_descriptor,
             )
             parent = tree.active_leaf_id
+            assert parent is not None
             cursor = user_index + 1
             next_user = next(
                 (index for index in user_indexes if index > user_index),
@@ -1018,7 +1028,7 @@ class ConversationTree:
                     str(value)
                     for message in chunk
                     for value in (
-                        message.get("response_input_ids")
+                        cast(list[object], message.get("response_input_ids"))
                         if isinstance(message.get("response_input_ids"), list)
                         else ()
                     )
@@ -1081,10 +1091,71 @@ class ConversationTree:
         while common < limit and projected[common] == incoming[common]:
             common += 1
         if projected != incoming[:common]:
-            raise ValueError("session history is not an append to the selected path")
+            return self._version_changed_messages(incoming)
         return self._append_suffix(
             incoming[common:],
             request_descriptor=request_descriptor,
+        )
+
+    def _version_changed_messages(
+        self, messages: Sequence[Mapping[str, Any]],
+    ) -> ConversationTree:
+        """将运行时或管理接口的正文修改保存为新版本，保留旧路径。"""
+        incoming = [dict(message) for message in messages if not is_summary_checkpoint(message)]
+        current = self.project_records()
+        if len(current) != len(incoming) or any(
+            before.get("role") != after.get("role")
+            for before, after in zip(current, incoming)
+        ):
+            raise ValueError("session history is not an append to the selected path")
+        if all(
+            {key: value for key, value in before.items() if key != "timestamp"}
+            == {key: value for key, value in after.items() if key != "timestamp"}
+            for before, after in zip(current, incoming)
+        ):
+            record_ids = [
+                record_id for node in self.selected_path() for record_id in node.record_ids
+            ]
+            records = dict(self.records)
+            for record_id, message in zip(record_ids, incoming):
+                records[record_id] = MessageRecord(record_id, deepcopy(message))
+            return replace(self, records=records)
+        nodes, records = dict(self.nodes), dict(self.records)
+        changed = False
+        offset = 0
+        parent_id: str | None = None
+        root_id = self.root_node_id
+        for node in self.selected_path():
+            chunk = incoming[offset:offset + len(node.record_ids)]
+            changed = changed or chunk != current[offset:offset + len(node.record_ids)]
+            offset += len(node.record_ids)
+            if not changed:
+                parent_id = node.id
+                continue
+            if self.is_readonly(node.id):
+                raise ValueError("message is readonly")
+            ids: list[str] = []
+            for message in chunk:
+                record_id = new_conversation_id()
+                records[record_id] = MessageRecord(record_id, deepcopy(message))
+                ids.append(record_id)
+            new_id = new_conversation_id()
+            text = "\n".join(
+                message_text(public_history_message(message).get("content", ""))
+                for message in chunk
+                if message.get("role") == node.role
+            )
+            nodes[new_id] = replace(
+                node, id=new_id, parent_id=parent_id, record_ids=tuple(ids),
+                selected_child_id=None, text=text, created_at=datetime.now().isoformat(),
+            )
+            if parent_id is None:
+                root_id = new_id
+            else:
+                nodes[parent_id] = replace(nodes[parent_id], selected_child_id=new_id)
+            parent_id = new_id
+        return replace(
+            self, nodes=nodes, records=records, root_node_id=root_id, active_leaf_id=parent_id,
         )
 
     @classmethod
@@ -1167,7 +1238,7 @@ class ConversationTree:
                 role="user",
                 ids=(user_id,),
                 visible=True,
-                text=message_text(user_message.get("content", "")),
+                text=message_text(public_history_message(user_message).get("content", "")),
                 attachment_ids=_attachment_ids(user_message),
                 trigger_input_id=str(input_id) if isinstance(input_id, str) else None,
                 turn_id=turn_id,

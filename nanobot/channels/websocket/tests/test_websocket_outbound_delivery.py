@@ -9,12 +9,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from nanobot.bus.events import INBOUND_META_USER_SHELL, OutboundMessage
+from nanobot.bus.outbound_events import TurnEndEvent
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.manager import ChannelManager
 from nanobot.channels.websocket import runtime
 from nanobot.channels.websocket.runtime import WebSocketChannel, WebSocketConfig
 from nanobot.config.schema import Config
 from nanobot.runtime_admission import RuntimeBusyError
+from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY
 from nanobot.session.manager import SessionManager
 from nanobot.webui.gateway_services import build_gateway_services
 
@@ -86,6 +88,45 @@ def _channel(session_manager: SessionManager | None = None) -> WebSocketChannel:
 
 def _message(chat_id: str, text: str) -> OutboundMessage:
     return OutboundMessage(channel="websocket", chat_id=chat_id, content=text)
+
+
+async def test_completed_turn_publishes_branch_metadata_without_reloading_history(tmp_path):
+    sessions = SessionManager(tmp_path)
+    draft = await sessions.state.get("websocket:branch-metadata")
+    draft.add_message("user", "question", input_id="input-1", webui_turn_id="turn-1")
+    await sessions.state.prepare_input(draft)
+    draft.add_message("assistant", "answer", webui_turn_id="turn-1")
+    await sessions.state.finish_turn(draft)
+    channel = _channel(sessions)
+    webui, tui = _RecordingConnection(), _RecordingConnection()
+    for connection in (webui, tui):
+        channel._attach(cast(Any, connection), "branch-metadata")
+    channel._webui_connections.add(cast(Any, webui))
+    try:
+        await channel.send(OutboundMessage(
+            channel="websocket", chat_id="branch-metadata", content="",
+            metadata={
+                "webui_turn_id": "turn-1", HISTORY_GENERATION_METADATA_KEY: draft.generation,
+            },
+            event=TurnEndEvent(),
+        ))
+        first = json.loads(await asyncio.wait_for(webui.sent.get(), 2))
+        update = json.loads(await asyncio.wait_for(webui.sent.get(), 2))
+        if update["event"] == "session_updated":
+            update = json.loads(await asyncio.wait_for(webui.sent.get(), 2))
+        assert first["event"] == "turn_end"
+        assert update["event"] == "conversation_path_updated"
+        assert update["thread"] is None
+        assert update["path_revision"] == draft.revision
+        assert [node["text"] for node in update["path"]] == ["question", "answer"]
+        assert update["path"][-1]["can_retry"] is True
+        assert update["path"][-1]["turn_id"] == "turn-1"
+        assert json.loads(await asyncio.wait_for(tui.sent.get(), 2))["event"] == "turn_end"
+        assert json.loads(tui.sent.get_nowait())["event"] == "session_updated"
+        assert tui.sent.empty()
+    finally:
+        await channel.stop()
+        await sessions.state.aclose()
 
 
 async def _next_text(connection: _RecordingConnection) -> str:

@@ -8,6 +8,7 @@ import pytest
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.context import RequestContext, request_context
 from nanobot.agent.tools.session_messages import SendSessionMessageTool
+from nanobot.attachments.service import AttachmentService
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.outbound_events import UserInputEvent
 from nanobot.bus.queue import MessageBus
@@ -15,13 +16,27 @@ from nanobot.bus.runtime_events import UserInputAccepted
 from nanobot.channels.manager import ChannelManager
 from nanobot.channels.websocket.runtime import WebSocketChannel, WebSocketConfig
 from nanobot.providers.base import LLMResponse
-from nanobot.runtime_context import public_history_message
+from nanobot.runtime_context import (
+    RUNTIME_CONTEXT_HISTORY_META,
+    RUNTIME_CONTEXT_INPUT_META,
+    RuntimeContextBlock,
+    append_runtime_context,
+    public_history_message,
+)
 from nanobot.security.workspace_access import current_workspace_scope
+from nanobot.session.conversation import (
+    CONVERSATION_NODE_META,
+    CONVERSATION_OPERATION_META,
+    CONVERSATION_REPLAY_NODE_META,
+    CONVERSATION_REQUEST_DESCRIPTOR_META,
+)
 from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY
 from nanobot.session.recovery import PENDING_FOLLOWUPS_KEY
 from nanobot.session.session_handles import SessionHandleResolver
 from nanobot.session.session_messages import SESSION_MESSAGE_METADATA_KEY
+from nanobot.session.turn_continuation import SKIP_USER_PERSIST_META
 from nanobot.session.webui_turns import WebuiTurnCoordinator, WebuiTurnRoutePolicy
+from nanobot.webui.conversation import WebUIConversationService
 from nanobot.webui.gateway_services import build_gateway_services
 from nanobot.webui.history import record_from_fact
 from nanobot.webui.transcript import build_prompt_index, build_webui_thread_response
@@ -66,6 +81,79 @@ def _message(content: str = "Please review") -> InboundMessage:
         session_key_override="telegram:target",
         input_role="user",
     )
+
+
+@pytest.mark.parametrize("operation", ["retry", "edit"])
+async def test_branch_replay_uses_prefix_once_and_original_generation(
+    loop: AgentLoop, tmp_path: Path, operation: str,
+) -> None:
+    quote = RuntimeContextBlock(source="quote", content="unique quoted context")
+    content, marker = append_runtime_context("original question", [quote])
+    descriptor = {
+        "model": "test-model",
+        "generation": {"max_tokens": 123, "temperature": 0.2},
+        "quoted_context": "unique quoted context",
+    }
+    session = await loop.sessions.state.get("websocket:branch-replay")
+    session.pending_request_descriptor = descriptor
+    session.messages = [
+        {"role": "user", "content": "prefix question"},
+        {"role": "assistant", "content": "prefix answer"},
+        {
+            "role": "user", "content": content, "input_id": "original-input",
+            RUNTIME_CONTEXT_HISTORY_META: marker,
+        },
+        {"role": "assistant", "content": "original answer"},
+        {"role": "user", "content": "excluded later question"},
+        {"role": "assistant", "content": "excluded later answer"},
+    ]
+    await loop.sessions.state.finish_turn(session)
+    service = WebUIConversationService(
+        loop.sessions,
+        AttachmentService(data_dir=tmp_path / "data", sessions_root=loop.sessions.sessions_dir),
+    )
+    nodes = session.conversation.visible_nodes()
+    if operation == "retry":
+        prepared = await service.prepare_retry(
+            "branch-replay", nodes[3].id, expected_revision=session.revision, turn_id="new-turn",
+        )
+    else:
+        prepared = await service.prepare_user_edit(
+            "branch-replay", nodes[2].id, content="edited question",
+            media_paths=(), retained_refs=(), attachment_metadata=(),
+            expected_revision=session.revision, turn_id="new-turn",
+        )
+    loop.provider.generation = SimpleNamespace(max_tokens=999)
+    metadata = {
+        "webui": True, "webui_turn_id": "new-turn",
+        CONVERSATION_OPERATION_META: prepared.operation,
+        CONVERSATION_REPLAY_NODE_META: prepared.replay_node_id,
+        CONVERSATION_NODE_META: prepared.pending_node_id,
+        CONVERSATION_REQUEST_DESCRIPTOR_META: prepared.trigger.request_descriptor,
+        SKIP_USER_PERSIST_META: True,
+        RUNTIME_CONTEXT_INPUT_META: [quote],
+    }
+    response = await loop._process_message(InboundMessage(
+        channel="websocket", sender_id="user", chat_id="branch-replay",
+        content=prepared.content, metadata=metadata,
+    ))
+    assert response is not None and response.content == "Reviewed"
+    kwargs = loop.provider.chat_stream_with_retry.await_args.kwargs
+    assert kwargs["max_tokens"] == 123
+    history = [
+        row for row in kwargs["messages"] if row.get("role") in {"user", "assistant"}
+    ]
+    assert [row["role"] for row in history] == ["user", "assistant", "user"]
+    assert history[0]["content"] == "prefix question"
+    assert history[1]["content"] == "prefix answer"
+    assert history[2]["content"].count("unique quoted context") == 1
+    assert history[2]["content"].startswith(
+        "original question" if operation == "retry" else "edited question"
+    )
+    restored = (await loop.sessions.state.get(session.key)).conversation.select(nodes[3].id)
+    assert [row["content"] for row in restored.project_records()][-2:] == [
+        "excluded later question", "excluded later answer",
+    ]
 
 
 @pytest.mark.asyncio

@@ -611,7 +611,7 @@ class AgentLoop:
         """Restore a saved non-secret request selection without changing defaults."""
         preset = descriptor.get("preset")
         runtime = (
-            self._resolve_session_runtime(session, str(preset), recover_removed=False)
+            self.runtime_resolver.resolve_preset(preset)
             if isinstance(preset, str) and preset
             else self.llm_runtime()
         )
@@ -631,10 +631,11 @@ class AgentLoop:
         if isinstance(options, Mapping):
             runtime = self.runtime_resolver.apply_model_options(
                 runtime,
-                ModelOptions.parse(options),
+                ModelOptions.parse(cast(Mapping[str, Any], options)),
             )
         generation = descriptor.get("generation")
         if isinstance(generation, Mapping):
+            generation = cast(Mapping[str, Any], generation)
             temperature = generation.get("temperature")
             max_tokens = generation.get("max_tokens")
             reasoning_effort = generation.get("reasoning_effort")
@@ -2241,10 +2242,13 @@ class AgentLoop:
         request_descriptor = ctx.msg.metadata.get(CONVERSATION_REQUEST_DESCRIPTOR_META)
         if (
             ctx.kind is TurnKind.USER
+            and CONVERSATION_OPERATION_META in ctx.msg.metadata
             and isinstance(request_descriptor, Mapping)
             and request_descriptor
         ):
-            runtime = await self.runtime_for_descriptor(session, request_descriptor)
+            runtime = await self.runtime_for_descriptor(
+                session, cast(Mapping[str, Any], request_descriptor),
+            )
         elif runtime is None:
             runtime = await self.runtime_for_session(
                 session, input_metadata=ctx.msg.metadata if ctx.kind is TurnKind.USER else None,
@@ -2337,7 +2341,7 @@ class AgentLoop:
             if isinstance(request_descriptor, Mapping):
                 descriptor = {
                     **descriptor,
-                    **dict(request_descriptor),
+                    **dict(cast(Mapping[str, Any], request_descriptor)),
                 }
             session.pending_request_descriptor = sanitize_request_descriptor(descriptor)
         if ctx.kind is TurnKind.USER:

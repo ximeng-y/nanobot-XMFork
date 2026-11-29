@@ -1576,7 +1576,7 @@ def _conversation_node_events(
                 f"{record_index}:reasoning",
             )
         calls = record.get("tool_calls")
-        has_calls = isinstance(calls, list) and bool(calls)
+        has_calls = isinstance(calls, list) and bool(cast(list[object], calls))
         if role == "assistant" and has_calls and HistoryKind.PROGRESS not in recorded_kinds:
             progress_text = message_text(record.get("content", ""))
             if progress_text.strip():
@@ -1801,9 +1801,9 @@ def build_conversation_thread_response(
     )
     page: dict[str, Any] = {
         "history_generation": history_generation,
-        "before_cursor": encode_page_cursor(first_ordinal) if has_more_before else None,
+        "before_cursor": encode_page_cursor(first_ordinal) if first_ordinal is not None and has_more_before else None,
         "has_more_before": has_more_before,
-        "after_cursor": encode_page_cursor(last_ordinal + 1) if has_more_after else None,
+        "after_cursor": encode_page_cursor(last_ordinal + 1) if last_ordinal is not None and has_more_after else None,
         "has_more_after": has_more_after,
         "loaded_event_count": 0,
         "user_message_offset": user_offset,
@@ -1888,7 +1888,7 @@ def build_webui_thread_response(
     ) = None,
 ) -> dict[str, Any] | None:
     """Return canonical events, hiding additive request events from old clients."""
-    if conversation is not None:
+    if conversation is not None and len(conversation.nodes) > len(conversation.selected_path()):
         version = session_version_loader() if session_version_loader is not None else None
         return build_conversation_thread_response(
             session_key,
@@ -2054,6 +2054,43 @@ def build_webui_thread_response(
     if fork_boundary_event_index is not None:
         payload["fork_boundary_event_index"] = fork_boundary_event_index
     payload["page"] = page
+    if conversation is not None:
+        version = session_version_loader() if session_version_loader is not None else None
+        nodes = conversation.visible_nodes()
+        by_input = {node.trigger_input_id: node for node in nodes if node.role == "user" and node.trigger_input_id}
+        by_turn = {node.turn_id: node for node in nodes if node.role in {"assistant", "delivery"} and node.turn_id}
+        users = [node for node in nodes if node.role == "user"]
+        user_index = page.get("user_message_offset", 0)
+        answer: MessageNode | None = None
+        for event in events:
+            node = None
+            if event.get("event") == "user_message":
+                node = by_input.get(str(event.get("input_id") or ""))
+                if node is None and user_index < len(users):
+                    node = users[user_index]
+                user_index += 1
+                if node is not None:
+                    child = conversation.nodes.get(node.selected_child_id or "")
+                    answer = child if child is not None and child.role in {"assistant", "delivery"} else None
+            elif event.get("event") in {"message", "delta", "stream_end"}:
+                node = by_turn.get(str(event.get("turn_id") or "")) or answer
+            if node is not None:
+                event.update(_conversation_node_fields(conversation, node))
+                event["path_revision"] = version[1] if version is not None else None
+        payload["conversation_path"] = {
+            "path_revision": version[1] if version is not None else None,
+            "active_leaf_id": conversation.active_leaf_id,
+            "nodes": [
+                {
+                    **_conversation_node_fields(conversation, node),
+                    "role": node.role,
+                    "text": node.text,
+                    "attachment_refs": list(attachment_refs_for_node(conversation, node))
+                    if attachment_refs_for_node is not None else [],
+                }
+                for node in nodes
+            ],
+        }
     return payload
 
 
@@ -2394,14 +2431,16 @@ def prompt_index_response(
     conversation: ConversationTree | None = None,
 ) -> PromptIndexResponse:
     path = history.storage_path
-    if conversation is not None:
+    if conversation is not None and len(conversation.nodes) > len(conversation.selected_path()):
         version = session_version_loader() if session_version_loader is not None else None
         revision = prompt_index_revision(session_key, version, history=history)
-        return {
+        response: PromptIndexResponse = {
             "prompts": _conversation_prompt_summaries(conversation),
             "replaceFrom": 0,
-            **({"revision": revision} if revision else {}),
         }
+        if revision:
+            response["revision"] = revision
+        return response
     with _PROMPT_SNAPSHOT_LOCK:
         previous = _PROMPT_SNAPSHOTS.get((path, session_key, previous_revision)) if previous_revision else None
     view, revision = _prompt_view_snapshot(

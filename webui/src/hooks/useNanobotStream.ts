@@ -764,8 +764,8 @@ export function useNanobotStream(
       if (ev.event === "conversation_path_updated") {
         if (ev.thread !== null) {
           installConversationPathRef.current(ev.path_revision, ev.thread);
-        } else if (temporary && (conversationPathRevisionRef.current === null
-          || ev.path_revision > conversationPathRevisionRef.current)) {
+        } else if (conversationPathRevisionRef.current === null
+          || ev.path_revision >= conversationPathRevisionRef.current) {
           const byId = new Map(ev.path.map((node) => [node.node_id, node]));
           const byInput = new Map<string, ConversationPathNode>();
           const byTurn = new Map<string, ConversationPathNode>();
@@ -972,12 +972,6 @@ export function useNanobotStream(
       }
 
       if (ev.event === "turn_end") {
-        if (!sideChannelEvent && historyKey && !temporary) {
-          const owner = transcriptRef.current;
-          queueMicrotask(() => {
-            if (transcriptRef.current === owner) refreshHistoryRef.current();
-          });
-        }
         if (!sideChannelEvent && (ev.outcome === "cancelled" || ev.outcome === "failed" || ev.outcome === "interrupted")) {
           setLiveInputs(null);
         }

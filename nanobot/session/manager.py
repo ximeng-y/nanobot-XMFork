@@ -16,8 +16,8 @@ from nanobot.runtime_context import (
     RUNTIME_CONTEXT_HISTORY_META,
     public_history_message,
 )
-from nanobot.session.display_history import HistoryFact, HistoryReader
 from nanobot.session.conversation import ConversationTree
+from nanobot.session.display_history import HistoryFact, HistoryReader
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META, is_hidden_history_message
 from nanobot.session.image_attachments import replay_user_image_blocks
 from nanobot.session.location import SessionLocation
@@ -137,8 +137,6 @@ class Session:
             self.metadata = {}
         if not isinstance(cast(object, self.provider_state), ProviderConversationState):
             self.provider_state = None
-        if isinstance(cast(object, self.conversation), ConversationTree):
-            self.project_conversation()
         # An out-of-range offset (corrupt metadata) would hide all history; reset it.
         last_consolidated = cast(object, self.last_consolidated)
         if (
@@ -717,6 +715,9 @@ class SessionManager:
     def read_session_snapshot(self, key: str) -> Session | None:
         """Load a detached session snapshot without populating the runtime cache."""
         return self._store.load(key)
+
+    def read_session_conversation(self, key: str) -> ConversationTree | None:
+        return self._store.read_conversation(key)
 
     def read_session_version(self, key: str) -> tuple[str, int] | None:
         """Return a cheap committed version, including delete/recreate identity."""

@@ -36,15 +36,14 @@ from nanobot.security.workspace_access import (
     WORKSPACE_SCOPE_METADATA_KEY,
     WorkspaceScopeError,
 )
-from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY, HistoryReader
-from nanobot.session.manager import Session
-from nanobot.webui.transcript import build_conversation_thread_response
 from nanobot.session.conversation import (
     CONVERSATION_NODE_META,
     CONVERSATION_OPERATION_META,
-    CONVERSATION_REQUEST_DESCRIPTOR_META,
     CONVERSATION_REPLAY_NODE_META,
+    CONVERSATION_REQUEST_DESCRIPTOR_META,
 )
+from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY, HistoryReader
+from nanobot.session.manager import Session
 from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.session.turn_continuation import SKIP_USER_PERSIST_META
 from nanobot.session.webui_turns import (
@@ -86,6 +85,7 @@ from nanobot.webui.session_access import (
 )
 from nanobot.webui.session_identity import is_valid_webui_chat_id, webui_session_key
 from nanobot.webui.temporary_chats import TemporaryChatError
+from nanobot.webui.transcript import build_conversation_thread_response
 from nanobot.webui.transcription_ws import webui_transcription_event
 
 if TYPE_CHECKING:
@@ -819,10 +819,11 @@ class WebUICommandRouter:
                     request_descriptor
                 )
             else:
-                if envelope.get("quoted_context") is not None:
-                    metadata["quoted_context"] = deepcopy(envelope["quoted_context"])
-                if isinstance(envelope.get("intent"), str):
-                    metadata["intent"] = envelope["intent"]
+                metadata[CONVERSATION_REQUEST_DESCRIPTOR_META] = {
+                    key: deepcopy(envelope[key])
+                    for key in ("intent", "quoted_context")
+                    if key in envelope
+                }
         trusted_webui = metadata.get("webui") is True and connection in self._webui_connections
         # The settings Restart button uses the existing silent command protocol.
         # Its routing chat ID is not a new conversation or a workspace update.
@@ -1405,13 +1406,15 @@ class WebUICommandRouter:
             )
         return payload
 
-    async def publish_temporary_conversation_path(self, chat_id: str) -> None:
+    async def publish_conversation_path(self, chat_id: str) -> None:
         sessions = self._conversation.sessions
-        if sessions is None or self._temporary_chats.should_persist_transcript(chat_id):
+        if sessions is None:
             return
+        persistent = self._temporary_chats.should_persist_transcript(chat_id)
         recipients = tuple(
             connection for connection in self._transport.webui_subscribers(chat_id)
-            if self._temporary_chats.owns(connection, chat_id)
+            if connection in self._webui_connections
+            and (persistent or self._temporary_chats.owns(connection, chat_id))
         )
         if not recipients:
             return
@@ -1515,14 +1518,16 @@ class WebUICommandRouter:
                 })
 
             content = payload.get("content")
+            retained: list[str] = []
             if action == "conversation.edit_user":
                 if not isinstance(content, str):
                     return WebUIRequestResult(status=400, message="missing content")
-                retained = payload.get("retained_refs", [])
-                if not isinstance(retained, list) or not all(
-                    isinstance(item, str) for item in retained
+                raw_retained = payload.get("retained_refs", [])
+                if not isinstance(raw_retained, list) or not all(
+                    isinstance(item, str) for item in cast(list[object], raw_retained)
                 ):
                     return WebUIRequestResult(status=400, message="invalid retained_refs")
+                retained = cast(list[str], raw_retained)
                 batch = await self._prepare_conversation_attachments(
                     connection,
                     chat_id,
@@ -1539,7 +1544,7 @@ class WebUICommandRouter:
                     prepared = await self._conversation.prepare_user_edit(
                         chat_id,
                         node_id,
-                        content=content,
+                        content=cast(str, content),
                         media_paths=batch.media_paths,
                         retained_refs=retained,
                         attachment_metadata=batch.metadata,

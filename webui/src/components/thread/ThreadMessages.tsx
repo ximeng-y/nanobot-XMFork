@@ -84,9 +84,7 @@ export function assistantForkFlags(units: DisplayUnit[]): boolean[] {
     }
     if (unit.type === "message" && unit.message.role === "assistant") {
       if (unit.message.nodeId) {
-        const isAnswer = unit.message.kind !== "reasoning"
-          && unit.message.kind !== "progress"
-          && unit.message.kind !== "tool_hint"
+        const isAnswer = unit.message.kind !== "trace"
           && unit.message.kind !== "compaction"
           && unit.message.content.trim().length > 0;
         if (isAnswer && !seenAnswerNodes.has(unit.message.nodeId)) {

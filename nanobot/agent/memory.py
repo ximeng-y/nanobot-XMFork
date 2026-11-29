@@ -315,7 +315,7 @@ class MemoryStore:
         # could otherwise read the same current cursor and emit duplicates.
         with self._append_lock:
             cursor = self._next_cursor()
-            record = {"cursor": cursor, "timestamp": ts, "content": content}
+            record: dict[str, Any] = {"cursor": cursor, "timestamp": ts, "content": content}
             if session_key:
                 record["session_key"] = session_key
             if source_node_ids:

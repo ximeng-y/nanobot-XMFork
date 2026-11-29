@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from nanobot.attachments.service import AttachmentService
 from nanobot.providers.base import ProviderConversationState
+from nanobot.runtime_context import public_history_message
 from nanobot.session.conversation import ConversationTree, MessageNode
 from nanobot.session.manager import Session, SessionManager
 from nanobot.session.message_content import message_text
@@ -50,7 +51,7 @@ class ConversationRestore:
 class PreparedDispatch:
     operation: str
     session: Session
-    node: MessageNode
+    node: ConversationNodeView
     trigger: MessageNode
     pending_node_id: str | None
     content: str
@@ -329,7 +330,7 @@ class WebUIConversationService:
             if session.conversation is not None
             else None
         )
-        content = message_text(trigger_record.get("content", ""))
+        content = message_text(public_history_message(trigger_record).get("content", ""))
         media = tuple(
             value
             for value in cast(list[object], trigger_record.get("media", []))
@@ -371,7 +372,10 @@ class WebUIConversationService:
         return ConversationNodeView(
             node_id=node.id,
             role=node.role,
-            text=node.text,
+            text=(
+                message_text(public_history_message(tree.record(node.record_ids[0])).get("content", ""))
+                if node.role == "user" and node.record_ids else node.text
+            ),
             version_group_id=node.version_group_id,
             version_index=index,
             version_count=count,

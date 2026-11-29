@@ -336,7 +336,7 @@ async def test_import_turn_does_not_persist_a_dream_session(tmp_path):
     from nanobot.bus.queue import MessageBus
     from nanobot.providers.base import GenerationSettings, LLMResponse, ToolCallRequest
 
-    provider = MagicMock()
+    provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
     provider.supports_tools = True
     provider.generation = GenerationSettings()

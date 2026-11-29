@@ -240,7 +240,7 @@ async def test_dream_command_imports_markdown_into_memory_with_real_loop(tmp_pat
     updated_memory = "# Memory\nCOMMAND_DREAM_DISTILLED_MEMORY_MARKER"
     updated_wiki = "# Wiki\nCOMMAND_DREAM_DISTILLED_WIKI_MARKER"
     source_marker = "COMMAND_DREAM_PRIVATE_SOURCE_MARKER"
-    provider = MagicMock()
+    provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
     provider.supports_tools = True
     provider.generation = GenerationSettings()

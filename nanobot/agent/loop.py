@@ -856,7 +856,7 @@ class AgentLoop:
         return await self._resolve_runtime_context_for_request(
             ctx.request_context,
             ctx.tools if ctx.tools is not None else self.tools,
-            include_memory=ctx.session.policy.persist,
+            include_memory=ctx.session.policy.include_memory,
         )
 
     async def _resolve_runtime_context_for_request(
@@ -1121,7 +1121,9 @@ class AgentLoop:
                 log_content=request.log_content,
             )
             blocks = await self._resolve_runtime_context_for_request(
-                pending_request, tools, include_memory=session is None or session.policy.persist,
+                pending_request,
+                tools,
+                include_memory=session is None or session.policy.include_memory,
             )
             row["content"], runtime_marker = append_runtime_context(user_content, blocks)
             if runtime_marker is not None:
@@ -1203,7 +1205,7 @@ class AgentLoop:
             message_metadata=_prompt_scope_metadata(request_metadata),
             session_metadata=_prompt_scope_metadata(session.metadata) if session is not None else None,
         )
-        include_memory = session is None or session.policy.persist
+        include_memory = session is None or session.policy.include_memory
         effective_tools = tools if tools is not None else self.tools
         has_cron = effective_tools.has("cron")
         transcript_builder = partial(
@@ -2219,7 +2221,7 @@ class AgentLoop:
                 self.context.build_current_message, ctx.msg.content,
                 media=ctx.msg.media if ctx.kind is TurnKind.USER else None,
                 runtime_context_blocks=ctx.runtime_context_blocks,
-                include_memory=session.policy.persist,
+                include_memory=session.policy.include_memory,
                 has_cron=(ctx.tools if ctx.tools is not None else self.tools).has("cron"),
             )
             task_id = ctx.msg.metadata.get("subagent_task_id") if is_subagent else None
@@ -2654,6 +2656,7 @@ class AgentLoop:
                             persist=session.policy.persist and _session_policy.persist,
                             log_content=session.policy.log_content and _session_policy.log_content,
                             disabled_tools=session.policy.disabled_tools | _session_policy.disabled_tools,
+                            allow_memory=_session_policy.allow_memory,
                         )
                         kwargs["session"] = session
                     if _run_extra_hooks_for_ephemeral:

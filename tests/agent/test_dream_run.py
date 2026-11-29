@@ -5,11 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from loguru import logger
 
 from nanobot.agent.context_governance import ContextWindowExceededError
 from nanobot.agent.dream import run_dream
 from nanobot.agent.memory import MemoryStore
 from nanobot.bus.events import OutboundMessage
+from nanobot.session.manager import SessionManager
 
 
 def response(reason="completed", content="done"):
@@ -324,24 +326,74 @@ async def test_import_uses_a_nonpersisting_session_policy(tmp_path):
     assert policies[0] is not None
     assert policies[0].persist is False
     assert policies[0].log_content is False
+    assert policies[0].allow_memory is True
+    assert policies[0].include_memory is True
 
 
 @pytest.mark.asyncio
 async def test_import_turn_does_not_persist_a_dream_session(tmp_path):
     from nanobot.agent.loop import AgentLoop
     from nanobot.bus.queue import MessageBus
-    from nanobot.providers.base import GenerationSettings, LLMResponse
+    from nanobot.providers.base import GenerationSettings, LLMResponse, ToolCallRequest
 
-    provider = MagicMock()
+    provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
     provider.supports_tools = True
     provider.generation = GenerationSettings()
     provider.estimate_prompt_tokens.return_value = (1_000, "test-provider")
+    source_marker = "DREAM_IMPORT_PRIVATE_SOURCE_MARKER"
+    private_argument = "DREAM_PRIVATE_TOOL_ARGUMENT_MARKER"
+    existing_memory = "DREAM_EXISTING_MEMORY_MARKER"
+    existing_wiki = "DREAM_EXISTING_WIKI_MARKER"
+    updated_memory = "# Memory\nDREAM_DISTILLED_MEMORY_MARKER"
+    updated_wiki = "# Wiki\nDREAM_DISTILLED_WIKI_MARKER"
+    model_calls = 0
 
     async def chat(**kwargs):
-        prompt = "\n".join(str(message.get("content", "")) for message in kwargs["messages"])
+        nonlocal model_calls
+        model_calls += 1
+        messages = kwargs["messages"]
+        prompt = "\n".join(str(message.get("content", "")) for message in messages)
+        if model_calls == 1:
+            assert existing_memory in messages[0]["content"]
+            return LLMResponse(content=None, finish_reason="tool_calls", tool_calls=[
+                ToolCallRequest(id="read-soul", name="read_file", arguments={"path": "SOUL.md"}),
+                ToolCallRequest(id="read-user", name="read_file", arguments={"path": "USER.md"}),
+                ToolCallRequest(
+                    id="read-memory",
+                    name="read_file",
+                    arguments={"path": "memory/MEMORY.md", "pages": private_argument},
+                ),
+                ToolCallRequest(
+                    id="read-wiki", name="read_file", arguments={"path": "memory/wiki/existing.md"},
+                ),
+            ])
+        tool_results = {
+            message["tool_call_id"]: message["content"]
+            for message in messages
+            if message["role"] == "tool"
+        }
+        if model_calls == 2:
+            assert "DREAM_EXISTING_SOUL_MARKER" in tool_results["read-soul"]
+            assert "DREAM_EXISTING_USER_MARKER" in tool_results["read-user"]
+            assert existing_memory in tool_results["read-memory"]
+            assert existing_wiki in tool_results["read-wiki"]
+            return LLMResponse(content=None, finish_reason="tool_calls", tool_calls=[
+                ToolCallRequest(
+                    id="write-memory",
+                    name="write_file",
+                    arguments={"path": "memory/MEMORY.md", "content": updated_memory},
+                ),
+                ToolCallRequest(
+                    id="write-wiki",
+                    name="write_file",
+                    arguments={"path": "memory/wiki/existing.md", "content": updated_wiki},
+                ),
+            ])
+        assert "Successfully wrote" in tool_results["write-memory"]
+        assert "Successfully wrote" in tool_results["write-wiki"]
         import_id = import_id_from_prompt(prompt)
-        return LLMResponse(content=f"DREAM-IMPORT-COMPLETE:{import_id}")
+        return LLMResponse(content=f"DREAM-IMPORT-COMPLETE:{import_id}", finish_reason="stop")
 
     provider.chat_stream_with_retry = AsyncMock(side_effect=chat)
     loop = AgentLoop(
@@ -351,14 +403,47 @@ async def test_import_turn_does_not_persist_a_dream_session(tmp_path):
         context_window_tokens=100_000,
     )
     store = loop.context.memory
+    store.write_soul("DREAM_EXISTING_SOUL_MARKER")
+    store.write_user("DREAM_EXISTING_USER_MARKER")
+    store.write_memory(f"# Memory\n{existing_memory}")
+    store.wiki_dir.mkdir(parents=True, exist_ok=True)
+    (store.wiki_dir / "existing.md").write_text(f"# Wiki\n{existing_wiki}", encoding="utf-8")
+    store.git.init()
+    imported = import_markdown(
+        store,
+        "temporary.md",
+        f"# Temporary\n{source_marker}\nDo not persist the prompt",
+    )
     try:
-        import_markdown(store, "temporary.md", "# Temporary\nDo not persist the prompt")
-        result = await run_dream(loop, commit_prefix="dream: manual run")
+        logs: list[str] = []
+        sink = logger.add(lambda message: logs.append(str(message)), format="{message}")
+        try:
+            result = await run_dream(loop, commit_prefix="dream: manual run")
+        finally:
+            logger.remove(sink)
 
         assert result.error is None
+        assert model_calls == 3
+        assert result.changed is True
+        assert store.read_memory() == updated_memory
+        assert (store.wiki_dir / "existing.md").read_text(encoding="utf-8") == updated_wiki
+        [entry] = store.imports.list_entries()
+        assert entry["id"] == imported["id"] and entry["status"] == "archived"
         assert await loop.sessions.state.list_sessions() == []
+        assert not store.history_file.exists() or source_marker not in store.history_file.read_text(
+            encoding="utf-8",
+        )
+        log_text = "\n".join(logs)
+        for private_text in (source_marker, private_argument):
+            assert private_text not in log_text
     finally:
-        await loop.sessions.state.aclose()
+        await loop.aclose()
+
+    reopened = SessionManager(tmp_path)
+    try:
+        assert await reopened.state.list_sessions() == []
+    finally:
+        await reopened.state.aclose()
 
 
 @pytest.mark.asyncio

@@ -194,6 +194,7 @@ class WebUICommandRouter:
             gateway.session_manager,
             gateway.attachments,
         )
+        self._outbound.set_conversation_path_publisher(self.publish_conversation_path)
         self._session_access = (
             WebuiSessionAccess(gateway.session_manager)
             if gateway.session_manager is not None

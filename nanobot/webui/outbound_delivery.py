@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
@@ -128,9 +128,15 @@ class WebUIOutboundDelivery:
         self._transcripts = transcripts
         self._temporary_chats = temporary_chats
         self._session_projection = session_projection
+        self._conversation_path_publisher: Callable[[str], Awaitable[None]] | None = None
         self._context_graph = ContextGraphObserver(transcripts.sessions)
         self._stream_text_buffers: dict[tuple[str, str], _StreamBuffer] = {}
         self._reasoning_text_buffers: dict[tuple[str, str], _StreamBuffer] = {}
+
+    def set_conversation_path_publisher(
+        self, publisher: Callable[[str], Awaitable[None]],
+    ) -> None:
+        self._conversation_path_publisher = publisher
 
     async def _project_notification(self, msg: OutboundMessage) -> NotificationProjection | None:
         event = msg.event
@@ -356,6 +362,8 @@ class WebUIOutboundDelivery:
                 turn_owner=turn_owner if isinstance(turn_owner, str) else None,
             )
             await self.session_updated(msg.chat_id, scope=scope)
+            if self._conversation_path_publisher is not None:
+                await self._conversation_path_publisher(msg.chat_id)
             return
         if isinstance(event, SubagentTaskChanged):
             if recipients:

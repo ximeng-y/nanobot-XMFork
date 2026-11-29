@@ -23,7 +23,6 @@ from websockets.http11 import Response as WsResponse
 from websockets.protocol import CONNECTING
 
 from nanobot.bus.events import OutboundMessage
-from nanobot.bus.outbound_events import TurnEndEvent
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.base import BaseChannel
 from nanobot.channels.websocket.attachment_policy import (
@@ -1128,8 +1127,6 @@ class WebSocketChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         await self._outbound.send(msg)
-        if isinstance(msg.event, TurnEndEvent):
-            await self._commands.publish_conversation_path(msg.chat_id)
 
     def can_batch_send(self, previous: OutboundMessage, following: OutboundMessage) -> bool:
         return self._outbound.can_batch_send(previous, following)

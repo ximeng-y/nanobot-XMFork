@@ -98,6 +98,7 @@ async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
                         _session_policy=SessionPolicy(
                             persist=False,
                             log_content=False,
+                            allow_memory=True,
                         ),
                     )
                     if not MemoryStore.dream_run_completed(response):

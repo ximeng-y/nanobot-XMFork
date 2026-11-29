@@ -86,6 +86,12 @@ class SessionPolicy:
     persist: bool = True
     log_content: bool = True
     disabled_tools: frozenset[str] = frozenset()
+    allow_memory: bool = False
+
+    @property
+    def include_memory(self) -> bool:
+        """非持久会话仅在显式授权时可访问长期记忆。"""
+        return self.persist or self.allow_memory
 
 
 @dataclass(frozen=True)

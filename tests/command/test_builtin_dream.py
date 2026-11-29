@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from dulwich import porcelain
 
+from nanobot.agent.loop import AgentLoop
 from nanobot.agent.memory import MemoryStore
 from nanobot.bus.events import InboundMessage, OutboundMessage
+from nanobot.bus.queue import MessageBus
 from nanobot.command.application import build_help_text, builtin_command_palette
 from nanobot.command.builtin import (
     cmd_dream,
@@ -16,6 +20,7 @@ from nanobot.command.builtin import (
     cmd_dream_restore,
 )
 from nanobot.command.router import CommandContext
+from nanobot.providers.base import GenerationSettings, LLMResponse, ToolCallRequest
 from nanobot.session.manager import SessionManager
 from nanobot.utils.gitstore import CommitInfo
 
@@ -226,6 +231,97 @@ async def test_dream_internal_run_silences_progress(tmp_path) -> None:
     assert (completion.channel, completion.chat_id) == ("feishu", "chat1")
     assert completion.content.startswith("Dream completed")
     assert progress_sentinel not in completion.content
+
+
+@pytest.mark.asyncio
+async def test_dream_command_imports_markdown_into_memory_with_real_loop(tmp_path) -> None:
+    existing_memory = "COMMAND_DREAM_EXISTING_MEMORY_MARKER"
+    existing_wiki = "COMMAND_DREAM_EXISTING_WIKI_MARKER"
+    updated_memory = "# Memory\nCOMMAND_DREAM_DISTILLED_MEMORY_MARKER"
+    updated_wiki = "# Wiki\nCOMMAND_DREAM_DISTILLED_WIKI_MARKER"
+    source_marker = "COMMAND_DREAM_PRIVATE_SOURCE_MARKER"
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    provider.supports_tools = True
+    provider.generation = GenerationSettings()
+    provider.estimate_prompt_tokens.return_value = (1_000, "test-provider")
+    model_calls = 0
+
+    async def chat(**kwargs):
+        nonlocal model_calls
+        model_calls += 1
+        messages = kwargs["messages"]
+        prompt = "\n".join(str(message.get("content", "")) for message in messages)
+        if model_calls == 1:
+            assert existing_memory in messages[0]["content"]
+            return LLMResponse(content=None, finish_reason="tool_calls", tool_calls=[
+                ToolCallRequest(
+                    id="read-memory", name="read_file", arguments={"path": "memory/MEMORY.md"},
+                ),
+                ToolCallRequest(
+                    id="read-wiki", name="read_file", arguments={"path": "memory/wiki/existing.md"},
+                ),
+            ])
+        tool_results = {
+            message["tool_call_id"]: message["content"]
+            for message in messages
+            if message["role"] == "tool"
+        }
+        if model_calls == 2:
+            assert existing_memory in tool_results["read-memory"]
+            assert existing_wiki in tool_results["read-wiki"]
+            return LLMResponse(content=None, finish_reason="tool_calls", tool_calls=[
+                ToolCallRequest(
+                    id="write-memory",
+                    name="write_file",
+                    arguments={"path": "memory/MEMORY.md", "content": updated_memory},
+                ),
+                ToolCallRequest(
+                    id="write-wiki",
+                    name="write_file",
+                    arguments={"path": "memory/wiki/existing.md", "content": updated_wiki},
+                ),
+            ])
+        assert "Successfully wrote" in tool_results["write-memory"]
+        assert "Successfully wrote" in tool_results["write-wiki"]
+        import_id = prompt.split("File ID: `", 1)[1].split("`", 1)[0]
+        return LLMResponse(content=f"DREAM-IMPORT-COMPLETE:{import_id}", finish_reason="stop")
+
+    provider.chat_stream_with_retry = AsyncMock(side_effect=chat)
+    bus = MessageBus()
+    loop = AgentLoop(
+        bus=bus,
+        provider=provider,
+        workspace=tmp_path,
+        context_window_tokens=100_000,
+    )
+    store = loop.context.memory
+    store.write_memory(f"# Memory\n{existing_memory}")
+    store.wiki_dir.mkdir(parents=True, exist_ok=True)
+    (store.wiki_dir / "existing.md").write_text(f"# Wiki\n{existing_wiki}", encoding="utf-8")
+    store.git.init()
+    source = f"# Imported\n{source_marker}"
+    imported = store.imports.import_bytes(
+        "manual.md",
+        base64.b64encode(source.encode("utf-8")).decode("ascii"),
+    )
+    msg = InboundMessage(channel="cli", sender_id="u1", chat_id="direct", content="/dream")
+    ctx = CommandContext(msg=msg, session=None, key=msg.session_key, raw="/dream", args="", loop=loop)
+    try:
+        immediate = await cmd_dream(ctx)
+        assert immediate.content == "Dreaming..."
+        completion = await asyncio.wait_for(bus.consume_outbound(), timeout=10)
+
+        assert model_calls == 3
+        assert completion.content.startswith("Dream completed")
+        assert "no memory changes" not in completion.content
+        assert store.read_memory() == updated_memory
+        assert (store.wiki_dir / "existing.md").read_text(encoding="utf-8") == updated_wiki
+        [entry] = store.imports.list_entries()
+        assert entry["id"] == imported["id"] and entry["status"] == "archived"
+        assert await loop.sessions.state.list_sessions() == []
+    finally:
+        await loop.aclose()
 
 
 @pytest.mark.parametrize("command,handler", [("/dream-log", cmd_dream_log), ("/dream-restore", cmd_dream_restore)])

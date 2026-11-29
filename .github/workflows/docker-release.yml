@@ -1,0 +1,164 @@
+name: Publish Fork Docker Image
+run-name: Docker ${{ inputs.tag || github.ref_name }}
+
+on:
+  push:
+    tags:
+      - 'v*-xm.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Fork tag (for example, v0.4.2-xm.3)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Resolve Fork image version
+        id: version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          match = re.fullmatch(r"v(\d+\.\d+\.\d+(?:\.(?:dev|post)\d+)?)-xm\.(\d+)", tag)
+          if not match:
+              raise SystemExit("Select an existing vX.Y.Z-xm.N Fork tag.")
+          version = f"{match[1]}+xm.{match[2]}"
+          image = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}"
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"tag={tag}\nversion={version}\nimage={image}\n")
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tagged source version
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          if project["project"]["version"] != os.environ["VERSION"]:
+              raise SystemExit("The Fork tag and Python package version do not match.")
+          PY
+
+      - name: Build gateway and WebUI image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.version.outputs.image }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --tag "$IMAGE:$TAG" .
+
+      - name: Check built package version
+        shell: bash
+        env:
+          IMAGE: ${{ steps.version.outputs.image }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker run --rm --entrypoint python \
+            --env "EXPECTED_VERSION=$VERSION" "$IMAGE:$TAG" \
+            -c 'import os; from importlib.metadata import version; actual = version("nanobot-ai"); print(actual); assert actual == os.environ["EXPECTED_VERSION"]'
+
+      - name: Publish image to GHCR
+        shell: bash
+        env:
+          IMAGE: ${{ steps.version.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG"
+
+      - name: Prepare Release image instructions
+        shell: bash
+        env:
+          IMAGE: ${{ steps.version.outputs.image }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          image = os.environ["IMAGE"]
+          reference = f"{image}:{os.environ['TAG']}"
+          inspected = json.loads(subprocess.check_output(["docker", "image", "inspect", reference], text=True))[0]
+          pinned = next(item for item in inspected["RepoDigests"] if item.startswith(f"{image}@"))
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", pinned.split("@", 1)[1]):
+              raise SystemExit("The pushed image did not report a valid registry digest.")
+          source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          directory = Path(".XMTEMP/docker-release")
+          directory.mkdir(parents=True, exist_ok=True)
+          asset = directory / "docker-image.txt"
+          asset.write_text(
+              f"Docker image: {reference}\n"
+              f"Pinned image: {pinned}\n"
+              f"Platform: linux/amd64\n"
+              f"Source commit: {source}\n\n"
+              f"Pull by version:\ndocker pull {reference}\n\n"
+              f"Pull the exact published image:\ndocker pull {pinned}\n\n"
+              "The image includes the gateway and its matching WebUI.\n"
+              "Keep your existing data mounts when replacing a container.\n",
+              encoding="utf-8",
+          )
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write(f"## Docker image\n\n`{reference}`\n\n```sh\ndocker pull {pinned}\n```\n")
+          PY
+
+      - name: Attach image instructions to Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "$TAG" \
+              --notes 'Docker image details and pull commands are available in the docker-image.txt asset.'
+          fi
+          gh release upload "$TAG" .XMTEMP/docker-release/docker-image.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Check anonymous image access
+        shell: bash
+        env:
+          IMAGE: ${{ steps.version.outputs.image }}
+        run: |
+          if docker --config "$PWD/.XMTEMP/docker-release/anonymous" manifest inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo 'Anonymous image access verified.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '::warning::Anonymous access could not be verified. On first publication, change the GHCR package visibility to Public in GitHub package settings.'
+            echo 'Anonymous access could not be verified. Check the GHCR package visibility and set it to Public before using the image without authentication.' >> "$GITHUB_STEP_SUMMARY"
+          fi

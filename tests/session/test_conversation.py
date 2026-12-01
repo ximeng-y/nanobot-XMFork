@@ -118,7 +118,7 @@ def test_legacy_checkpoint_anchor_preserves_archive_boundary_and_recompacts(tmp_
     reopened = manager.read_session_snapshot(session.key)
     assert reopened.last_archived == 3
     assert reopened.get_history() == [{"role": "assistant", "content": "answer2"}]
-    messages, node_ids, record_ids = reopened.conversation.archive_batch_for_projection(
+    messages, _, node_ids, record_ids = reopened.conversation.archive_batch_for_projection(
         reopened.messages,
         archive_end=len(reopened.messages),
     )

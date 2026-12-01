@@ -1518,10 +1518,11 @@ class TestCompactIdleSession:
         assert sent[-1]["content"] == _ARCHIVE_PROMPT
 
     @pytest.mark.asyncio
-    async def test_recompacted_branch_fallback_keeps_shared_prefix(
+    async def test_repeated_branch_fallback_keeps_context_without_duplicate_journal(
         self,
         real_consolidator,
         mock_provider,
+        store,
         runtime,
     ):
         tree = ConversationTree.from_messages([
@@ -1536,23 +1537,36 @@ class TestCompactIdleSession:
         )
         session = Session(key="websocket:branch-raw", conversation=tree)
         session.project_conversation()
-        session.commit_summary_checkpoint("summary for the second answer")
-        session.conversation = session.conversation.select(first_answer.id)
-        session.project_conversation()
 
         mock_provider.chat_stream_with_retry.side_effect = RuntimeError(
             "provider unavailable"
         )
-        fallback = await real_consolidator.archive_session(
+        first_fallback = await real_consolidator.archive_session(
+            session,
+            archive_end=len(session.messages),
+            runtime=runtime,
+        )
+        assert first_fallback is not None
+        assert "shared question" in first_fallback
+        assert "second answer" in first_fallback
+        session.commit_summary_checkpoint(first_fallback)
+
+        session.conversation = session.conversation.select(first_answer.id)
+        session.project_conversation()
+        second_fallback = await real_consolidator.archive_session(
             session,
             archive_end=len(session.messages),
             runtime=runtime,
         )
 
-        assert fallback is not None
-        assert "shared question" in fallback
-        assert "first answer" in fallback
-        assert "second answer" not in fallback
+        assert second_fallback is not None
+        assert "shared question" in second_fallback
+        assert "first answer" in second_fallback
+        assert "second answer" not in second_fallback
+        entries = store.read_unprocessed_history(since_cursor=0)
+        assert len(entries) == 2
+        assert sum("shared question" in entry["content"] for entry in entries) == 1
+        assert "first answer" in entries[1]["content"]
 
     @pytest.mark.asyncio
     async def test_reuses_real_prefix_for_webui_session_workspace(

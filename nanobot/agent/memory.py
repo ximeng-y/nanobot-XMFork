@@ -804,19 +804,20 @@ class MemoryArchiver:
         previous_summary: str | None,
         max_tokens: int,
         persist: bool = True,
+        journal_messages: list[dict[str, Any]] | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
     ) -> str:
-        raw = (
-            self.store.raw_archive(
-                messages,
-                session_key=session_key,
-                source_node_ids=source_node_ids,
-                source_record_ids=source_record_ids,
-            )
-            if persist
-            else self.store._build_raw_checkpoint(messages)
-        )
+        raw = self.store._build_raw_checkpoint(messages)
+        if persist:
+            journal = messages if journal_messages is None else journal_messages
+            if journal:
+                self.store.raw_archive(
+                    journal,
+                    session_key=session_key,
+                    source_node_ids=source_node_ids,
+                    source_record_ids=source_record_ids,
+                )
         return self._combine_raw_checkpoint(
             raw,
             previous_summary=previous_summary,
@@ -868,6 +869,7 @@ class MemoryArchiver:
         fallback_max_tokens: int | None = None,
         provider_state: ProviderConversationState | None = None,
         persist: bool = True,
+        raw_journal_messages: list[dict[str, Any]] | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
     ) -> str | None:
@@ -886,6 +888,7 @@ class MemoryArchiver:
                     else runtime.generation.max_tokens
                 ),
                 persist=persist,
+                journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
             )
@@ -1051,7 +1054,7 @@ class MemoryArchiver:
         source_node_ids: tuple[str, ...] = ()
         source_record_ids: tuple[str, ...] = ()
         if session.conversation is not None:
-            messages, source_node_ids, source_record_ids = (
+            messages, raw_journal_messages, source_node_ids, source_record_ids = (
                 session.conversation.archive_batch_for_projection(
                     session.messages,
                     archive_end=archive_end,
@@ -1063,6 +1066,7 @@ class MemoryArchiver:
                 for message in session.messages[session.last_archived:archive_end]
                 if not message.get("_command") and not is_summary_checkpoint(message)
             ]
+            raw_journal_messages = messages
         if not messages:
             return None
         session_summary = session_summary_from_metadata(
@@ -1081,6 +1085,7 @@ class MemoryArchiver:
                 session_key=session.key,
                 previous_summary=previous_summary,
                 max_tokens=runtime.generation.max_tokens,
+                journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
             )
@@ -1104,6 +1109,7 @@ class MemoryArchiver:
                 session_key=session.key,
                 previous_summary=previous_summary,
                 max_tokens=runtime.generation.max_tokens,
+                journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
             )
@@ -1127,6 +1133,7 @@ class MemoryArchiver:
             request_tools=tools,
             previous_summary=previous_summary,
             input_token_budget=input_token_budget,
+            raw_journal_messages=raw_journal_messages,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
         )

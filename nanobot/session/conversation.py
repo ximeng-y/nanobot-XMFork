@@ -875,8 +875,13 @@ class ConversationTree:
         messages: Sequence[Mapping[str, Any]],
         *,
         archive_end: int,
-    ) -> tuple[list[dict[str, Any]], tuple[str, ...], tuple[str, ...]]:
-        """Return branch context and globally deduplicated source IDs for an archive."""
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        tuple[str, ...],
+        tuple[str, ...],
+    ]:
+        """Return full branch context and only unarchived records for the journal."""
         raw_end, _ = self._raw_end_for_projection(
             messages,
             archive_end,
@@ -887,7 +892,8 @@ class ConversationTree:
             set(checkpoint.covered_record_ids) if checkpoint else set()
         )
         archived = set(self.archived_record_ids)
-        selected_records: list[dict[str, Any]] = []
+        context_records: list[dict[str, Any]] = []
+        journal_records: list[dict[str, Any]] = []
         selected_record_ids: list[str] = []
         selected_node_ids: list[str] = []
         offset = 0
@@ -904,15 +910,17 @@ class ConversationTree:
                 record = self.record(record_id)
                 if record.get("_command") or is_summary_checkpoint(record):
                     continue
-                selected_records.append(record)
+                context_records.append(record)
                 if record_id in archived:
                     continue
                 touched = True
+                journal_records.append(record)
                 selected_record_ids.append(record_id)
             if touched:
                 selected_node_ids.append(node.id)
         return (
-            selected_records,
+            context_records,
+            journal_records,
             tuple(dict.fromkeys(selected_node_ids)),
             tuple(selected_record_ids),
         )

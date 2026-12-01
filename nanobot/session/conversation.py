@@ -883,7 +883,9 @@ class ConversationTree:
             error_message="archive history is not a prefix of the selected path",
         )
         checkpoint = self.summary_for_path()
-        branch_covered = set(checkpoint.covered_record_ids) if checkpoint else set()
+        branch_covered: set[str] = (
+            set(checkpoint.covered_record_ids) if checkpoint else set()
+        )
         archived = set(self.archived_record_ids)
         selected_records: list[dict[str, Any]] = []
         selected_record_ids: list[str] = []

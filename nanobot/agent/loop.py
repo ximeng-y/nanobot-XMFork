@@ -2275,13 +2275,14 @@ class AgentLoop:
                 checkpoint = session.conversation.summary_for_path(replay_node)
             last_archived = 0
             if checkpoint is not None:
-                marker = {
-                    "role": "user",
-                    "content": SUMMARY_CONTINUATION_TEXT,
-                    HIDDEN_HISTORY_META: True,
-                }
                 insertion = len(checkpoint.covered_record_ids)
-                path_records.insert(insertion, marker)
+                if checkpoint.summary:
+                    marker = {
+                        "role": "user",
+                        "content": SUMMARY_CONTINUATION_TEXT,
+                        HIDDEN_HISTORY_META: True,
+                    }
+                    path_records.insert(insertion, marker)
                 last_archived = insertion
             history_session = dataclasses.replace(
                 session,

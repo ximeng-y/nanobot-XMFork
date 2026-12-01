@@ -205,7 +205,12 @@ class MessageNode:
 
 @dataclass(frozen=True)
 class SummaryCheckpoint:
-    """A path-specific context compression boundary."""
+    """A path-specific context compression boundary.
+
+    An empty summary records a migrated legacy replay offset.  It keeps that
+    boundary local to the source path without pretending the global archive
+    deduplication set describes every branch.
+    """
 
     summary: str
     source_node_ids: tuple[str, ...]
@@ -327,15 +332,10 @@ class ConversationTree:
         messages = self.project_records()
         checkpoint = self.summary_for_path()
         if checkpoint is None:
-            archived = set(self.archived_record_ids)
-            archived_record_count = 0
-            for node in self.selected_path():
-                for record_id in node.record_ids:
-                    if record_id not in archived:
-                        return messages, archived_record_count, None
-                    archived_record_count += 1
-            return messages, archived_record_count, None
+            return messages, 0, None
         insertion = len(checkpoint.covered_record_ids)
+        if not checkpoint.summary:
+            return messages, insertion, None
         marker = {
             "role": "user",
             "content": SUMMARY_CONTINUATION_TEXT,
@@ -1306,7 +1306,7 @@ class ConversationTree:
         archive_end = min(max(last_archived, 0), len(data))
         archived_record_ids = tuple(f"legacy-record:{index}" for index in range(archive_end))
         tree = replace(tree, archived_record_ids=archived_record_ids)
-        if summary and archive_end > 0:
+        if archive_end > 0:
             archived_path = tree.path_to(tree.active_leaf_id)
             covered: list[str] = []
             boundary: str | None = None
@@ -1322,7 +1322,7 @@ class ConversationTree:
             if boundary is None and covered:
                 boundary = covered[-1]
             covered_records = archived_record_ids
-            if covered_records:
+            if summary and covered_records:
                 tree = tree.commit_checkpoint(
                     summary,
                     covered_node_ids=covered,
@@ -1330,6 +1330,19 @@ class ConversationTree:
                     boundary_node_id=boundary,
                     last_active=datetime.now().isoformat(),
                 )
+            elif boundary is not None:
+                path_ids = tuple(node.id for node in archived_path)
+                checkpoint = SummaryCheckpoint(
+                    summary="",
+                    source_node_ids=path_ids[: path_ids.index(boundary) + 1],
+                    source_record_ids=covered_records,
+                    covered_record_ids=covered_records,
+                    covered_node_ids=tuple(covered),
+                    boundary_node_id=boundary,
+                    readonly_through=-1,
+                    last_active=datetime.now().isoformat(),
+                )
+                tree = replace(tree, checkpoints=tree.checkpoints + (checkpoint,))
         return tree
 
     def fork_prefix(self, target_node_id: str, *, include_target: bool = False) -> list[dict[str, Any]]:

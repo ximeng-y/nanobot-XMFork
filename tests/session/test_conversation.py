@@ -164,3 +164,40 @@ def test_legacy_archive_boundary_without_summary_survives_reopen(tmp_path):
     reloaded = manager.read_session_snapshot(session.key)
     assert reloaded.last_archived == 2
     assert reloaded.get_history() == [{"role": "user", "content": "new question"}]
+
+
+def test_checkpoint_on_one_reply_version_does_not_truncate_another_version():
+    tree = ConversationTree.from_messages([
+        {"role": "user", "content": "shared question"},
+        {"role": "assistant", "content": "first answer"},
+    ])
+    first_answer = tree.visible_nodes()[1]
+    tree, _ = tree.add_assistant_version(
+        first_answer.id,
+        [{"role": "assistant", "content": "second answer"}],
+        text="second answer",
+    )
+    session = Session(key="websocket:branch-summary", conversation=tree)
+    session.project_conversation()
+    session.commit_summary_checkpoint("summary for the second answer")
+
+    reopened_first = session.conversation.select(first_answer.id)
+    session.conversation = reopened_first
+    session.project_conversation()
+
+    assert session.last_archived == 0
+    assert "_last_summary" not in session.metadata
+    assert [
+        message["content"] for message in session.get_history()
+    ] == ["shared question", "first answer"]
+
+    session.add_message("user", "follow-up on the first answer")
+    session.synchronize_conversation()
+    assert session.last_archived == 0
+    assert [
+        message["content"] for message in session.get_history()
+    ] == [
+        "shared question",
+        "first answer",
+        "follow-up on the first answer",
+    ]

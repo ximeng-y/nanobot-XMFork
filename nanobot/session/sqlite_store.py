@@ -29,10 +29,10 @@ from nanobot.session.manager import (
 from nanobot.session.model_selection import SESSION_MODEL_KEYS, SessionModelPreset
 from nanobot.session.summary import is_summary_checkpoint
 from nanobot.session.types import PARENT_SESSION_KEY, SESSION_TYPE_KEY
+from nanobot.webui.session_identity import is_webui_session_key
 
 _CHECKPOINT = "runtime_checkpoint"
 _INPUTS = ("pending_user_followups",)
-_CONVERSATION_SESSION_PREFIX = "websocket:"
 _T = TypeVar("_T")
 
 # The expression below defines the v6 partial index and must stay stable for upgrades.
@@ -364,7 +364,7 @@ class SqliteSessionStore:
                 session.last_archived = row["last_archived"]
                 return session
             tree = conversation_store.load_tree(db, key)
-            if tree is None and key.startswith(_CONVERSATION_SESSION_PREFIX):
+            if tree is None and is_webui_session_key(key):
                 summary = session.metadata.get("_last_summary")
                 summary_text = (
                     str(cast(dict[str, Any], summary).get("text", ""))
@@ -427,7 +427,7 @@ class SqliteSessionStore:
 
     def save(self, session: Session, *, message_start: int = 0) -> None:
         """Commit history, optionally skipping a prefix verified at this revision."""
-        if session.conversation is None and session.key.startswith(_CONVERSATION_SESSION_PREFIX):
+        if session.conversation is None and is_webui_session_key(session.key):
             summary = session.metadata.get("_last_summary")
             summary_text = (
                 str(cast(dict[str, Any], summary).get("text", ""))

@@ -292,21 +292,56 @@ class ConversationTree:
             for record_id in node.record_ids
         ]
 
+    def _raw_end_for_projection(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        archive_end: int,
+        *,
+        error_message: str,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Map a visible projection boundary back to the raw selected-path prefix."""
+        if not 0 <= archive_end <= len(messages):
+            raise ValueError("invalid summary boundary")
+        projected = [
+            deepcopy(dict(message))
+            for message in messages[:archive_end]
+            if not is_summary_checkpoint(message)
+        ]
+        raw_records = self.project_records()
+        visible_raw = [
+            (index, record)
+            for index, record in enumerate(raw_records)
+            if not is_summary_checkpoint(record)
+        ]
+        if (
+            len(projected) > len(visible_raw)
+            or [record for _, record in visible_raw[:len(projected)]] != projected
+        ):
+            raise ValueError(error_message)
+        if not projected:
+            return 0, raw_records
+        return visible_raw[len(projected) - 1][0] + 1, raw_records
+
     def project_session_messages(self) -> tuple[list[dict[str, Any]], int, str | None]:
         """Project the active path into the legacy linear session representation."""
         messages = self.project_records()
         checkpoint = self.summary_for_path()
         if checkpoint is None:
-            return messages, 0, None
+            archived = set(self.archived_record_ids)
+            archived_record_count = 0
+            for node in self.selected_path():
+                for record_id in node.record_ids:
+                    if record_id not in archived:
+                        return messages, archived_record_count, None
+                    archived_record_count += 1
+            return messages, archived_record_count, None
         insertion = len(checkpoint.covered_record_ids)
         marker = {
             "role": "user",
             "content": SUMMARY_CONTINUATION_TEXT,
             HIDDEN_HISTORY_META: True,
         }
-        if insertion < len(messages) and is_summary_checkpoint(messages[insertion]):
-            insertion += 1
-        else:
+        if not any(is_summary_checkpoint(message) for message in messages):
             messages.insert(insertion, marker)
         return messages, insertion, checkpoint.summary
 
@@ -724,29 +759,23 @@ class ConversationTree:
         last_active: str,
     ) -> ConversationTree:
         """Commit an archive boundary measured on the session message projection."""
-        if not 0 <= archive_end <= len(messages):
-            raise ValueError("invalid summary boundary")
-        raw_records = self.project_records()
+        raw_end, _ = self._raw_end_for_projection(
+            messages,
+            archive_end,
+            error_message="summary history is not a prefix of the selected path",
+        )
         record_ids = [
             record_id for node in self.selected_path() for record_id in node.record_ids
         ]
-        visible_records = [
-            deepcopy(dict(message))
-            for message in messages[:archive_end]
-            if not is_summary_checkpoint(message)
-        ]
-        covered_count = len(visible_records)
-        if raw_records[:covered_count] != visible_records:
-            raise ValueError("summary history is not a prefix of the selected path")
         covered_nodes: list[str] = []
         boundary_node_id: str | None = None
         record_offset = 0
         for node in self.selected_path():
             next_offset = record_offset + len(node.record_ids)
-            if next_offset <= covered_count:
+            if next_offset <= raw_end:
                 covered_nodes.append(node.id)
                 record_offset = next_offset
-            elif record_offset <= covered_count < next_offset:
+            elif record_offset < raw_end < next_offset:
                 boundary_node_id = node.id
                 break
             else:
@@ -756,7 +785,7 @@ class ConversationTree:
         return self.commit_checkpoint(
             summary,
             covered_node_ids=covered_nodes,
-            covered_record_ids=record_ids[:covered_count],
+            covered_record_ids=record_ids[:raw_end],
             boundary_node_id=boundary_node_id,
             last_active=last_active,
         )
@@ -848,19 +877,11 @@ class ConversationTree:
         archive_end: int,
     ) -> tuple[list[dict[str, Any]], tuple[str, ...], tuple[str, ...]]:
         """Return the selected-path source batch up to a legacy projection boundary."""
-        if not 0 <= archive_end <= len(messages):
-            raise ValueError("invalid summary boundary")
-        raw_end = sum(
-            not is_summary_checkpoint(message)
-            for message in messages[:archive_end]
+        raw_end, _ = self._raw_end_for_projection(
+            messages,
+            archive_end,
+            error_message="archive history is not a prefix of the selected path",
         )
-        raw_records = self.project_records()
-        if raw_records[:raw_end] != [
-            deepcopy(dict(message))
-            for message in messages[:archive_end]
-            if not is_summary_checkpoint(message)
-        ]:
-            raise ValueError("archive history is not a prefix of the selected path")
         archived = set(self.archived_record_ids)
         selected_records: list[dict[str, Any]] = []
         selected_record_ids: list[str] = []
@@ -1282,22 +1303,26 @@ class ConversationTree:
             ),
             active_leaf_id=active_parent,
         )
-        if summary and last_archived > 0:
+        archive_end = min(max(last_archived, 0), len(data))
+        archived_record_ids = tuple(f"legacy-record:{index}" for index in range(archive_end))
+        tree = replace(tree, archived_record_ids=archived_record_ids)
+        if summary and archive_end > 0:
             archived_path = tree.path_to(tree.active_leaf_id)
             covered: list[str] = []
             boundary: str | None = None
             record_offset = 0
             for node in archived_path:
-                boundary = node.id
-                if record_offset + len(node.record_ids) <= last_archived:
+                next_offset = record_offset + len(node.record_ids)
+                if next_offset <= archive_end:
                     covered.append(node.id)
-                record_offset += len(node.record_ids)
-            if covered:
-                covered_records = tuple(
-                    record_id
-                    for node_id in covered
-                    for record_id in tree.node(node_id).record_ids
-                )
+                elif record_offset < archive_end < next_offset:
+                    boundary = node.id
+                    break
+                record_offset = next_offset
+            if boundary is None and covered:
+                boundary = covered[-1]
+            covered_records = archived_record_ids
+            if covered_records:
                 tree = tree.commit_checkpoint(
                     summary,
                     covered_node_ids=covered,
@@ -1345,10 +1370,20 @@ class ConversationTree:
             if checkpoint.source_node_ids
             and set(checkpoint.source_node_ids) <= selected_nodes
         )
-        archived = tuple(
-            record_id
-            for record_id in self.archived_record_ids
-            if record_id in record_ids
+        archived_set = set(self.archived_record_ids)
+        leading_archived: list[str] = []
+        for node in self.selected_path():
+            for record_id in node.record_ids:
+                if record_id not in archived_set:
+                    break
+                leading_archived.append(record_id)
+            else:
+                continue
+            break
+        archived = (
+            tuple(record_id for record_id in leading_archived if record_id in record_ids)
+            if set(leading_archived) <= record_ids
+            else ()
         )
         return ConversationTree(
             nodes=nodes,

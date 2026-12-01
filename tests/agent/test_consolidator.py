@@ -628,12 +628,23 @@ class TestCompactIdleSession:
         append = store._append_history_record
         writes = 0
 
-        def fail_second(content, *, session_key=None):
+        def fail_second(
+            content,
+            *,
+            session_key=None,
+            source_node_ids=(),
+            source_record_ids=(),
+        ):
             nonlocal writes
             writes += 1
             if writes == 2:
                 raise OSError("disk full")
-            return append(content, session_key=session_key)
+            return append(
+                content,
+                session_key=session_key,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
+            )
 
         with monkeypatch.context() as patcher:
             patcher.setattr(store, "_append_history_record", fail_second)

@@ -4,7 +4,9 @@ from dataclasses import replace
 import pytest
 
 from nanobot.session.conversation import ConversationTree, sanitize_request_descriptor
+from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.manager import Session, SessionManager
+from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT, is_summary_checkpoint
 
 
 @pytest.mark.parametrize("temporary", [False, True])
@@ -97,3 +99,68 @@ def test_administrative_edit_preserves_original_version_and_descendants(tmp_path
         "original", "answer",
     ]
     assert session.conversation.version_position(session.conversation.visible_nodes()[0].id)[1] == 2
+
+
+def test_legacy_checkpoint_anchor_preserves_archive_boundary_and_recompacts(tmp_path):
+    manager = SessionManager(tmp_path)
+    session = manager.get_or_create("websocket:legacy-anchor")
+    session.messages = [
+        {"role": "user", "content": "round1"},
+        {"role": "assistant", "content": "answer1"},
+        {"role": "user", "content": "round2"},
+        {"role": "user", "content": SUMMARY_CONTINUATION_TEXT, HIDDEN_HISTORY_META: True},
+        {"role": "assistant", "content": "answer2"},
+    ]
+    session.last_archived = 3
+    session.metadata["_last_summary"] = {"text": "round1 and round2"}
+    manager.save(session)
+
+    reopened = manager.read_session_snapshot(session.key)
+    assert reopened.last_archived == 3
+    assert reopened.get_history() == [{"role": "assistant", "content": "answer2"}]
+    messages, node_ids, record_ids = reopened.conversation.archive_batch_for_projection(
+        reopened.messages,
+        archive_end=len(reopened.messages),
+    )
+    assert [message["content"] for message in messages] == ["answer2"]
+    assert node_ids and record_ids
+
+    round2 = next(
+        node for node in reopened.conversation.visible_nodes()
+        if node.role == "user" and node.text == "round2"
+    )
+    forked = reopened.conversation.fork_tree_at(round2.id, include_target=True)
+    assert forked.checkpoints
+    assert forked.project_session_messages()[1] == 3
+
+    reopened.commit_summary_checkpoint(
+        "updated summary",
+        insert_at=len(reopened.messages),
+    )
+    manager.save(reopened)
+    reloaded = manager.read_session_snapshot(session.key)
+    assert reloaded.last_archived == 5
+    assert reloaded.metadata["_last_summary"]["text"] == "updated summary"
+    assert sum(is_summary_checkpoint(message) for message in reloaded.messages) == 1
+
+
+def test_legacy_archive_boundary_without_summary_survives_reopen(tmp_path):
+    manager = SessionManager(tmp_path)
+    session = manager.get_or_create("websocket:legacy-empty-summary")
+    session.messages = [
+        {"role": "user", "content": "already archived"},
+        {"role": "assistant", "content": "old answer"},
+    ]
+    session.last_archived = 2
+    manager.save(session)
+
+    reopened = manager.read_session_snapshot(session.key)
+    assert reopened.last_archived == 2
+    assert "_last_summary" not in reopened.metadata
+    assert reopened.get_history() == []
+
+    reopened.add_message("user", "new question")
+    manager.save(reopened)
+    reloaded = manager.read_session_snapshot(session.key)
+    assert reloaded.last_archived == 2
+    assert reloaded.get_history() == [{"role": "user", "content": "new question"}]

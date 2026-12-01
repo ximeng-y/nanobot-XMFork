@@ -21,6 +21,7 @@ from nanobot.runtime_context import (
     RuntimeContextBlock,
     append_runtime_context,
 )
+from nanobot.session.conversation import ConversationTree
 from nanobot.session.manager import Session
 from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.prompt_templates import render_template
@@ -1515,6 +1516,43 @@ class TestCompactIdleSession:
             "new answer",
         ]
         assert sent[-1]["content"] == _ARCHIVE_PROMPT
+
+    @pytest.mark.asyncio
+    async def test_recompacted_branch_fallback_keeps_shared_prefix(
+        self,
+        real_consolidator,
+        mock_provider,
+        runtime,
+    ):
+        tree = ConversationTree.from_messages([
+            {"role": "user", "content": "shared question"},
+            {"role": "assistant", "content": "first answer"},
+        ])
+        first_answer = tree.visible_nodes()[1]
+        tree, _ = tree.add_assistant_version(
+            first_answer.id,
+            [{"role": "assistant", "content": "second answer"}],
+            text="second answer",
+        )
+        session = Session(key="websocket:branch-raw", conversation=tree)
+        session.project_conversation()
+        session.commit_summary_checkpoint("summary for the second answer")
+        session.conversation = session.conversation.select(first_answer.id)
+        session.project_conversation()
+
+        mock_provider.chat_stream_with_retry.side_effect = RuntimeError(
+            "provider unavailable"
+        )
+        fallback = await real_consolidator.archive_session(
+            session,
+            archive_end=len(session.messages),
+            runtime=runtime,
+        )
+
+        assert fallback is not None
+        assert "shared question" in fallback
+        assert "first answer" in fallback
+        assert "second answer" not in fallback
 
     @pytest.mark.asyncio
     async def test_reuses_real_prefix_for_webui_session_workspace(

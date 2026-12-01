@@ -876,12 +876,14 @@ class ConversationTree:
         *,
         archive_end: int,
     ) -> tuple[list[dict[str, Any]], tuple[str, ...], tuple[str, ...]]:
-        """Return the selected-path source batch up to a legacy projection boundary."""
+        """Return branch context and globally deduplicated source IDs for an archive."""
         raw_end, _ = self._raw_end_for_projection(
             messages,
             archive_end,
             error_message="archive history is not a prefix of the selected path",
         )
+        checkpoint = self.summary_for_path()
+        branch_covered = set(checkpoint.covered_record_ids) if checkpoint else set()
         archived = set(self.archived_record_ids)
         selected_records: list[dict[str, Any]] = []
         selected_record_ids: list[str] = []
@@ -895,13 +897,15 @@ class ConversationTree:
                 if offset >= raw_end:
                     break
                 offset += 1
-                if record_id in archived:
+                if record_id in branch_covered:
                     continue
                 record = self.record(record_id)
                 if record.get("_command") or is_summary_checkpoint(record):
                     continue
-                touched = True
                 selected_records.append(record)
+                if record_id in archived:
+                    continue
+                touched = True
                 selected_record_ids.append(record_id)
             if touched:
                 selected_node_ids.append(node.id)

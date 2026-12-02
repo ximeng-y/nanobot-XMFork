@@ -117,6 +117,7 @@ export function SettingsPage({
     onAdded?: (provider: string) => void;
   } | null>(null);
   const [confirmation, setConfirmation] = useState<SettingsConfirmation | null>(null);
+  const confirmationContentRef = useRef<HTMLDivElement>(null);
   const safeConfirmationActionRef = useRef<HTMLButtonElement>(null);
   const [automationDetailReturn, setAutomationDetailReturn] =
     useState<SessionAutomationJob | null>(null);
@@ -212,9 +213,16 @@ export function SettingsPage({
     registerExitGuard?.(requestExit);
     return () => registerExitGuard?.(null);
   }, [registerExitGuard, requestExit]);
-  useEffect(() => {
-    if (confirmation) safeConfirmationActionRef.current?.focus({ preventScroll: true });
+  const focusConfirmationStart = useCallback(() => {
+    if (!confirmation) return;
+    const target = confirmation.kind === "pending-restart"
+      ? confirmationContentRef.current
+      : safeConfirmationActionRef.current;
+    target?.focus({ preventScroll: true });
   }, [confirmation]);
+  useEffect(() => {
+    focusConfirmationStart();
+  }, [focusConfirmationStart]);
   const backToChat = () => registerExitGuard ? onBackToChat() : requestExit(onBackToChat);
   const requestLogout = onLogout ? () => setConfirmation({ kind: "logout" }) : undefined;
   const confirmLogout = () => {
@@ -683,11 +691,12 @@ export function SettingsPage({
     <DialogLayoutContext.Provider value={dialogLayoutAnchor}>
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-settings-canvas lg:flex-row">
       <Dialog open={confirmation !== null} onOpenChange={(open) => { if (!open) setConfirmation(null); }}>
-        {confirmation ? <DialogContent key={`${confirmation.kind}-${confirmation.kind === "pending-restart" ? confirmation.origin : "confirm"}`}
+        {confirmation ? <DialogContent ref={confirmationContentRef} tabIndex={-1}
+          key={`${confirmation.kind}-${confirmation.kind === "pending-restart" ? confirmation.origin : "confirm"}`}
           showCloseButton={false}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
-            safeConfirmationActionRef.current?.focus({ preventScroll: true });
+            focusConfirmationStart();
           }}>
           <DialogHeader>
             <DialogTitle>{confirmation.kind === "restart" ? t("settings.restartConfirm.title")
@@ -707,10 +716,10 @@ export function SettingsPage({
               <Button ref={safeConfirmationActionRef} variant="outline" onClick={() => setConfirmation(null)}>{t("common.cancel")}</Button>
               <Button variant="destructive" onClick={confirmLogout}>{t("settings.logoutConfirm.confirm")}</Button>
             </> : confirmation.origin === "logout" ? <>
-              <Button ref={safeConfirmationActionRef} variant="outline" onClick={leaveFromRestartPrompt}>{t("settings.exit.logoutWithoutRestart")}</Button>
+              <Button variant="outline" onClick={leaveFromRestartPrompt}>{t("settings.exit.logoutWithoutRestart")}</Button>
               <Button onClick={confirmRestart}>{t("settings.exit.restartAndStay")}</Button>
             </> : <>
-              <Button ref={safeConfirmationActionRef} variant="outline" onClick={leaveFromRestartPrompt}>{t("settings.exit.later")}</Button>
+              <Button variant="outline" onClick={leaveFromRestartPrompt}>{t("settings.exit.later")}</Button>
               <Button onClick={confirmRestart}>{t("app.system.restartAction")}</Button>
             </>}
           </DialogFooter>

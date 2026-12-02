@@ -53,7 +53,7 @@ function selectAutomationFilter(name: string) {
 describe("Settings system domains", () => {
   installSettingsViewTestHooks();
 
-  it("asks before leaving with pending changes and lets the user restart later", () => {
+  it("asks before leaving with pending changes and lets the user restart later", async () => {
     const leave = vi.fn();
     renderSettingsView({ initialSection: "runtime", initialSettings: {
       ...settingsPayload(), requires_restart: true, restart_required_sections: ["runtime"],
@@ -61,6 +61,7 @@ describe("Settings system domains", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
     const dialog = screen.getByRole("dialog", { name: "Restart before leaving?" });
     expect(leave).not.toHaveBeenCalled();
+    await waitFor(() => expect(dialog).toHaveFocus());
     expect(within(dialog).getByText("Your changes are saved. Restart to apply them.")).toBeVisible();
     expect(within(dialog).getAllByRole("button").map((button) => button.textContent)).toEqual([
       "Restart later", "Restart",
@@ -88,6 +89,7 @@ describe("Settings system domains", () => {
     fireEvent.click(within(sidebar).getByRole("button", { name: "Restart" }));
     const dialog = screen.getByRole("dialog", { name: "Restart nanobot?" });
     expect(restart).not.toHaveBeenCalled();
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus());
     expect(within(dialog).getByText("nanobot will restart. The connection will be temporarily interrupted.")).toBeVisible();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(restart).not.toHaveBeenCalled();
@@ -112,6 +114,7 @@ describe("Settings system domains", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     const logoutDialog = screen.getByRole("dialog", { name: "Sign out?" });
     expect(logout).not.toHaveBeenCalled();
+    await waitFor(() => expect(within(logoutDialog).getByRole("button", { name: "Cancel" })).toHaveFocus());
     expect(within(logoutDialog).getByText(
       "This disconnects this browser from the gateway and clears the login credentials saved in this browser.",
     )).toBeVisible();
@@ -120,6 +123,7 @@ describe("Settings system domains", () => {
     const restartDialog = await screen.findByRole("dialog", { name: "Restart before signing out?" });
     expect(logout).not.toHaveBeenCalled();
     expect(restart).not.toHaveBeenCalled();
+    await waitFor(() => expect(restartDialog).toHaveFocus());
     expect(within(restartDialog).getAllByRole("button").map((button) => button.textContent)).toEqual([
       "Sign out without restarting", "Restart now and stay in Settings",
     ]);

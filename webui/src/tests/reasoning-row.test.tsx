@@ -19,24 +19,42 @@ it("keeps the compact preview bounded without exposing hidden reasoning in a too
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 });
 
-it("bounds the preview and renders the current text as a multiline body when expanded", () => {
+it("bounds the preview and reveals the current text as a multiline body on demand", async () => {
+  const user = userEvent.setup();
   const text = "A long reasoning paragraph. ".repeat(2_000) + "\noriginal tail";
-  const { container, rerender } = render(<ReasoningRow text={text} streaming />);
-  const line = screen.getByTestId("activity-line");
+  const { container, rerender } = render(<ReasoningRow text={text} streaming collapsible />);
+  const disclosure = screen.getByRole("button", { name: text.slice(0, 512) + "…" });
 
-  expect(line.textContent).toBe(text.slice(0, 512) + "…");
+  expect(disclosure).toHaveAttribute("data-thread-disclosure", "");
+  expect(disclosure).toHaveAttribute("aria-expanded", "false");
+  expect(disclosure.textContent).toBe(text.slice(0, 512) + "…");
   expect(container.querySelector("[data-sheen-text]")).toBeNull();
+  expect(container.querySelector("[title]")).toBeNull();
   expect(screen.getByTestId("activity-reasoning-marker")).toHaveAttribute("data-state", "thinking");
+  expect(screen.queryByTestId("reasoning-body")).not.toBeInTheDocument();
+  expect(screen.queryByText(text)).not.toBeInTheDocument();
+  await user.hover(disclosure);
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  await user.unhover(disclosure);
 
-  rerender(<ReasoningRow text={text} streaming expanded />);
+  const bodyId = disclosure.getAttribute("aria-controls");
+  expect(bodyId).toBeTruthy();
+  await user.click(disclosure);
+  expect(disclosure).toHaveAttribute("aria-expanded", "true");
   const body = screen.getByTestId("reasoning-body");
+  expect(document.getElementById(bodyId!)).toBe(body);
   expect(body.textContent).toBe(text);
   expect(body).toHaveClass("whitespace-pre-wrap", "break-words");
-  expect(screen.queryByTestId("activity-line")).not.toBeInTheDocument();
+  expect(disclosure).toBeInTheDocument();
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
-  rerender(<ReasoningRow text={text + " latest tail"} streaming expanded />);
+
+  rerender(<ReasoningRow text={text + " latest tail"} streaming collapsible />);
+  expect(disclosure).toHaveAttribute("aria-expanded", "true");
   expect(body.textContent).toBe(text + " latest tail");
+
+  await user.click(disclosure);
+  expect(disclosure).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByTestId("reasoning-body")).not.toBeInTheDocument();
 });
 
 it("keeps the existing text animation for short active reasoning", () => {

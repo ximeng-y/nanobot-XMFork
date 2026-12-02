@@ -588,7 +588,7 @@ const ActivityMessageTimeline = memo(function ActivityMessageTimeline({
           key={message.id}
           text={message.reasoning ?? ""}
           streaming={active && !!message.reasoningStreaming}
-          expanded
+          collapsible
         />,
       );
       return;

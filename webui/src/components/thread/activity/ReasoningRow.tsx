@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, CircleDashed } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronRight, CircleDashed } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { formControlFocusClassName } from "@/components/ui/form-control";
+import { StreamingLabelSheen } from "@/components/ui/streaming-label-sheen";
 import { cn } from "@/lib/utils";
 
 import { ActivityStep } from "./ActivityStep";
@@ -11,38 +13,66 @@ export function ReasoningRow({
   text,
   streaming,
   className,
-  expanded = false,
+  collapsible = false,
 }: {
   text: string;
   streaming: boolean;
   className?: string;
-  expanded?: boolean;
+  collapsible?: boolean;
 }) {
   const { t } = useTranslation();
+  const bodyId = useId();
+  const [open, setOpen] = useState(false);
   const fallback = streaming
     ? t("message.reasoningStreaming", { defaultValue: "Thinking…" })
     : t("message.reasoning", { defaultValue: "Thinking" });
-  if (expanded) {
-    return (
-      <div className={cn("flex min-w-0 items-start gap-1.5", className)}>
-        <span className="mt-0.5 flex h-4 shrink-0 items-center">
-          <ReasoningMarker streaming={streaming} />
-        </span>
-        <div
-          data-testid="reasoning-body"
-          className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[13px] italic leading-5 text-muted-foreground/78"
-        >
-          {text || fallback}
-        </div>
-      </div>
-    );
-  }
   const preview = compactReasoningPreview(text) || fallback;
   // CSS ellipsis still lays out the full string, including the animated copy.
   const truncated = preview.length > 512;
   const label = truncated
     ? preview.slice(0, 512).replace(/[\uD800-\uDBFF]$/, "") + "…"
     : preview;
+
+  if (collapsible) {
+    return (
+      <div className={cn("min-w-0 py-0.5 text-[13px] leading-5", className)}>
+        <button
+          type="button"
+          data-thread-disclosure=""
+          aria-expanded={open}
+          aria-controls={bodyId}
+          className={cn(
+            "grid w-full min-w-0 grid-cols-[1.125rem_minmax(0,1fr)_0.875rem] items-center gap-1.5",
+            "rounded-sm text-start",
+            formControlFocusClassName,
+          )}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <span className="flex h-5 shrink-0 items-start justify-center pt-[3px]">
+            <ReasoningMarker streaming={streaming} />
+          </span>
+          <StreamingLabelSheen
+            active={streaming && !truncated}
+            className="min-w-0 truncate font-medium italic text-muted-foreground/78"
+          >
+            {label}
+          </StreamingLabelSheen>
+          {open
+            ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" aria-hidden />
+            : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" aria-hidden />}
+        </button>
+        {open ? (
+          <div
+            id={bodyId}
+            data-testid="reasoning-body"
+            className="ms-[1.625rem] mt-1 min-w-0 whitespace-pre-wrap break-words text-[13px] italic leading-5 text-muted-foreground/78"
+          >
+            {text || fallback}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <ActivityStep
       marker={<ReasoningMarker streaming={streaming} />}

@@ -159,6 +159,7 @@ async def maybe_generate_webui_title(
     session_key: str,
     provider: LLMProvider,
     model: str,
+    runtime_resolver: Callable[[], LLMRuntime | None] | None = None,
 ) -> bool:
     """Generate and persist a short title for a WebUI-owned session."""
     session = await sessions.state.read(session_key)
@@ -184,6 +185,19 @@ async def maybe_generate_webui_title(
     user_text, assistant_text = _title_inputs(session)
     if not user_text:
         return False
+
+    if runtime_resolver is not None:
+        try:
+            runtime = runtime_resolver()
+        except Exception:
+            logger.opt(exception=True).debug(
+                "Failed to resolve the webui title model for {}", session_key
+            )
+            return False
+        if runtime is None:
+            return False
+        provider = runtime.provider
+        model = runtime.model
 
     prompt = (
         "Generate a concise title for this chat.\n"
@@ -517,6 +531,7 @@ class WebuiTurnCoordinator:
     sessions: SessionManager
     schedule_background: Callable[[Awaitable[None]], None]
     recovery: RecoveryCoordinator | None = None
+    topic_runtime_resolver: Callable[[LLMRuntime], LLMRuntime | None] | None = None
 
     def subscribe(self) -> Callable[[], None]:
         """Subscribe this coordinator to runtime events."""
@@ -784,11 +799,17 @@ class WebuiTurnCoordinator:
             return
 
         async def _generate_title_and_notify() -> None:
+            runtime_resolver = (
+                (lambda: self.topic_runtime_resolver(title_llm))
+                if self.topic_runtime_resolver is not None
+                else None
+            )
             generated = await maybe_generate_webui_title(
                 sessions=self.sessions,
                 session_key=ctx.session_key,
                 provider=title_llm.provider,
                 model=title_llm.model,
+                runtime_resolver=runtime_resolver,
             )
             if generated:
                 await self._publish_session_metadata_updated(

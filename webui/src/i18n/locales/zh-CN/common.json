@@ -906,6 +906,14 @@
       "unsupportedModelList": "手动输入模型 ID。",
       "providerNotConfigured": "加载模型前请先配置此提供商。",
       "autoProviderCustomOnly": "自动选择提供商时，请手动输入模型 ID。",
+      "backgroundModels": "后台任务用模型",
+      "dreamModel": "记忆整理",
+      "dreamModelHelp": "用于定时和手动记忆整理。已经开始的运行会继续使用启动时选定的模型。",
+      "topicModel": "对话标题生成",
+      "topicModelHelp": "每次运行会沿用启动时选定的模型。已有标题和手动修改过的标题不会被重写。",
+      "followGlobalDefault": "跟随全局默认",
+      "legacyDefaultPreset": "旧版默认预设",
+      "followCurrentTurn": "跟随当前对话",
       "availableCount": "可用模型：{{count}} 个"
     },
     "notifications": {

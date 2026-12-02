@@ -48,7 +48,12 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import type { CodexFastMode, ModelAPIConfig, SettingsPayload } from "@/lib/types";
+import type {
+  CodexFastMode,
+  ModelAPIConfig,
+  SettingsPayload,
+  TopicModelMode,
+} from "@/lib/types";
 import { ProviderParameterFields, type RequestParameterDraft } from "@/components/settings/models/ProviderParameterFields";
 import { parseProviderObject, providerJsonValue } from "@/components/settings/models/providerForm";
 
@@ -77,6 +82,35 @@ function modelPresetValue(payload: SettingsPayload): string {
     payload.model_presets.find((preset) => !preset.is_default)?.name ??
     ""
   );
+}
+
+const BACKGROUND_PRESET_PREFIX = "preset:";
+
+function backgroundPresetValue(name: string | null | undefined): string {
+  return name ? `${BACKGROUND_PRESET_PREFIX}${name}` : "follow";
+}
+
+function backgroundPresetName(value: string): string | null {
+  return value.startsWith(BACKGROUND_PRESET_PREFIX)
+    ? value.slice(BACKGROUND_PRESET_PREFIX.length)
+    : null;
+}
+
+function topicModeValue(
+  mode: TopicModelMode,
+  preset: string | null,
+): string {
+  return mode === "preset" ? backgroundPresetValue(preset) : mode;
+}
+
+function topicSelection(value: string): {
+  mode: TopicModelMode;
+  preset: string | null;
+} {
+  const preset = backgroundPresetName(value);
+  return preset === null
+    ? { mode: value === "default" ? "default" : "current", preset: null }
+    : { mode: "preset", preset };
 }
 
 function suggestedPresetName(
@@ -235,6 +269,8 @@ export function ModelsSettings({
   onManageProviders,
   onSave,
   onSaveRequestSettings,
+  onSaveDreamBackgroundModel,
+  onSaveTopicBackgroundModel,
   onMigrate,
   onBeginCreate,
   onCancelCreate,
@@ -267,6 +303,11 @@ export function ModelsSettings({
   onManageProviders: (trigger: HTMLButtonElement) => void;
   onSave: () => void;
   onSaveRequestSettings: (values: Partial<RequestParameterDraft>) => Promise<void>;
+  onSaveDreamBackgroundModel: (preset: string | null) => Promise<string | null>;
+  onSaveTopicBackgroundModel: (
+    mode: TopicModelMode,
+    preset: string | null,
+  ) => Promise<string | null>;
   onMigrate: () => void;
   onBeginCreate: () => void;
   onCancelCreate: () => void;
@@ -296,7 +337,24 @@ export function ModelsSettings({
   const suggestedPresetNameRef = useRef<string | null>(null);
   const presetContextInitializedRef = useRef(false);
   const [editorRowKey, setEditorRowKey] = useState<string | null>(null);
+  const savedDreamModelPreset = settings.background_models?.dream.model_preset ?? null;
+  const savedTopicModelMode = settings.background_models?.topic_generation.model_mode ?? "current";
+  const savedTopicModelPreset = settings.background_models?.topic_generation.model_preset ?? null;
+  const [dreamModelSelection, setDreamModelSelection] = useState(
+    () => backgroundPresetValue(savedDreamModelPreset),
+  );
+  const [topicModelSelection, setTopicModelSelection] = useState(
+    () => topicModeValue(savedTopicModelMode, savedTopicModelPreset),
+  );
+  const [backgroundModelSaving, setBackgroundModelSaving] = useState<"dream" | "topic" | null>(null);
+  const [backgroundModelError, setBackgroundModelError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setDreamModelSelection(backgroundPresetValue(savedDreamModelPreset));
+  }, [savedDreamModelPreset]);
+  useEffect(() => {
+    setTopicModelSelection(topicModeValue(savedTopicModelMode, savedTopicModelPreset));
+  }, [savedTopicModelMode, savedTopicModelPreset]);
   useEffect(() => {
     if (presetNameError) presetNameInputRef.current?.focus();
   }, [presetNameError]);
@@ -307,6 +365,34 @@ export function ModelsSettings({
     }
   }, [creating]);
   const namedPresets = settings.model_presets.filter((preset) => !preset.is_default);
+  const dreamBackgroundDirty =
+    dreamModelSelection !== backgroundPresetValue(savedDreamModelPreset);
+  const topicBackgroundDirty =
+    topicModelSelection !== topicModeValue(savedTopicModelMode, savedTopicModelPreset);
+  const backgroundSelectionBusy = backgroundModelSaving !== null || saving || creatingSaving;
+  const saveDreamBackgroundSelection = async () => {
+    setBackgroundModelSaving("dream");
+    setBackgroundModelError(null);
+    const message = await onSaveDreamBackgroundModel(
+      backgroundPresetName(dreamModelSelection),
+    );
+    if (message) {
+      setDreamModelSelection(backgroundPresetValue(savedDreamModelPreset));
+      setBackgroundModelError(message);
+    }
+    setBackgroundModelSaving(null);
+  };
+  const saveTopicBackgroundSelection = async () => {
+    const selection = topicSelection(topicModelSelection);
+    setBackgroundModelSaving("topic");
+    setBackgroundModelError(null);
+    const message = await onSaveTopicBackgroundModel(selection.mode, selection.preset);
+    if (message) {
+      setTopicModelSelection(topicModeValue(savedTopicModelMode, savedTopicModelPreset));
+      setBackgroundModelError(message);
+    }
+    setBackgroundModelSaving(null);
+  };
   const namedPresetsByName = new Map(namedPresets.map((preset) => [preset.name, preset]));
   const unorderedPresets = namedPresets.filter((preset) => !callOrder.includes(preset.name));
   const callOrderOccurrences = new Map<string, number>();
@@ -1004,6 +1090,100 @@ export function ModelsSettings({
             {t("settings.providers.manageProviders")}
           </Button>
         </div>
+      </section>
+      <section>
+        <SettingsSectionTitle>
+          {tx("settings.models.backgroundModels", "Background task models")}
+        </SettingsSectionTitle>
+        <SettingsGroup>
+          <SettingsRow
+            title={tx("settings.models.dreamModel", "Memory organizing")}
+            description={tx(
+              "settings.models.dreamModelHelp",
+              "Used by scheduled and manual memory organizing. Existing runs keep their starting model.",
+            )}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <select
+                aria-label={tx("settings.models.dreamModel", "Memory organizing")}
+                value={dreamModelSelection}
+                disabled={backgroundSelectionBusy}
+                onChange={(event) => setDreamModelSelection(event.currentTarget.value)}
+                className="h-9 min-w-0 max-w-[18rem] rounded-control border border-border/60 bg-background px-2 text-[13px] text-foreground"
+              >
+                <option value="follow">
+                  {tx("settings.models.followGlobalDefault", "Follow global default")}
+                </option>
+                <option value="preset:default">
+                  {tx("settings.models.legacyDefaultPreset", "Legacy default preset")}
+                </option>
+                {namedPresets.map((preset) => (
+                  <option key={preset.name} value={backgroundPresetValue(preset.name)}>
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                size="sm"
+                variant="outline"
+                className="shrink-0 rounded-full"
+                disabled={!dreamBackgroundDirty || backgroundSelectionBusy}
+                onClick={() => void saveDreamBackgroundSelection()}
+              >
+                {backgroundModelSaving === "dream" ? (
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+                ) : null}
+                {t("settings.actions.save")}
+              </Button>
+            </div>
+          </SettingsRow>
+          <SettingsRow
+            title={tx("settings.models.topicModel", "Conversation titles")}
+            description={tx(
+              "settings.models.topicModelHelp",
+              "A run keeps the model chosen when it starts. Existing titles and manually edited titles are not changed.",
+            )}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <select
+                aria-label={tx("settings.models.topicModel", "Conversation titles")}
+                value={topicModelSelection}
+                disabled={backgroundSelectionBusy}
+                onChange={(event) => setTopicModelSelection(event.currentTarget.value)}
+                className="h-9 min-w-0 max-w-[18rem] rounded-control border border-border/60 bg-background px-2 text-[13px] text-foreground"
+              >
+                <option value="current">
+                  {tx("settings.models.followCurrentTurn", "Follow current conversation")}
+                </option>
+                <option value="default">
+                  {tx("settings.models.followGlobalDefault", "Follow global default")}
+                </option>
+                {namedPresets.map((preset) => (
+                  <option key={preset.name} value={backgroundPresetValue(preset.name)}>
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                size="sm"
+                variant="outline"
+                className="shrink-0 rounded-full"
+                disabled={!topicBackgroundDirty || backgroundSelectionBusy}
+                onClick={() => void saveTopicBackgroundSelection()}
+              >
+                {backgroundModelSaving === "topic" ? (
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+                ) : null}
+                {t("settings.actions.save")}
+              </Button>
+            </div>
+          </SettingsRow>
+        </SettingsGroup>
+        {backgroundModelError ? (
+          <p role="alert" className="settings-list-inset pt-2 text-[13px] text-destructive">
+            {backgroundModelError}
+          </p>
+        ) : null}
       </section>
       <Dialog open={editorOpen && (creating || selectedPreset !== null)} onOpenChange={(open) => {
         if (!open && !creating && edits.needsCompletion()) {

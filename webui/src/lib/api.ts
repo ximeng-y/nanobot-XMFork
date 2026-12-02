@@ -6,6 +6,7 @@ import type {
   AutomationsPayload,
   AutomaticModelAPIPayload,
   AutomationUpdatePayload,
+  BackgroundModelsUpdate,
   ChannelConfigurePayload,
   ChannelConnectPayload,
   ChannelValidationPayload,
@@ -1695,6 +1696,23 @@ export async function updateModelCallOrder(
   order: string[],
 ): Promise<SettingsPayload> {
   return mutation<SettingsPayload>(transport, "settings.model_call_order.update", { order });
+}
+
+export async function updateBackgroundModels(
+  transport: WebUIMutationTransport,
+  update: BackgroundModelsUpdate,
+): Promise<SettingsPayload> {
+  return mutation<SettingsPayload>(transport, "settings.agent.update", {
+    ...(update.dreamModelPreset !== undefined
+      ? { dream_model_preset: update.dreamModelPreset ?? "" }
+      : {}),
+    ...(update.topicModelMode !== undefined
+      ? { topic_model_mode: update.topicModelMode }
+      : {}),
+    ...(update.topicModelPreset !== undefined
+      ? { topic_model_preset: update.topicModelPreset ?? "" }
+      : {}),
+  });
 }
 
 export async function updateProviderSettings(

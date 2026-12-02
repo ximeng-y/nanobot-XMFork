@@ -28,6 +28,7 @@ import {
   loginProviderOAuth,
   logoutProviderOAuth,
   migrateModelConfigurations,
+  updateBackgroundModels,
   updateModelCallOrder,
   updateModelConfiguration,
   updateProviderSettings,
@@ -35,12 +36,14 @@ import {
 import type { NanobotClient } from "@/lib/nanobot-client";
 import { sameReasoningEfforts } from "@/lib/provider-model-catalog";
 import type {
+  BackgroundModelsUpdate,
   ProviderOAuthAuthorizationRequired,
   ProviderOAuthCompletionResult,
   ProviderOAuthLoginResult,
   ProviderOAuthPending,
   ProviderSettingsUpdate,
   SettingsPayload,
+  TopicModelMode,
 } from "@/lib/types";
 
 function isProviderOAuthAuthorizationRequired(
@@ -313,6 +316,34 @@ export function useModelSettingsActions({
       setSaving(false);
     }
   };
+
+  const saveBackgroundModelSettings = async (
+    update: BackgroundModelsUpdate,
+  ): Promise<string | null> => {
+    if (!settings) return "Settings are unavailable.";
+    try {
+      const payload = await updateBackgroundModels(client, update);
+      applyPayload(payload, { preserveAgentForm: true, preserveCapabilityForms: true });
+      setError(null);
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message);
+      return message;
+    }
+  };
+
+  const saveDreamBackgroundModel = (preset: string | null) =>
+    saveBackgroundModelSettings({ dreamModelPreset: preset });
+
+  const saveTopicBackgroundModel = (
+    mode: TopicModelMode,
+    preset: string | null,
+  ) =>
+    saveBackgroundModelSettings({
+      topicModelMode: mode,
+      topicModelPreset: mode === "preset" ? preset : null,
+    });
 
   const saveModelRequestSettings = async (values: Partial<RequestParameterDraft>) => {
     if (!settings) return;
@@ -669,8 +700,10 @@ export function useModelSettingsActions({
     handleMigrateModelConfigurations,
     resetProviderDraft,
     runProviderOAuth,
+    saveDreamBackgroundModel,
     saveModelSettings,
     saveModelRequestSettings,
+    saveTopicBackgroundModel,
     saveProvider,
     toggleProviderKeyEditing,
     toggleProviderKeyVisibility,

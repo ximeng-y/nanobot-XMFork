@@ -906,6 +906,14 @@
       "unsupportedModelList": "Type a model ID manually.",
       "providerNotConfigured": "Configure this provider before loading models.",
       "autoProviderCustomOnly": "Enter a model ID manually when using automatic provider selection.",
+      "backgroundModels": "Background task models",
+      "dreamModel": "Memory organizing",
+      "dreamModelHelp": "Used by scheduled and manual memory organizing. Existing runs keep their starting model.",
+      "topicModel": "Conversation titles",
+      "topicModelHelp": "A run keeps the model chosen when it starts. Existing titles and manually edited titles are not changed.",
+      "followGlobalDefault": "Follow global default",
+      "legacyDefaultPreset": "Legacy default preset",
+      "followCurrentTurn": "Follow current conversation",
       "availableCount": "Models available: {{count}}"
     },
     "notifications": {

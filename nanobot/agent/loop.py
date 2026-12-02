@@ -13,7 +13,7 @@ from datetime import datetime
 from enum import Enum, auto
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, TypeVar, cast
 
 from loguru import logger
 
@@ -267,10 +267,22 @@ class AgentLoop:
         return runtime
 
     def dream_runtime(self) -> LLMRuntime | None:
-        """Resolve the optional preset used for Dream without changing defaults."""
-        if not self.dream_model_preset:
-            return None
-        return self.runtime_resolver.resolve_preset(self.dream_model_preset)
+        """Resolve Dream's model selection without changing the primary default."""
+        self._refresh_background_model_selection()
+        if self.dream_model_preset:
+            return self.runtime_resolver.resolve_single_preset(self.dream_model_preset)
+        return self.llm_runtime()
+
+    def title_runtime(self, turn_runtime: LLMRuntime) -> LLMRuntime | None:
+        """Resolve the title model after a WebUI turn has ended."""
+        self._refresh_background_model_selection()
+        if self.topic_model_mode == "current":
+            return turn_runtime
+        if self.topic_model_mode == "default":
+            return self.llm_runtime()
+        if self.topic_model_mode == "preset" and self.topic_model_preset:
+            return self.runtime_resolver.resolve_single_preset(self.topic_model_preset)
+        raise ValueError("invalid topic generation model selection")
 
     _RUNTIME_CHECKPOINT_KEY = "runtime_checkpoint"
     _PENDING_USER_TURN_KEY = "pending_user_turn"
@@ -315,6 +327,10 @@ class AgentLoop:
         recovery_admission: RecoveryAdmission | None = None,
         attachment_service: AttachmentService | None = None,
         builtin_assembly: Callable[[SessionManager, MessageBus, ToolRegistry, CommandRouter], ExecutionPolicy] | None = None,
+        topic_model_mode: Literal["current", "default", "preset"] = "current",
+        topic_model_preset: str | None = None,
+        background_model_loader: preset_helpers.BackgroundModelLoader | None = None,
+        single_preset_snapshot_loader: preset_helpers.SinglePresetSnapshotLoader | None = None,
     ):
         from nanobot.config.schema import ToolsConfig
 
@@ -356,8 +372,13 @@ class AgentLoop:
             configured_default_preset=model_preset,
             provider_snapshot_loader=provider_snapshot_loader,
             preset_snapshot_loader=preset_snapshot_loader,
+            single_preset_snapshot_loader=single_preset_snapshot_loader,
         )
         self.dream_model_preset = dream_model_preset
+        self.topic_model_mode = topic_model_mode
+        self.topic_model_preset = topic_model_preset
+        self._background_model_loader = background_model_loader
+        self._background_model_refresh_required = False
         self.max_tool_result_chars = (
             max_tool_result_chars
             if max_tool_result_chars is not None
@@ -502,6 +523,13 @@ class AgentLoop:
             config,
             provider_snapshot_loader,
         )
+        single_preset_snapshot_loader = (
+            extra.pop("single_preset_snapshot_loader", None)
+            or preset_helpers.make_single_preset_snapshot_loader(
+                config,
+                provider_snapshot_loader,
+            )
+        )
         return cls(
             bus=bus,
             provider=provider,
@@ -523,9 +551,12 @@ class AgentLoop:
             model_presets=preset_helpers.configured_model_presets(config),
             model_preset=defaults.model_preset,
             dream_model_preset=defaults.dream.model_override,
+            topic_model_mode=defaults.topic_generation.model_mode,
+            topic_model_preset=defaults.topic_generation.model_preset,
             restart_mode=config.gateway.restart_mode,
             provider_snapshot_loader=provider_snapshot_loader,
             preset_snapshot_loader=preset_snapshot_loader,
+            single_preset_snapshot_loader=single_preset_snapshot_loader,
             tool_registry=tool_registry,
             **extra,
         )
@@ -540,13 +571,25 @@ class AgentLoop:
     def invalidate_runtime_config(self) -> None:
         """Invalidate runtime config for lazy refresh at the next admission."""
         self.runtime_resolver.invalidate()
+        self._background_model_refresh_required = True
 
     def refresh_runtime_config(self) -> LLMRuntime:
         """Refresh runtime config now and publish the canonical selection."""
         self.runtime_resolver.invalidate()
+        self._refresh_background_model_selection()
         runtime = self.runtime_resolver.admit()
         self._publish_runtime_selection(runtime)
         return runtime
+
+    def _refresh_background_model_selection(self) -> None:
+        if not self._background_model_refresh_required:
+            return
+        if self._background_model_loader is not None:
+            selection = self._background_model_loader()
+            self.dream_model_preset = selection.dream_model_preset
+            self.topic_model_mode = selection.topic_model_mode
+            self.topic_model_preset = selection.topic_model_preset
+        self._background_model_refresh_required = False
 
     def _resolve_session_runtime(
         self,

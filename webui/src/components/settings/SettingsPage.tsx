@@ -322,6 +322,8 @@ export function SettingsPage({
               }}
               onSave={modelActions.saveModelSettings}
               onSaveRequestSettings={modelActions.saveModelRequestSettings}
+              onSaveDreamBackgroundModel={modelActions.saveDreamBackgroundModel}
+              onSaveTopicBackgroundModel={modelActions.saveTopicBackgroundModel}
               onMigrate={modelActions.handleMigrateModelConfigurations}
               onBeginCreate={modelActions.beginModelPresetCreation}
               onCancelCreate={modelActions.cancelModelPresetCreation}

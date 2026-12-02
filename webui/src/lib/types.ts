@@ -827,6 +827,14 @@ export type ProviderOAuthCompletionResult = SettingsPayload | ProviderOAuthPendi
 
 export type RuntimeConfigValue = string | number | boolean | string[] | null;
 
+export type TopicModelMode = "current" | "default" | "preset";
+
+export interface BackgroundModelsUpdate {
+  dreamModelPreset?: string | null;
+  topicModelMode?: TopicModelMode;
+  topicModelPreset?: string | null;
+}
+
 
 export interface SandboxCheck {
   state: "disabled" | "off" | "unsupported" | "unchecked" | "unavailable" | "passed";
@@ -860,6 +868,15 @@ export interface SettingsPayload {
     api?: ModelAPIConfig | null;
     timezone: string;
     tool_hint_max_length: number;
+  };
+  background_models?: {
+    dream: {
+      model_preset: string | null;
+    };
+    topic_generation: {
+      model_mode: TopicModelMode;
+      model_preset: string | null;
+    };
   };
   model_presets: Array<{
     name: string;

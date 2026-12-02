@@ -99,6 +99,22 @@ class DreamConfig(Base):
         return f"every {hours}h"
 
 
+class TopicGenerationConfig(Base):
+    """Model selection for WebUI conversation title generation."""
+
+    model_mode: Literal["current", "default", "preset"] = "current"
+    model_preset: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_model_selection(self) -> "TopicGenerationConfig":
+        if self.model_mode == "preset":
+            if not self.model_preset or not self.model_preset.strip():
+                raise ValueError("model_preset is required when model_mode is 'preset'")
+        elif self.model_preset is not None:
+            raise ValueError("model_preset is only valid when model_mode is 'preset'")
+        return self
+
+
 class ProviderAPIConfig(Base):
     """Connection API defaults and custom endpoints' accepted request APIs."""
 
@@ -271,6 +287,7 @@ class AgentDefaults(Base):
         ge=0,
     )
     dream: DreamConfig = Field(default_factory=DreamConfig)
+    topic_generation: TopicGenerationConfig = Field(default_factory=TopicGenerationConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -611,6 +628,15 @@ class Config(BaseSettings):
         dream_name = self.agents.defaults.dream.model_override
         if dream_name and dream_name != "default" and dream_name not in self.model_presets:
             raise ValueError(f"Dream model preset {dream_name!r} not found in model_presets")
+        topic = self.agents.defaults.topic_generation
+        if (
+            topic.model_mode == "preset"
+            and topic.model_preset
+            and topic.model_preset not in self.model_presets
+        ):
+            raise ValueError(
+                f"Topic generation model preset {topic.model_preset!r} not found in model_presets"
+            )
         for fallback in self.agents.defaults.fallback_models:
             if isinstance(fallback, str) and fallback not in self.model_presets:
                 raise ValueError(f"fallback_models entry {fallback!r} not found in model_presets")
@@ -820,3 +846,17 @@ class Config(BaseSettings):
         env_prefix="NANOBOT_",
         env_nested_delimiter="__",
     )
+
+
+def background_model_preset_references(config: Config, name: str) -> tuple[str, ...]:
+    """Return background tasks that hold an explicit reference to a preset."""
+    defaults = config.agents.defaults
+    references: list[str] = []
+    if defaults.dream.model_override == name:
+        references.append("Dream")
+    if (
+        defaults.topic_generation.model_mode == "preset"
+        and defaults.topic_generation.model_preset == name
+    ):
+        references.append("Topic generation")
+    return tuple(references)

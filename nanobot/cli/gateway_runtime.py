@@ -452,6 +452,7 @@ def _run_claimed_gateway(
     from nanobot.bus.queue import MessageBus
     from nanobot.channels.manager import ChannelManager
     from nanobot.config.watcher import watch_config_file
+    from nanobot.agent.model_presets import load_background_model_selection
     from nanobot.cron.bound_runner import run_bound_cron_job
     from nanobot.cron.service import CronJobSkippedError, CronService
     from nanobot.cron.session_turns import is_bound_cron_job
@@ -518,7 +519,14 @@ def _run_claimed_gateway(
         except ValueError as exc:
             if unconfigured_provider_error is None:
                 raise
-            return _observe_provider(build_unconfigured_provider_snapshot(config, str(exc)))
+            preset_name = kwargs.get("preset_name")
+            return _observe_provider(
+                build_unconfigured_provider_snapshot(
+                    config,
+                    str(exc),
+                    preset_name=preset_name if isinstance(preset_name, str) else None,
+                )
+            )
 
     if unconfigured_provider_error is not None:
         provider_snapshot = _observe_provider(
@@ -575,6 +583,10 @@ def _run_claimed_gateway(
         session_manager=session_manager,
         provider_snapshot_loader=_load_gateway_provider_snapshot,
         preset_catalog_loader=load_model_preset_catalog,
+        background_model_loader=partial(
+            load_background_model_selection,
+            Path(config_path),
+        ),
         turn_delivery_factory=turn_delivery_factory,
         provider_signature=provider_snapshot.signature,
         local_trigger_store=trigger_store,
@@ -593,6 +605,7 @@ def _run_claimed_gateway(
         sessions=session_manager,
         schedule_background=_schedule_webui_background,
         recovery=recovery,
+        topic_runtime_resolver=agent.title_runtime,
     )
     deliver_to_channel = partial(
         _deliver_to_channel,

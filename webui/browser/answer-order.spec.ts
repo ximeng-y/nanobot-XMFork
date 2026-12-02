@@ -59,8 +59,8 @@ async function expectAnswerOrder(page: Page) {
 }
 
 for (const scenario of [
-  { locale: "en", width: 1440, working: /^Working for \d/, waiting: /Connection failed\. Retrying in [1-9][0-9]*s/, retrying: "Connection failed. Retrying" },
-  { locale: "zh-CN", width: 390, working: "正在处理", waiting: /连接失败，[1-9][0-9]* 秒后重试/, retrying: "连接失败，正在重试" },
+  { locale: "en", width: 1440, working: /^Working for \d/, waiting: /Connection failed\. Retrying in [1-9][0-9]*s \(attempt 2\/4\)/, retrying: "Connection failed. Retrying (attempt 2/4)" },
+  { locale: "zh-CN", width: 390, working: "正在处理", waiting: /连接失败，[1-9][0-9]* 秒后重试（第 2\/4 次尝试）/, retrying: "连接失败，正在重试（第 2/4 次尝试）" },
 ]) {
   test(`shows retry progress in the live thread at ${scenario.width}px (${scenario.locale})`, async ({ page }, info) => {
     await page.setViewportSize({ width: scenario.width, height: 900 });

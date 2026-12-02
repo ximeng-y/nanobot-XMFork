@@ -37,6 +37,7 @@ from nanobot.providers.factory import ProviderSnapshot, make_provider, provider_
 from nanobot.providers.openai_codex_provider import _strip_model_prefix
 from nanobot.providers.registry import find_by_name
 from nanobot.providers.unconfigured_provider import UnconfiguredProvider
+from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.webui.dev import WebUIDevError
 from nanobot.webui.metadata import (
     WEBUI_MESSAGE_SOURCE_METADATA_KEY,
@@ -126,6 +127,9 @@ class _GatewayAgentContractStub:
         _msg: InboundMessage,
     ) -> OutboundMessage | None:
         return None
+
+    def title_runtime(self, turn_runtime: LLMRuntime) -> LLMRuntime | None:
+        return turn_runtime
 
     def preserve_inflight_turns_on_shutdown(self) -> None:
         return None

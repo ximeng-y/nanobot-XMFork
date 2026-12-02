@@ -347,6 +347,9 @@ function FoldedAgentActivity({
   const retrySeconds = retryStatus?.next_retry_at === undefined
     ? 0
     : Math.max(0, Math.ceil(retryStatus.next_retry_at - now / 1000));
+  const retryAttempt = retryStatus
+    ? `${retryStatus.attempt + 1}${retryStatus.max_attempts === undefined ? "" : `/${retryStatus.max_attempts}`}`
+    : "";
   const activityLabel = retryStatus?.state === "exhausted"
     ? t("message.retryExhausted", {
         error: retryError,
@@ -357,11 +360,13 @@ function FoldedAgentActivity({
         ? t("message.retryWaiting", {
             error: retryError,
             seconds: retrySeconds,
-            defaultValue: "{{error}} Retrying in {{seconds}}s",
+            attempt: retryAttempt,
+            defaultValue: "{{error}} Retrying in {{seconds}}s (attempt {{attempt}})",
           })
         : t("message.retrying", {
             error: retryError,
-            defaultValue: "{{error}} Retrying",
+            attempt: retryAttempt,
+            defaultValue: "{{error}} Retrying (attempt {{attempt}})",
           })
       : isTurnStreaming
     ? mobile ? t("message.agentActivity.working") : workingLabel(activityDuration)

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from loguru import logger
+from pydantic import ValidationError
 
 from nanobot.config.schema import ModelPresetConfig
 from nanobot.events import RetryStatusEvent
@@ -134,6 +135,23 @@ def test_fallback_models_default_empty() -> None:
     defaults = AgentDefaults()
 
     assert defaults.fallback_models == []
+    assert defaults.switch_model_on_retry is None
+
+
+def test_switch_model_on_retry_accepts_positive_integers_and_null() -> None:
+    from nanobot.config.schema import AgentDefaults
+
+    assert AgentDefaults.model_validate({"switchModelOnRetry": 1}).switch_model_on_retry == 1
+    assert AgentDefaults.model_validate({"switchModelOnRetry": 10**9}).switch_model_on_retry == 10**9
+    assert AgentDefaults.model_validate({"switchModelOnRetry": None}).switch_model_on_retry is None
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "2"])
+def test_switch_model_on_retry_rejects_non_positive_and_non_integer_values(value: object) -> None:
+    from nanobot.config.schema import AgentDefaults
+
+    with pytest.raises(ValidationError):
+        AgentDefaults.model_validate({"switchModelOnRetry": value})
 
 
 def test_fallback_models_accept_preset_refs_and_inline_configs() -> None:
@@ -243,6 +261,37 @@ def test_provider_signature_tracks_fallback_presets_and_provider_config() -> Non
     assert signature != provider_signature(Config.model_validate(changed_key))
 
 
+def test_provider_signature_tracks_switch_model_on_retry_only_with_fallbacks() -> None:
+    from nanobot.config.schema import Config
+    from nanobot.providers.factory import provider_signature
+
+    def config(switch_model_on_retry: int, *, with_fallback: bool) -> Config:
+        return Config.model_validate({
+            "agents": {
+                "defaults": {
+                    "modelPreset": "fast",
+                    "switchModelOnRetry": switch_model_on_retry,
+                    "fallbackModels": ["deep"] if with_fallback else [],
+                }
+            },
+            "modelPresets": {
+                "fast": {"model": "openai/gpt-4.1", "provider": "openai"},
+                "deep": {"model": "anthropic/claude-sonnet-4-6", "provider": "anthropic"},
+            },
+            "providers": {
+                "openai": {"apiKey": "primary-key"},
+                "anthropic": {"apiKey": "fallback-key"},
+            },
+        })
+
+    assert provider_signature(config(1, with_fallback=True)) != provider_signature(
+        config(2, with_fallback=True)
+    )
+    assert provider_signature(config(1, with_fallback=False)) == provider_signature(
+        config(2, with_fallback=False)
+    )
+
+
 def test_provider_snapshot_uses_smallest_fallback_context_window() -> None:
     from nanobot.config.schema import Config
     from nanobot.providers.factory import build_provider_snapshot
@@ -278,6 +327,35 @@ def test_provider_snapshot_uses_smallest_fallback_context_window() -> None:
     assert snapshot.context_window_tokens == 64000
     assert isinstance(snapshot.provider, FallbackProvider)
     assert snapshot.provider._primary_context_window_tokens == 128000
+
+
+def test_factory_passes_switch_model_on_retry_to_fallback_provider() -> None:
+    from nanobot.config.schema import Config
+    from nanobot.providers.factory import build_provider_snapshot
+
+    config = Config.model_validate({
+        "agents": {
+            "defaults": {
+                "modelPreset": "fast",
+                "switchModelOnRetry": 2,
+                "fallbackModels": ["deep"],
+            }
+        },
+        "modelPresets": {
+            "fast": {"model": "openai/gpt-4.1", "provider": "openai"},
+            "deep": {"model": "deepseek/deepseek-chat", "provider": "deepseek"},
+        },
+        "providers": {
+            "openai": {"apiKey": "primary-key"},
+            "deepseek": {"apiKey": "fallback-key"},
+        },
+    })
+
+    with patch("nanobot.providers.openai_compat_provider.AsyncOpenAI"):
+        snapshot = build_provider_snapshot(config)
+
+    assert isinstance(snapshot.provider, FallbackProvider)
+    assert snapshot.provider._switch_model_on_retry == 2
 
 
 def test_factory_injects_configured_identity_into_primary_and_fallback_leaves() -> None:
@@ -1194,6 +1272,108 @@ class TestRetryBeforeFailover:
         factory.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("switch_model_on_retry", "expected_primary_calls"),
+        [(None, 4), (1, 1), (2, 2), (5, 5)],
+    )
+    async def test_switch_model_on_retry_controls_primary_retry_budget_before_fallback(
+        self,
+        stream: bool,
+        switch_model_on_retry: int | None,
+        expected_primary_calls: int,
+    ) -> None:
+        primary = _FakeProvider(
+            "primary",
+            responses=[_retryable_error(f"attempt {attempt}") for attempt in range(expected_primary_calls)],
+        )
+        fallback = _FakeProvider("fallback", _make_response("fallback ok"))
+        fallback_preset = _fallback("fallback-a")
+        factory = MagicMock(return_value=fallback)
+        provider = FallbackProvider(
+            primary,
+            [fallback_preset],
+            factory,
+            switch_model_on_retry=switch_model_on_retry,
+        )
+        call = provider.chat_stream_with_retry if stream else provider.chat_with_retry
+
+        with patch("nanobot.providers.base.asyncio.sleep", new_callable=AsyncMock):
+            result = await call([{"role": "user", "content": "hi"}])
+
+        primary_calls = primary.chat_stream_calls if stream else primary.chat_calls
+        fallback_calls = fallback.chat_stream_calls if stream else fallback.chat_calls
+        assert result.content == "fallback ok"
+        assert len(primary_calls) == expected_primary_calls
+        assert len(fallback_calls) == 1
+        factory.assert_called_once_with(fallback_preset)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("switch_model_on_retry", [2, 5])
+    async def test_primary_recovers_on_last_allowed_retry_without_fallback(
+        self,
+        stream: bool,
+        switch_model_on_retry: int,
+    ) -> None:
+        primary = _FakeProvider(
+            "primary",
+            responses=[
+                *[_retryable_error("unavailable") for _ in range(switch_model_on_retry - 1)],
+                _make_response("primary ok"),
+            ],
+        )
+        factory = MagicMock()
+        provider = FallbackProvider(
+            primary,
+            [_fallback("fallback-a")],
+            factory,
+            switch_model_on_retry=switch_model_on_retry,
+        )
+        call = provider.chat_stream_with_retry if stream else provider.chat_with_retry
+
+        with patch("nanobot.providers.base.asyncio.sleep", new_callable=AsyncMock):
+            result = await call([{"role": "user", "content": "hi"}])
+
+        primary_calls = primary.chat_stream_calls if stream else primary.chat_calls
+        assert result.content == "primary ok"
+        assert len(primary_calls) == switch_model_on_retry
+        factory.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_non_retryable_primary_failure_switches_immediately(
+        self,
+        stream: bool,
+    ) -> None:
+        primary = _FakeProvider(
+            "primary",
+            _make_response(
+                "unauthorized",
+                finish_reason="error",
+                error_kind="authentication",
+                error_should_retry=False,
+            ),
+        )
+        fallback = _FakeProvider("fallback", _make_response("fallback ok"))
+        factory = MagicMock(return_value=fallback)
+        provider = FallbackProvider(
+            primary,
+            [_fallback("fallback-a")],
+            factory,
+            switch_model_on_retry=5,
+        )
+        call = provider.chat_stream_with_retry if stream else provider.chat_with_retry
+
+        result = await call([{"role": "user", "content": "hi"}])
+
+        primary_calls = primary.chat_stream_calls if stream else primary.chat_calls
+        fallback_calls = fallback.chat_stream_calls if stream else fallback.chat_calls
+        assert result.content == "fallback ok"
+        assert len(primary_calls) == 1
+        assert len(fallback_calls) == 1
+
+    @pytest.mark.asyncio
     async def test_primary_exhausts_before_fallback_without_terminal_event(self) -> None:
         primary = _FakeProvider(
             "primary",
@@ -1324,6 +1504,28 @@ class TestRetryBeforeFailover:
         terminal_event.assert_awaited_once_with(
             "Persistent retry stopped after 2 identical errors."
         )
+
+    @pytest.mark.asyncio
+    async def test_persistent_mode_reapplies_primary_budget_on_each_chain_pass(self) -> None:
+        primary = _FakeProvider("primary", _retryable_error("primary unavailable"))
+        fallback = _FakeProvider("fallback", _retryable_error("fallback unavailable"))
+        provider = FallbackProvider(
+            primary,
+            [_fallback("fallback-a")],
+            MagicMock(return_value=fallback),
+            switch_model_on_retry=1,
+        )
+        provider._PERSISTENT_IDENTICAL_ERROR_LIMIT = 2
+
+        with patch("nanobot.providers.base.asyncio.sleep", new_callable=AsyncMock):
+            result = await provider.chat_with_retry(
+                [{"role": "user", "content": "hi"}],
+                retry_mode="persistent",
+            )
+
+        assert result.finish_reason == "error"
+        assert len(primary.chat_calls) == 2
+        assert len(fallback.chat_calls) == 8
 
     @pytest.mark.asyncio
     async def test_open_primary_circuit_remains_retryable_when_factory_fails(self) -> None:

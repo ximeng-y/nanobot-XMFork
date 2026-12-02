@@ -219,6 +219,7 @@ def make_provider(
                 fallback if isinstance(fallback, str) else None
                 for fallback in config.agents.defaults.fallback_models
             ],
+            switch_model_on_retry=config.agents.defaults.switch_model_on_retry,
         )
 
     return provider
@@ -282,6 +283,11 @@ def provider_signature(
     fallback_presets = _resolve_fallback_presets(config, resolved)
     return (
         *_preset_provider_signature(config, resolved),
+        *(
+            (config.agents.defaults.switch_model_on_retry,)
+            if fallback_presets
+            else ()
+        ),
         tuple(
             fallback if isinstance(fallback, str) else None
             for fallback in config.agents.defaults.fallback_models

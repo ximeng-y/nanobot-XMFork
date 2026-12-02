@@ -1413,6 +1413,7 @@ Existing configs do not need to change. Direct `agents.defaults.model`, `provide
   "agents": {
     "defaults": {
       "modelPreset": "fast",
+      "switchModelOnRetry": 2,
       "fallbackModels": ["deep", "localSmall"]
     }
   }
@@ -1609,6 +1610,8 @@ Inline fallback object:
 </details>
 
 Use inline objects only when a fallback is not worth naming as a reusable preset. `fallbackModels` belongs under `agents.defaults`, not inside individual `modelPresets` entries.
+
+`agents.defaults.switchModelOnRetry` moves the point where a retryable primary failure hands off to the first eligible fallback. It accepts positive integers with no upper limit. The initial primary request does not count as a retry: setting `N` lets the primary make `N - 1` retries before its first fallback request, which is retry number `N`. For example, `1` switches immediately after the first failure, `2` retries the primary once before switching, and `4` matches the standard retry behavior. Omit it or set it to `null` to keep the standard behavior; it has no effect when no fallback is configured. This setting changes only the switch point for retryable failures. Existing eligibility rules, streaming-output protection, and fallback order remain unchanged.
 
 Failover normally runs when the primary provider returns a fallbackable model/provider error before any answer text has been streamed. Stream-stall timeouts are the recovery exception: if the provider already emitted partial answer text and then stalls, nanobot closes the current stream segment and retries/fails over in a new segment. Typical fallback cases include timeouts, connection errors, 5xx server errors, 429 rate limits, overloads, authentication/permission failures such as invalid or expired credentials, and quota/balance exhaustion. It does not run for malformed requests, content filtering/refusals, or context-length/message-format errors.
 

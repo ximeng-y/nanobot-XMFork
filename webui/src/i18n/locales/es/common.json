@@ -1144,7 +1144,15 @@
       "noModelResults": "No hay modelos coincidentes.",
       "unsupportedModelList": "Escribe un ID de modelo manualmente.",
       "providerNotConfigured": "Configura este proveedor antes de cargar modelos.",
-      "autoProviderCustomOnly": "Introduce un ID de modelo para usar la selección automática del proveedor."
+      "autoProviderCustomOnly": "Introduce un ID de modelo para usar la selección automática del proveedor.",
+      "backgroundModels": "Modelos para tareas en segundo plano",
+      "dreamModel": "Organización de la memoria",
+      "dreamModelHelp": "Se usa en la organización de la memoria programada y manual. Las ejecuciones existentes conservan el modelo con el que comenzaron.",
+      "topicModel": "Títulos de conversación",
+      "topicModelHelp": "Cada ejecución conserva el modelo elegido al comenzar. Los títulos existentes y los editados manualmente no se modifican.",
+      "followGlobalDefault": "Seguir el valor predeterminado global",
+      "legacyDefaultPreset": "Preajuste predeterminado heredado",
+      "followCurrentTurn": "Seguir la conversación actual"
     },
     "timezone": {
       "select": "Seleccionar zona horaria",

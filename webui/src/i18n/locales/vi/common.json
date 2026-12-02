@@ -1144,7 +1144,15 @@
       "noModelResults": "Không có mô hình phù hợp.",
       "unsupportedModelList": "Nhập ID mô hình thủ công.",
       "providerNotConfigured": "Hãy cấu hình nhà cung cấp này trước khi tải mô hình.",
-      "autoProviderCustomOnly": "Nhập ID mô hình để dùng chế độ tự động chọn nhà cung cấp."
+      "autoProviderCustomOnly": "Nhập ID mô hình để dùng chế độ tự động chọn nhà cung cấp.",
+      "backgroundModels": "Mô hình cho tác vụ nền",
+      "dreamModel": "Tổ chức bộ nhớ",
+      "dreamModelHelp": "Dùng cho việc tổ chức bộ nhớ theo lịch và thủ công. Các lượt chạy đã bắt đầu vẫn giữ mô hình ban đầu.",
+      "topicModel": "Tiêu đề hội thoại",
+      "topicModelHelp": "Mỗi lượt chạy giữ nguyên mô hình được chọn khi bắt đầu. Không thay đổi tiêu đề hiện có hoặc tiêu đề đã sửa thủ công.",
+      "followGlobalDefault": "Theo mặc định toàn cầu",
+      "legacyDefaultPreset": "Cấu hình đặt trước mặc định cũ",
+      "followCurrentTurn": "Theo hội thoại hiện tại"
     },
     "timezone": {
       "select": "Chọn múi giờ",

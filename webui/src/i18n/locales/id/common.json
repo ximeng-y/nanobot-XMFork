@@ -1144,7 +1144,15 @@
       "noModelResults": "Tidak ada model yang cocok.",
       "unsupportedModelList": "Ketik ID model secara manual.",
       "providerNotConfigured": "Konfigurasikan penyedia ini sebelum memuat model.",
-      "autoProviderCustomOnly": "Masukkan ID model untuk memilih penyedia secara otomatis."
+      "autoProviderCustomOnly": "Masukkan ID model untuk memilih penyedia secara otomatis.",
+      "backgroundModels": "Model untuk tugas latar belakang",
+      "dreamModel": "Penataan memori",
+      "dreamModelHelp": "Digunakan untuk penataan memori terjadwal dan manual. Proses yang sudah berjalan tetap memakai model saat dimulai.",
+      "topicModel": "Judul percakapan",
+      "topicModelHelp": "Setiap proses mempertahankan model yang dipilih saat dimulai. Judul yang sudah ada dan judul yang diedit manual tidak diubah.",
+      "followGlobalDefault": "Ikuti default global",
+      "legacyDefaultPreset": "Preset default lama",
+      "followCurrentTurn": "Ikuti percakapan saat ini"
     },
     "timezone": {
       "select": "Pilih zona waktu",

@@ -1144,7 +1144,15 @@
       "noModelResults": "일치하는 모델이 없습니다.",
       "unsupportedModelList": "모델 ID를 직접 입력하세요.",
       "providerNotConfigured": "모델을 불러오기 전에 이 제공업체를 설정하세요.",
-      "autoProviderCustomOnly": "제공업체를 자동으로 선택하려면 모델 ID를 직접 입력하세요."
+      "autoProviderCustomOnly": "제공업체를 자동으로 선택하려면 모델 ID를 직접 입력하세요.",
+      "backgroundModels": "백그라운드 작업 모델",
+      "dreamModel": "메모리 정리",
+      "dreamModelHelp": "예약 및 수동 메모리 정리에 사용됩니다. 이미 시작된 실행은 시작 당시 모델을 유지합니다.",
+      "topicModel": "대화 제목",
+      "topicModelHelp": "실행이 시작될 때 선택한 모델을 계속 사용합니다. 기존 제목과 수동으로 수정한 제목은 변경되지 않습니다.",
+      "followGlobalDefault": "전역 기본값 따르기",
+      "legacyDefaultPreset": "레거시 기본 프리셋",
+      "followCurrentTurn": "현재 대화 따르기"
     },
     "timezone": {
       "select": "시간대 선택",

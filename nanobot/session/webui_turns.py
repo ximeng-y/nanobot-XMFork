@@ -799,9 +799,12 @@ class WebuiTurnCoordinator:
             return
 
         async def _generate_title_and_notify() -> None:
+            topic_runtime_resolver = self.topic_runtime_resolver
             runtime_resolver = (
-                (lambda: self.topic_runtime_resolver(title_llm))
-                if self.topic_runtime_resolver is not None
+                (
+                    lambda resolver=topic_runtime_resolver: resolver(title_llm)
+                )
+                if topic_runtime_resolver is not None
                 else None
             )
             generated = await maybe_generate_webui_title(

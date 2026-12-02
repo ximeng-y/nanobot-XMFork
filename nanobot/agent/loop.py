@@ -575,7 +575,7 @@ class AgentLoop:
 
     def refresh_runtime_config(self) -> LLMRuntime:
         """Refresh runtime config now and publish the canonical selection."""
-        self.runtime_resolver.invalidate()
+        self.invalidate_runtime_config()
         self._refresh_background_model_selection()
         runtime = self.runtime_resolver.admit()
         self._publish_runtime_selection(runtime)

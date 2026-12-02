@@ -446,13 +446,15 @@ def _run_claimed_gateway(
     update_startup: "GatewayStartup | None" = None,
     update_profile: "ProfileReceipt | None" = None,
 ) -> None:
-    from nanobot.agent.model_presets import load_model_preset_catalog
+    from nanobot.agent.model_presets import (
+        load_background_model_selection,
+        load_model_preset_catalog,
+    )
     from nanobot.agent.tools.message import MessageTool
     from nanobot.agent.turn_delivery import TurnDeliveryFactory
     from nanobot.bus.queue import MessageBus
     from nanobot.channels.manager import ChannelManager
     from nanobot.config.watcher import watch_config_file
-    from nanobot.agent.model_presets import load_background_model_selection
     from nanobot.cron.bound_runner import run_bound_cron_job
     from nanobot.cron.service import CronJobSkippedError, CronService
     from nanobot.cron.session_turns import is_bound_cron_job

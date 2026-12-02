@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { HostNavigationContext } from "@/components/remote/HostSwitcher";
 import { AboutSettings } from "@/components/settings/overview/OverviewSettings";
@@ -197,6 +197,9 @@ describe("Settings overview and appearance", () => {
       initialSettings: { ...settingsPayload(), surface: "native", runtime_capabilities: { can_restart_engine: true, can_open_logs: false, can_export_diagnostics: false } },
       onNativeEngineRestart: restart });
     fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+    const dialog = screen.getByRole("dialog", { name: "Restart nanobot?" });
+    expect(restart).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm restart" }));
     expect(await screen.findByText("Engine restart failed")).toBeVisible();
     expect(restart).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("spinbutton", { name: "Custom text size" })).toBeEnabled();

@@ -133,6 +133,7 @@ type SettingsViewTestOptions = Partial<Pick<
   | "onBackToChat"
   | "onSettingsChange"
   | "onStartAutomationChat"
+  | "onLogout"
   | "onNativeEngineRestart"
   | "onRestart"
 >> & { client?: NanobotClient; webuiCapabilities?: string[] };
@@ -161,6 +162,7 @@ export function renderSettingsView(options: SettingsViewTestOptions = {}) {
         onModelNameChange={() => {}}
         onSettingsChange={options.onSettingsChange}
         onStartAutomationChat={options.onStartAutomationChat}
+        onLogout={options.onLogout}
         onNativeEngineRestart={options.onNativeEngineRestart}
         onRestart={options.onRestart}
       />

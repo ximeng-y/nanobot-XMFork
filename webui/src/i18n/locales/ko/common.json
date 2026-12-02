@@ -459,10 +459,24 @@
   "settings": {
     "timezoneNoMatches": "일치하는 시간대가 없습니다.",
     "configure": "설정",
+    "restartConfirm": {
+      "title": "nanobot을 다시 시작할까요?",
+      "description": "nanobot이 다시 시작되며 연결이 잠시 중단됩니다.",
+      "confirm": "다시 시작"
+    },
+    "logoutConfirm": {
+      "title": "로그아웃할까요?",
+      "description": "이 브라우저와 게이트웨이의 연결을 끊고 이 브라우저에 저장된 로그인 자격 증명을 삭제합니다.",
+      "confirm": "로그아웃"
+    },
     "exit": {
       "title": "설정을 닫기 전에 nanobot을 다시 시작할까요?",
       "description": "변경 사항이 저장되었습니다. 적용하려면 다시 시작하세요.",
-      "later": "나중에 다시 시작"
+      "later": "나중에 다시 시작",
+      "logoutTitle": "로그아웃 전에 nanobot을 다시 시작할까요?",
+      "logoutDescription": "변경 사항이 저장되었습니다. 다시 시작하지 않고 로그아웃하거나 지금 다시 시작하고 설정에 남을 수 있습니다.",
+      "logoutWithoutRestart": "다시 시작하지 않고 로그아웃",
+      "restartAndStay": "지금 다시 시작하고 설정 유지"
     },
     "network": {
       "useProxy": "프록시 사용",

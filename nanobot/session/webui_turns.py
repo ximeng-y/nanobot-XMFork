@@ -5,6 +5,7 @@ import time
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, cast
 from uuid import uuid4
 
@@ -800,10 +801,8 @@ class WebuiTurnCoordinator:
 
         async def _generate_title_and_notify() -> None:
             topic_runtime_resolver = self.topic_runtime_resolver
-            runtime_resolver = (
-                (
-                    lambda resolver=topic_runtime_resolver: resolver(title_llm)
-                )
+            runtime_resolver: Callable[[], LLMRuntime | None] | None = (
+                partial(topic_runtime_resolver, title_llm)
                 if topic_runtime_resolver is not None
                 else None
             )

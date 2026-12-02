@@ -68,7 +68,7 @@ Ask a question that requires current information and inspect the tool activity i
 ## Production notes
 
 - Keep API keys in environment variables.
-- Set `maxResults` when you need fewer or more search results per query.
+- `maxResults` sets the 1–50 per-call ceiling (default 5). It is used when `web_search` omits `count`; an explicit smaller `count` is honored but cannot raise the configured ceiling. Brave, Tavily, and Jina allow at most 20 results per request, and AnySearch allows at most 10, so fewer results may be returned and the available total may be smaller than `maxResults`.
 - Set `tools.web.proxy` only to a proxy you trust.
 - Use `fetch.useJinaReader: false` if you need local page conversion.
 

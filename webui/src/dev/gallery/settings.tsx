@@ -50,7 +50,7 @@ export const settings: SettingsPayload = {
     max_tokens: 8192, context_window_tokens: 200_000, temperature: 0.1, reasoning_effort: null, timezone: "UTC", tool_hint_max_length: 40 },
   model_presets: [], model_call_order: [], model_call_order_editable: true,
   providers,
-  web_search: { provider: "duckduckgo", max_results: 5, timeout: 30, providers: [
+  web_search: { provider: "duckduckgo", max_results: 5, max_results_limit: 50, timeout: 30, providers: [
     { name: "duckduckgo", label: "DuckDuckGo", credential: "none" },
     { name: "brave", label: "Brave Search", credential: "api_key" },
     { name: "searxng", label: "SearXNG", credential: "base_url" },

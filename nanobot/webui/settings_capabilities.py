@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict
 
 from nanobot.agent.tools.web import SEARCH_PROVIDER_OPTIONS
+from nanobot.agent.tools.web_config import WEB_SEARCH_MAX_RESULTS
 from nanobot.audio.transcription import resolve_transcription_config
 from nanobot.audio.transcription_registry import (
     resolve_transcription_provider,
@@ -167,6 +168,7 @@ def capability_settings_payload(
             "api_key_hint": mask_secret_hint(search_config.api_key),
             "base_url": search_config.base_url or None,
             "max_results": search_config.max_results,
+            "max_results_limit": WEB_SEARCH_MAX_RESULTS,
             "timeout": search_config.timeout,
             "providers": list(_WEB_SEARCH_PROVIDER_OPTIONS),
         },
@@ -324,8 +326,10 @@ def update_web_search_settings(config: Config, query: QueryParams) -> tuple[bool
             parsed = int(max_results)
         except ValueError:
             raise WebUISettingsError("max_results must be an integer") from None
-        if parsed < 1 or parsed > 10:
-            raise WebUISettingsError("max_results must be between 1 and 10")
+        if parsed < 1 or parsed > WEB_SEARCH_MAX_RESULTS:
+            raise WebUISettingsError(
+                f"max_results must be between 1 and {WEB_SEARCH_MAX_RESULTS}"
+            )
         set_search_value("max_results", parsed)
 
     timeout = query_first(query, "timeout")

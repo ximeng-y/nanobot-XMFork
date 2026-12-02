@@ -2,13 +2,15 @@ from pydantic import Field
 
 from nanobot.config_base import Base
 
+WEB_SEARCH_MAX_RESULTS = 50
+
 
 class WebSearchConfig(Base):
     """Web search configuration."""
     provider: str = "duckduckgo"
     api_key: str = ""
     base_url: str = ""
-    max_results: int = 5
+    max_results: int = Field(default=5, ge=1, le=WEB_SEARCH_MAX_RESULTS)
     timeout: int = 30
 
 

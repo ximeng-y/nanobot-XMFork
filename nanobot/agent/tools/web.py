@@ -26,6 +26,7 @@ from nanobot.agent.tools.schema import (
     tool_parameters_schema,
 )
 from nanobot.agent.tools.web_config import (
+    WEB_SEARCH_MAX_RESULTS,
     WebFetchConfig,
     WebSearchConfig,
     WebToolsConfig,
@@ -55,6 +56,11 @@ _DEEPSEEK_MAX_SUMMARY_CHARS = 500
 _DEEPSEEK_ERROR_DETAIL_MAX_CHARS = 300
 # One retry after a transient status; this does not coordinate account-wide QPS.
 _DEEPSEEK_RETRY_DELAY_S = 1.0
+_BRAVE_MAX_RESULTS = 20
+_TAVILY_MAX_RESULTS = 20
+_KEENABLE_MAX_RESULTS = 50
+_JINA_MAX_RESULTS = 20
+_ANYSEARCH_MAX_RESULTS = 10
 _VOLCENGINE_SEARCH_API_URL = "https://open.feedcoopapi.com/search_api/web_search"
 _VOLCENGINE_TRAFFIC_TAG = "nanobot"
 _VOLCENGINE_TIME_RANGES = {"OneDay", "OneWeek", "OneMonth", "OneYear"}
@@ -258,7 +264,14 @@ def _normalize_volcengine_auth_level(value: Any) -> int | None:
 @tool_parameters(
     tool_parameters_schema(
         query=StringSchema("Search query"),
-        count=IntegerSchema(description="Maximum results; uses the configured default if omitted.", minimum=1, maximum=10),
+        count=IntegerSchema(
+            description=(
+                "Maximum results to request; omit to use the configured limit. "
+                "You may request fewer, but results remain capped by the configured and provider limits."
+            ),
+            minimum=1,
+            maximum=WEB_SEARCH_MAX_RESULTS,
+        ),
         timeRange=StringSchema(
             "Optional time filter for providers that support it: "
             "OneDay, OneWeek, OneMonth, OneYear, or YYYY-MM-DD..YYYY-MM-DD",
@@ -394,7 +407,9 @@ class WebSearchTool(Tool):
     ) -> str:
         self._refresh_config()
         provider = self.config.provider.strip().lower() or "brave"
-        n = int(min(max(count or self.config.max_results, 1), 10))
+        configured_limit = int(min(max(self.config.max_results, 1), WEB_SEARCH_MAX_RESULTS))
+        requested = configured_limit if count is None else int(count)
+        n = min(max(requested, 1), configured_limit)
 
         if provider == "olostep":
             return await self._search_olostep(query, n)
@@ -504,6 +519,7 @@ class WebSearchTool(Tool):
         if not api_key:
             logger.warning("BRAVE_API_KEY not set, falling back to DuckDuckGo")
             return await self._search_duckduckgo(query, n)
+        request_count = min(max(n, 1), _BRAVE_MAX_RESULTS)
         try:
             headers = {
                 "Accept": "application/json",
@@ -515,7 +531,7 @@ class WebSearchTool(Tool):
                 for attempt in range(2):
                     r = await client.get(
                         "https://api.search.brave.com/res/v1/web/search",
-                        params={"q": query, "count": n},
+                        params={"q": query, "count": request_count},
                         headers=headers,
                         timeout=10.0,
                     )
@@ -530,7 +546,7 @@ class WebSearchTool(Tool):
                 {"title": x.get("title", ""), "url": x.get("url", ""), "content": x.get("description", "")}
                 for x in r.json().get("web", {}).get("results", [])
             ]
-            return _format_results(query, items, n)
+            return _format_results(query, items, request_count)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
                 return ToolResult.error(
@@ -546,21 +562,23 @@ class WebSearchTool(Tool):
         if not api_key:
             logger.warning("TAVILY_API_KEY not set, falling back to DuckDuckGo")
             return await self._search_duckduckgo(query, n)
+        request_count = min(max(n, 1), _TAVILY_MAX_RESULTS)
         try:
             async with httpx.AsyncClient(proxy=self.proxy) as client:
                 r = await client.post(
                     "https://api.tavily.com/search",
                     headers={"Authorization": f"Bearer {api_key}", "User-Agent": self.user_agent},
-                    json={"query": query, "max_results": n},
+                    json={"query": query, "max_results": request_count},
                     timeout=15.0,
                 )
                 r.raise_for_status()
-            return _format_results(query, r.json().get("results", []), n)
+            return _format_results(query, r.json().get("results", []), request_count)
         except Exception as e:
             return ToolResult.error(f"Error: {e}")
 
     async def _search_keenable(self, query: str, n: int) -> str:
         api_key = self.config.api_key or os.environ.get("KEENABLE_API_KEY", "")
+        request_count = min(max(n, 1), _KEENABLE_MAX_RESULTS)
         headers = {
             "Content-Type": "application/json",
             "User-Agent": self.user_agent,
@@ -577,7 +595,7 @@ class WebSearchTool(Tool):
                 r = await client.post(
                     url,
                     headers=headers,
-                    json={"query": query},
+                    json={"query": query, "max_results": request_count},
                     timeout=float(self.config.timeout),
                 )
                 r.raise_for_status()
@@ -589,7 +607,7 @@ class WebSearchTool(Tool):
                 }
                 for x in r.json().get("results", [])
             ]
-            return _format_results(query, items, n)
+            return _format_results(query, items, request_count)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
                 return ToolResult.error("Error: Keenable search rate limited. Try again later or reduce search frequency.")
@@ -624,6 +642,7 @@ class WebSearchTool(Tool):
         if not api_key:
             logger.warning("JINA_API_KEY not set, falling back to DuckDuckGo")
             return await self._search_duckduckgo(query, n)
+        request_count = min(max(n, 1), _JINA_MAX_RESULTS)
         try:
             headers = {
                 "Accept": "application/json",
@@ -634,16 +653,17 @@ class WebSearchTool(Tool):
             async with httpx.AsyncClient(proxy=self.proxy) as client:
                 r = await client.get(
                     f"https://s.jina.ai/{encoded_query}",
+                    params={"num": request_count},
                     headers=headers,
                     timeout=15.0,
                 )
                 r.raise_for_status()
-            data = r.json().get("data", [])[:n]
+            data = r.json().get("data", [])[:request_count]
             items = [
                 {"title": d.get("title", ""), "url": d.get("url", ""), "content": d.get("content", "")[:500]}
                 for d in data
             ]
-            return _format_results(query, items, n)
+            return _format_results(query, items, request_count)
         except Exception as e:
             logger.warning(
                 "Jina search failed ({}), falling back to DuckDuckGo",
@@ -776,6 +796,7 @@ class WebSearchTool(Tool):
         the box.
         """
         api_key = self.config.api_key or os.environ.get("ANYSEARCH_API_KEY", "")
+        request_count = min(max(n, 1), _ANYSEARCH_MAX_RESULTS)
         headers = {
             "Content-Type": "application/json",
             "User-Agent": self.user_agent,
@@ -788,7 +809,7 @@ class WebSearchTool(Tool):
                 r = await client.post(
                     _ANYSEARCH_SEARCH_API_URL,
                     headers=headers,
-                    json={"query": query, "max_results": n},
+                    json={"query": query, "max_results": request_count},
                     timeout=float(self.config.timeout),
                 )
                 r.raise_for_status()
@@ -804,7 +825,7 @@ class WebSearchTool(Tool):
                 if isinstance(result_value, dict)
                 for result in (cast(dict[str, Any], result_value),)
             ]
-            return _format_results(query, items, n)
+            return _format_results(query, items, request_count)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
                 return ToolResult.error("Error: AnySearch search rate limited. Try again later or reduce search frequency.")
@@ -828,9 +849,10 @@ class WebSearchTool(Tool):
                 f"Error: DeepSeek search accepts at most {_DEEPSEEK_MAX_QUERY_CHARS} Unicode characters. "
                 "Shorten or split the query while preserving its search operators."
             )
+        request_count = min(max(n, 1), _DEEPSEEK_MAX_RESULTS)
         payload = {
             "query": normalized_query,
-            "count": min(max(n, 1), _DEEPSEEK_MAX_RESULTS),
+            "count": request_count,
             # Keep full page bodies out of the model's context; summaries suffice.
             "need_content": False,
         }
@@ -927,7 +949,7 @@ class WebSearchTool(Tool):
                         "content": content,
                     }
                 )
-            return _format_results(normalized_query, items, n)
+            return _format_results(normalized_query, items, request_count)
         except httpx.TimeoutException:
             return ToolResult.error(
                 "Error: DeepSeek search timed out. Retry later or raise tools.web.search.timeout."

@@ -3,9 +3,11 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from nanobot.agent.tools.registry import is_tool_error_result
 from nanobot.agent.tools.web import WebSearchTool
+from nanobot.agent.tools.web_config import WEB_SEARCH_MAX_RESULTS
 from nanobot.config.loader import resolve_config_env_vars
 from nanobot.config.schema import Config, WebSearchConfig
 
@@ -16,10 +18,15 @@ def _tool(
     base_url: str = "",
     user_agent: str | None = None,
     timeout: int = 30,
+    max_results: int = 5,
 ) -> WebSearchTool:
     return WebSearchTool(
         config=WebSearchConfig(
-            provider=provider, api_key=api_key, base_url=base_url, timeout=timeout
+            provider=provider,
+            api_key=api_key,
+            base_url=base_url,
+            max_results=max_results,
+            timeout=timeout,
         ),
         user_agent=user_agent,
     )
@@ -33,6 +40,91 @@ def _response(
     r = httpx.Response(status, json=json)
     r._request = httpx.Request("GET", "https://mock")
     return r
+
+
+@pytest.mark.parametrize("payload", [{"max_results": 50}, {"maxResults": 50}])
+def test_web_search_config_accepts_result_limit_aliases(payload):
+    config = WebSearchConfig.model_validate(payload)
+
+    assert config.max_results == WEB_SEARCH_MAX_RESULTS
+
+
+@pytest.mark.parametrize("value", [0, 51])
+def test_web_search_config_rejects_result_limit_outside_product_range(value):
+    with pytest.raises(ValidationError):
+        WebSearchConfig(max_results=value)
+
+
+def test_web_search_schema_uses_product_result_limit():
+    tool = _tool()
+    parameters = tool.parameters["properties"]
+
+    assert parameters["count"]["minimum"] == 1
+    assert parameters["count"]["maximum"] == WEB_SEARCH_MAX_RESULTS
+    assert "configured limit" in parameters["count"]["description"]
+    assert tool.validate_params({"query": "limits", "count": WEB_SEARCH_MAX_RESULTS}) == []
+    assert tool.validate_params({"query": "limits", "count": WEB_SEARCH_MAX_RESULTS + 1})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "api_key", "method", "container", "field", "configured_limit", "count", "expected"),
+    [
+        ("brave", "brave-key", "get", "params", "count", 50, None, 20),
+        ("tavily", "tavily-key", "post", "json", "max_results", 50, None, 20),
+        ("keenable", "keen-key", "post", "json", "max_results", 50, None, 50),
+        ("jina", "jina-key", "get", "params", "num", 50, None, 20),
+        ("anysearch", "any-key", "post", "json", "max_results", 50, None, 10),
+        ("deepseek", "deepseek-key", "post", "json", "count", 50, None, 50),
+        ("brave", "brave-key", "get", "params", "count", 50, 3, 3),
+        ("anysearch", "any-key", "post", "json", "max_results", 50, 3, 3),
+        ("deepseek", "deepseek-key", "post", "json", "count", 50, 3, 3),
+        ("brave", "brave-key", "get", "params", "count", 5, 8, 5),
+    ],
+)
+async def test_search_requests_and_output_respect_tool_and_provider_limits(
+    monkeypatch,
+    provider,
+    api_key,
+    method,
+    container,
+    field,
+    configured_limit,
+    count,
+    expected,
+):
+    captured: dict[str, int] = {}
+    items = [
+        {
+            "title": f"Result {index:02d}",
+            "url": f"https://example.com/{index}",
+            "description": "description",
+            "content": "content",
+            "snippet": "snippet",
+            "summary": "summary",
+        }
+        for index in range(1, expected + 3)
+    ]
+    if provider == "brave":
+        response_json = {"web": {"results": items}}
+    elif provider == "jina":
+        response_json = {"data": items}
+    elif provider == "anysearch":
+        response_json = {"data": {"results": items}}
+    else:
+        response_json = {"results": items}
+
+    async def mock_request(self, url, **kw):
+        captured["count"] = kw[container][field]
+        return _response(json=response_json)
+
+    monkeypatch.setattr(httpx.AsyncClient, method, mock_request)
+    tool = _tool(provider=provider, api_key=api_key, max_results=configured_limit)
+    result = await tool.execute(query="limits", **({"count": count} if count is not None else {}))
+
+    assert captured["count"] == expected
+    assert f"Result {expected:02d}" in result
+    assert f"Result {expected + 1:02d}" not in result
 
 
 def test_duckduckgo_search_is_exclusive():
@@ -603,7 +695,7 @@ async def test_deepseek_provider_clamps_count_to_api_range(monkeypatch, requeste
 
 
 @pytest.mark.asyncio
-async def test_deepseek_tool_result_count_stays_within_tool_limit(monkeypatch):
+async def test_deepseek_tool_result_count_stays_within_configured_limit(monkeypatch):
     captured: dict[str, object] = {}
 
     async def mock_post(self, url, **kw):
@@ -614,7 +706,7 @@ async def test_deepseek_tool_result_count_stays_within_tool_limit(monkeypatch):
     tool = _tool(provider="deepseek", api_key="deepseek-key")
     await tool.execute(query="clamp", count=100)
 
-    assert captured["count"] == 10
+    assert captured["count"] == 5
 
 
 @pytest.mark.asyncio
@@ -1294,7 +1386,7 @@ async def test_jina_search_uses_path_encoded_query(monkeypatch):
     tool = _tool(provider="jina", api_key="jina-key")
     await tool.execute(query="hello world")
     assert calls["url"].rstrip("/") == "https://s.jina.ai/hello%20world"
-    assert calls["params"] in (None, {})
+    assert calls["params"] == {"num": 5}
 
 
 @pytest.mark.asyncio

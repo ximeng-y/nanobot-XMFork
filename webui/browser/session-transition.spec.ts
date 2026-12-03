@@ -52,7 +52,8 @@ test("blocked goal remains visible until cleared and survives session switching"
   await expect(page.getByRole("status", { name: "Blocked · Waiting for a workspace permission decision." })).toBeVisible();
   await expect.poll(() => body.evaluate(el => el.scrollTop)).toBe(0);
   await expect(dialog.locator(".goal-island-status-icon")).toBeVisible();
-  const reason = dialog.getByText("Waiting for a workspace permission decision.");
+  const reason = body.locator(".goal-island-reason p");
+  await expect(reason).toHaveText("Waiting for a workspace permission decision.");
   await expect(reason).toBeVisible();
   expect(await reason.evaluate(el => {
     const body = el.closest(".goal-island-body")!;

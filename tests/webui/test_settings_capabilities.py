@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from nanobot.agent.tools.web_config import WEB_SEARCH_MAX_RESULTS
 from nanobot.config.schema import Config
 from nanobot.webui.settings_capabilities import (
     capability_settings_payload,
@@ -97,5 +98,36 @@ def test_capability_domain_updates_representative_settings() -> None:
     assert transcription_changed is True
     assert (network_changed, access_mode) == (True, "default")
     assert payload["web_search"]["max_results"] == 7
+    assert payload["web_search"]["max_results_limit"] == WEB_SEARCH_MAX_RESULTS
     assert payload["image_generation"]["enabled"] is True
     assert payload["transcription"]["provider"] == "openrouter"
+
+
+def test_web_search_max_results_saves_and_reads_back_at_product_limit():
+    config = Config()
+
+    changed, _ = update_web_search_settings(
+        config,
+        {"provider": ["duckduckgo"], "maxResults": ["50"]},
+    )
+    payload = capability_settings_payload(config, oauth_status=_oauth_status)
+    restored = Config.model_validate(config.model_dump(mode="json", by_alias=True))
+
+    assert changed is True
+    assert payload["web_search"]["max_results"] == WEB_SEARCH_MAX_RESULTS
+    assert payload["web_search"]["max_results_limit"] == WEB_SEARCH_MAX_RESULTS
+    assert restored.tools.web.search.max_results == WEB_SEARCH_MAX_RESULTS
+
+
+@pytest.mark.parametrize("value", [0, 51])
+def test_web_search_max_results_rejects_values_outside_product_range(value):
+    config = Config()
+
+    with pytest.raises(
+        WebUISettingsError,
+        match=f"max_results must be between 1 and {WEB_SEARCH_MAX_RESULTS}",
+    ):
+        update_web_search_settings(
+            config,
+            {"provider": ["duckduckgo"], "max_results": [str(value)]},
+        )

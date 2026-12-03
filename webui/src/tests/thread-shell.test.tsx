@@ -417,6 +417,7 @@ function modelSettings(model: string, provider: string): SettingsPayload {
       api_key_hint: null,
       base_url: null,
       max_results: 5,
+      max_results_limit: 50,
       timeout: 30,
       providers: [],
     },

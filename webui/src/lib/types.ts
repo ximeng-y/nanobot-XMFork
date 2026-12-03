@@ -1024,6 +1024,7 @@ export interface SettingsPayload {
     api_key_hint?: string | null;
     base_url?: string | null;
     max_results: number;
+    max_results_limit: number;
     timeout: number;
     providers: Array<{
       name: string;

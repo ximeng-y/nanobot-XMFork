@@ -2132,7 +2132,7 @@ Queries are limited to 128 Unicode characters after trimming whitespace; longer 
 | `provider` | string | `"duckduckgo"` | Search backend: `brave`, `tavily`, `jina`, `kagi`, `olostep`, `bocha`, `volcengine`, `keenable`, `serper`, `anysearch`, `deepseek`, `searxng`, `duckduckgo` |
 | `apiKey` | string | `""` | API key for API-backed search providers |
 | `baseUrl` | string | `""` | Base URL for SearXNG |
-| `maxResults` | integer | `5` | Results per search (1–10) |
+| `maxResults` | integer | `5` | Per-call result ceiling (1–50). Used when `web_search` omits `count`; a smaller explicit `count` is honored and cannot exceed this value. Provider limits can be lower, and actual results may be fewer. |
 
 ### Web Fetch
 

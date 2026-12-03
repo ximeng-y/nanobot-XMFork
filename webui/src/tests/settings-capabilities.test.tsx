@@ -243,6 +243,29 @@ describe("Settings capabilities", () => {
     ));
   });
 
+  it("uses the server-provided result limit and saves the product maximum", async () => {
+    const payload = settingsPayload();
+    requestMutationMock.mockResolvedValue({
+      ...payload,
+      web_search: { ...payload.web_search, max_results: 50 },
+    });
+    renderSettingsView({ initialSection: "browser", initialSettings: payload });
+
+    fireEvent.click(screen.getByRole("button", { name: "Advanced options" }));
+    const maxResults = screen.getAllByRole("spinbutton")
+      .find((input) => (input as HTMLInputElement).value === "5")!;
+    expect(maxResults).toHaveAttribute("max", String(payload.web_search.max_results_limit));
+
+    fireEvent.change(maxResults, { target: { value: "50" } });
+    fireEvent.blur(maxResults);
+
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
+      "settings.web_search.update",
+      expect.objectContaining({ max_results: 50 }),
+      20_000,
+    ));
+  });
+
   it("reveals the configured transcription provider and model when enabled", () => {
     const payload: SettingsPayload = { ...settingsPayload(), transcription: {
       enabled: false, provider: "groq", provider_configured: true, model: "whisper-large-v3",

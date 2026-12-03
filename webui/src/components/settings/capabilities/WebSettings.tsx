@@ -253,7 +253,7 @@ export function WebSettings({
             <NumberInput
               value={form.maxResults ?? settings.web_search.max_results}
               min={1}
-              max={10}
+              max={settings.web_search.max_results_limit}
               onChange={(maxResults) => onChangeForm((prev) => ({ ...prev, maxResults }))}
             />
           </SettingsRow>

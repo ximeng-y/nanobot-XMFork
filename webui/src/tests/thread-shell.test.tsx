@@ -5223,6 +5223,8 @@ describe("ThreadShell", () => {
         event: "delta",
         chat_id: "chat-a",
         text: "live half-parsed | markdown",
+        node_id: "answer-node",
+        turn_id: "ordinary-turn",
       });
       client._emitChat("chat-a", {
         event: "turn_end",
@@ -5232,7 +5234,31 @@ describe("ThreadShell", () => {
 
     await waitFor(() => expect(screen.getByText("live half-parsed | markdown")).toBeInTheDocument());
     expect(screen.queryByText("canonical markdown answer")).not.toBeInTheDocument();
+    act(() => {
+      client._emitChat("chat-a", {
+        event: "conversation_path_updated",
+        chat_id: "chat-a",
+        path_revision: 2,
+        active_leaf_id: "answer-node",
+        thread: null,
+        path: [{
+          node_id: "answer-node",
+          role: "assistant",
+          text: "live half-parsed | markdown",
+          version_group_id: "answer-group",
+          version_index: 1,
+          version_count: 1,
+          version_ids: ["answer-node"],
+          readonly: false,
+          can_retry: true,
+          trigger_input_id: "input-1",
+          turn_id: "ordinary-turn",
+          attachment_refs: [],
+        }],
+      });
+    });
     expect(historyCalls).toBe(1);
+    expect(screen.getByRole("button", { name: i18n.t("thread.messageRetry") })).toBeEnabled();
   });
 
   it("keeps rendered media mounted for metadata-only session updates", async () => {

@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from nanobot.providers.base import ProviderConversationState
+from nanobot.session import conversation_store
+from nanobot.session.conversation import ConversationTree
 from nanobot.session.display_history import HistoryFact, HistoryImport, HistoryKind, HistoryReader
 from nanobot.session.history_graph import history_record_size
 from nanobot.session.history_visibility import is_hidden_history_message
@@ -27,6 +29,7 @@ from nanobot.session.manager import (
 from nanobot.session.model_selection import SESSION_MODEL_KEYS, SessionModelPreset
 from nanobot.session.summary import is_summary_checkpoint
 from nanobot.session.types import PARENT_SESSION_KEY, SESSION_TYPE_KEY
+from nanobot.webui.session_identity import is_webui_session_key
 
 _CHECKPOINT = "runtime_checkpoint"
 _INPUTS = ("pending_user_followups",)
@@ -145,10 +148,14 @@ def _create_schema_v6(db: sqlite3.Connection) -> None:
     ) WHERE {_SUBAGENT_ORIGIN_FILTER}""")
 
 
+def _create_schema_v7(db: sqlite3.Connection) -> None:
+    conversation_store.create_schema(db)
+
+
 # Entries upgrade version N to N+1. Preserve released entries and append upgrades.
 _SCHEMA_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _create_schema_v1, _create_schema_v2, _create_schema_v3, _create_schema_v4, _create_schema_v5,
-    _create_schema_v6,
+    _create_schema_v6, _create_schema_v7,
 )
 
 
@@ -333,11 +340,16 @@ class SqliteSessionStore:
             row = db.execute("SELECT * FROM sessions WHERE key=?", (key,)).fetchone()
             if row is None:
                 return None
+            messages = [
+                _object(item[0])
+                for item in db.execute(
+                    "SELECT record FROM messages WHERE session_key=? ORDER BY position",
+                    (key,),
+                )
+            ] if history else []
             session = Session(
                 key=key,
-                messages=[_object(item[0]) for item in db.execute(
-                    "SELECT record FROM messages WHERE session_key=? ORDER BY position", (key,),
-                )] if history else [],
+                messages=messages,
                 created_at=datetime.fromisoformat(row["created_at"]),
                 updated_at=datetime.fromisoformat(row["updated_at"]),
                 metadata=self._metadata(db, key, row["metadata"]),
@@ -350,7 +362,29 @@ class SqliteSessionStore:
             if not history:
                 # A header carries the real offset even though history was not requested.
                 session.last_archived = row["last_archived"]
+                return session
+            tree = conversation_store.load_tree(db, key)
+            if tree is None and is_webui_session_key(key):
+                summary = session.metadata.get("_last_summary")
+                summary_text = (
+                    str(cast(dict[str, Any], summary).get("text", ""))
+                    if isinstance(summary, dict)
+                    else ""
+                )
+                tree = ConversationTree.from_messages(
+                    messages,
+                    last_archived=row["last_archived"],
+                    summary=summary_text,
+                )
+            if tree is not None:
+                session.conversation = tree
+                session.project_conversation()
             return session
+
+    def read_conversation(self, key: str) -> ConversationTree | None:
+        """读取消息树，不加载模型历史或会话头。"""
+        with self.transaction(write=False) as db:
+            return conversation_store.load_tree(db, key)
 
     def has_unarchived_messages(self, key: str) -> bool:
         """Check the indexed suffix without loading the archived transcript."""
@@ -393,6 +427,20 @@ class SqliteSessionStore:
 
     def save(self, session: Session, *, message_start: int = 0) -> None:
         """Commit history, optionally skipping a prefix verified at this revision."""
+        if session.conversation is None and is_webui_session_key(session.key):
+            summary = session.metadata.get("_last_summary")
+            summary_text = (
+                str(cast(dict[str, Any], summary).get("text", ""))
+                if isinstance(summary, dict)
+                else ""
+            )
+            session.conversation = ConversationTree.from_messages(
+                session.messages,
+                last_archived=session.last_archived,
+                summary=summary_text,
+            )
+        elif session.conversation is not None:
+            session.synchronize_conversation()
         if not 0 <= message_start <= len(session.messages):
             raise ValueError("invalid message suffix boundary")
         records = [_encode(message) for message in session.messages[message_start:]]
@@ -444,6 +492,11 @@ class SqliteSessionStore:
                 ])
             db.execute("DELETE FROM messages WHERE session_key=? AND position>=?", (session.key, len(session.messages)))
             self._write_metadata(db, session.key, session.metadata, bump_revision=False)
+            if session.conversation is not None:
+                if session.replace_conversation_on_save:
+                    conversation_store.delete_tree(db, session.key)
+                conversation_store.save_tree(db, session.key, session.conversation)
+                session.replace_conversation_on_save = False
         session.revision += 1
         session.persisted = True
 

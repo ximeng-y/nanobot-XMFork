@@ -16,6 +16,7 @@ from nanobot.runtime_context import (
     RUNTIME_CONTEXT_HISTORY_META,
     public_history_message,
 )
+from nanobot.session.conversation import ConversationTree
 from nanobot.session.display_history import HistoryFact, HistoryReader
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META, is_hidden_history_message
 from nanobot.session.image_attachments import replay_user_image_blocks
@@ -114,6 +115,10 @@ class Session:
     # Keep the legacy storage name while persisted sessions and SDK callers migrate.
     last_consolidated: int = 0
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
+    conversation: ConversationTree | None = field(default=None, repr=False)
+    pending_request_descriptor: dict[str, Any] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
     policy: SessionPolicy = field(default_factory=SessionPolicy, repr=False, compare=False)
 
     # Owner-private committed snapshot. Never mutate or expose its records as draft data.
@@ -123,6 +128,9 @@ class Session:
     persisted: bool = field(default=False, repr=False, compare=False)
     revision: int = field(default=0, repr=False, compare=False)
     generation: str = field(default_factory=lambda: uuid4().hex, repr=False, compare=False)
+    replace_conversation_on_save: bool = field(
+        default=False, repr=False, compare=False,
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(cast(object, self.metadata), dict):
@@ -147,6 +155,33 @@ class Session:
     def last_archived(self, value: int) -> None:
         self.last_consolidated = value
 
+    def project_conversation(self) -> None:
+        if self.conversation is None:
+            return
+        messages, last_archived, summary_text = self.conversation.project_session_messages()
+        self.messages = messages
+        self.last_archived = last_archived
+        if summary_text is None:
+            self.metadata.pop("_last_summary", None)
+        else:
+            self.metadata["_last_summary"] = {
+                "text": summary_text,
+                "last_active": self.updated_at.isoformat(),
+            }
+
+    def synchronize_conversation(self) -> bool:
+        """Fold normal linear appends into the active message-tree path."""
+        if self.conversation is None:
+            return False
+        before = self.conversation
+        self.conversation = self.conversation.sync_session_messages(
+            self.messages,
+            request_descriptor=self.pending_request_descriptor or None,
+        )
+        if self.conversation != before:
+            self.project_conversation()
+        return self.conversation != before
+
     def add_message(self, role: str, content: str | list[_T], **kwargs: Any) -> None:
         """Add a message to the session."""
         msg = {
@@ -167,6 +202,16 @@ class Session:
     ) -> None:
         """Replace replay before a hidden boundary while preserving the transcript."""
         boundary = len(self.messages) if insert_at is None else insert_at
+        if self.conversation is not None:
+            self.synchronize_conversation()
+            self.conversation = self.conversation.commit_checkpoint_for_messages(
+                self.messages,
+                archive_end=boundary,
+                summary=summary,
+                last_active=(last_active or self.updated_at).isoformat(),
+            )
+            self.project_conversation()
+            return
         self.messages.insert(boundary, {
             "role": "user",
             "content": SUMMARY_CONTINUATION_TEXT,
@@ -409,6 +454,38 @@ def fork_session(
     return target
 
 
+def fork_session_at_node(
+    source: Session,
+    target_key: str,
+    node_id: str,
+    *,
+    include_target: bool = False,
+    exclude_metadata: frozenset[str] = frozenset(),
+) -> Session | None:
+    """Build an independent fork from one stable conversation version."""
+    tree = source.conversation
+    if tree is None:
+        return None
+    try:
+        forked = tree.fork_tree_at(node_id, include_target=include_target)
+    except ValueError:
+        return None
+    metadata = deepcopy(source.metadata)
+    for key in _FORK_VOLATILE_METADATA_KEYS | exclude_metadata:
+        metadata.pop(key, None)
+    now = datetime.now()
+    target = Session(
+        key=target_key,
+        created_at=now,
+        updated_at=now,
+        metadata=metadata,
+        policy=source.policy,
+        conversation=forked,
+    )
+    target.project_conversation()
+    return target
+
+
 class SessionManager:
     """Locate session storage and expose synchronous administrative operations."""
 
@@ -638,6 +715,9 @@ class SessionManager:
     def read_session_snapshot(self, key: str) -> Session | None:
         """Load a detached session snapshot without populating the runtime cache."""
         return self._store.load(key)
+
+    def read_session_conversation(self, key: str) -> ConversationTree | None:
+        return self._store.read_conversation(key)
 
     def read_session_version(self, key: str) -> tuple[str, int] | None:
         """Return a cheap committed version, including delete/recreate identity."""

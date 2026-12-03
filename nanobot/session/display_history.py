@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -134,6 +134,19 @@ class HistoryReader:
                WHERE session_key=? AND turn_ordinal=? ORDER BY position""",
             (self.key, ordinal),
         )]
+
+    def read_turn_facts(self, turn_ids: Sequence[str]) -> dict[str, list[HistoryFact]]:
+        if not turn_ids:
+            return {}
+        by_turn: dict[str, list[HistoryFact]] = {}
+        for turn_id, raw in self._db.execute(
+            """SELECT json_extract(record, '$.turn_id'), record FROM history_entries
+               WHERE session_key=? AND json_extract(record, '$.turn_id') IN (SELECT value FROM json_each(?))
+               ORDER BY turn_ordinal, position""",
+            (self.key, json.dumps(turn_ids)),
+        ):
+            by_turn.setdefault(turn_id, []).append(HistoryFact.decode(raw))
+        return by_turn
 
     def open_tail_sequences(self) -> dict[str, int]:
         """Last sequence for each identity in an unclosed tail, in first-appearance order."""

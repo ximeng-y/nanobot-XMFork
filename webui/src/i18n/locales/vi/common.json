@@ -1829,6 +1829,22 @@
     "error": "Lỗi kết nối"
   },
   "thread": {
+    "messageEdit": "Chỉnh sửa",
+    "messageRetry": "Tạo lại câu trả lời",
+    "messageVersion": "{{index}} / {{count}}",
+    "messageVersionPrevious": "Phiên bản trước",
+    "messageVersionNext": "Phiên bản sau",
+    "messageReadonly": "Đã nén · chỉ xem hoặc tạo nhánh",
+    "messageFork": "Tạo nhánh",
+    "messageEditUserTitle": "Chỉnh sửa tin nhắn của bạn",
+    "messageEditAssistantTitle": "Chỉnh sửa câu trả lời của AI",
+    "messageEditUserHint": "Khi gửi, một phiên bản và câu trả lời mới sẽ được tạo.",
+    "messageEditAssistantHint": "Khi lưu, một phiên bản mới sẽ được tạo mà không tạo câu trả lời.",
+    "messageEditExistingAttachments": "Tệp đính kèm hiện có",
+    "messageEditRemoveAttachment": "Gỡ bỏ",
+    "messageEditCancel": "Hủy",
+    "messageEditSave": "Lưu thay đổi",
+    "messageOperationFailed": "Không thể cập nhật tin nhắn. Hãy thử lại hoặc tải lại cuộc trò chuyện.",
     "subagents": {
       "stopFailed": "Không thể dừng tác vụ này.",
       "stopTask": "Dừng {{label}}",

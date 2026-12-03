@@ -117,6 +117,80 @@ export interface RetryStatus extends WireRetryStatus {
   next_retry_at?: number;
   turn_id?: string;
 }
+
+export interface ConversationNodeMetadata {
+  node_id?: string;
+  version_group_id?: string;
+  version_index?: number;
+  version_count?: number;
+  version_ids?: string[];
+  readonly?: boolean;
+  can_retry?: boolean;
+  trigger_input_id?: string | null;
+  path_revision?: number | null;
+}
+
+export interface ConversationAttachmentRef {
+  token: string;
+  name?: string;
+  managed_id?: string;
+  path?: string;
+  kind?: string;
+}
+
+export interface ConversationPathNode extends ConversationNodeMetadata {
+  node_id: string;
+  role: Role | "delivery" | "internal";
+  text: string;
+  version_group_id: string;
+  version_index: number;
+  version_count: number;
+  version_ids: string[];
+  readonly: boolean;
+  can_retry: boolean;
+  trigger_input_id?: string | null;
+  turn_id?: string | null;
+  attachment_refs?: ConversationAttachmentRef[];
+}
+
+export type ConversationMutationAction =
+  | "conversation.select_version"
+  | "conversation.edit_user"
+  | "conversation.edit_assistant"
+  | "conversation.retry";
+
+export interface ConversationMutationResult {
+  action: ConversationMutationAction;
+  path_revision: number;
+  active_leaf_id: string | null;
+  node: ConversationPathNode;
+  path: ConversationPathNode[];
+  thread: WebuiThreadPersistedPayload | null;
+  turn_id?: string;
+}
+
+export interface ConversationMutationTarget {
+  chatId: string;
+  nodeId: string;
+  expectedRevision: number;
+  timeoutMs?: number;
+}
+
+export interface EditUserMessageInput extends ConversationMutationTarget {
+  content: string;
+  retainedRefs?: string[];
+  media?: OutboundMedia[];
+  turnId?: string;
+}
+
+export interface EditAssistantMessageInput extends ConversationMutationTarget {
+  content: string;
+}
+
+export interface RetryAssistantMessageInput extends ConversationMutationTarget {
+  turnId?: string;
+}
+
 export interface UIMessage {
   id: string;
   role: Role;
@@ -127,6 +201,16 @@ export interface UIMessage {
   responseSources?: ResponseSource[];
   /** Stable input identity, independent of its arrival or execution turn. */
   inputId?: string;
+  /** Stable persisted conversation node for version and fork operations. */
+  nodeId?: string;
+  versionGroupId?: string;
+  versionIndex?: number;
+  versionCount?: number;
+  versionIds?: string[];
+  readonly?: boolean;
+  canRetry?: boolean;
+  triggerInputId?: string | null;
+  pathRevision?: number | null;
   /** Inputs actually consumed by this response. An empty list means no user input. */
   responseInputIds?: string[];
   kind?: MessageKind;
@@ -1690,7 +1774,7 @@ export type InboundEvent =
       session_mentions?: SessionMention[];
       provenance?: { session_message?: UISessionMessage };
       input_id?: string;
-    } & InboundTurnMetadata)
+    } & InboundTurnMetadata & ConversationNodeMetadata)
   | ({
       event: "message";
       chat_id: string;
@@ -1720,7 +1804,7 @@ export type InboundEvent =
       response_input_ids?: string[];
       /** Optional structured payload on progress frames (channel-specific). */
       agent_ui?: AgentUIBlob;
-    } & InboundTurnMetadata)
+    } & InboundTurnMetadata & ConversationNodeMetadata)
   | (Exclude<NotificationEvent, { event: "context_compaction" }> & InboundTurnMetadata)
   | (Extract<NotificationEvent, { event: "context_compaction" }> & InboundTurnMetadata & { context_snapshot?: ContextInspection; context_graph?: ContextGraph })
   | ({
@@ -1737,7 +1821,7 @@ export type InboundEvent =
       source?: UIMessageSource;
       response_sources?: ResponseSource[];
       response_input_ids?: string[];
-    } & InboundTurnMetadata)
+    } & InboundTurnMetadata & ConversationNodeMetadata)
   | ({
       event: "stream_end";
       chat_id: string;
@@ -1760,7 +1844,7 @@ export type InboundEvent =
       resuming?: boolean;
       /** The next answer segment continues this same assistant message. */
       merge_next?: boolean;
-    } & InboundTurnMetadata)
+    } & InboundTurnMetadata & ConversationNodeMetadata)
   | ({
       event: "reasoning_delta";
       chat_id: string;
@@ -1817,7 +1901,16 @@ export type InboundEvent =
       failure_error_kind?: string;
       failure_attempts?: number;
       failure_message?: string;
-    } & InboundTurnMetadata)
+    } & InboundTurnMetadata & ConversationNodeMetadata)
+  | {
+      event: "conversation_path_updated";
+      chat_id: string;
+      path_revision: number;
+      active_leaf_id: string | null;
+      path: ConversationPathNode[];
+      node?: ConversationPathNode;
+      thread: WebuiThreadPersistedPayload | null;
+    }
   | ({
       event: "goal_status";
       chat_id: string;
@@ -1974,6 +2067,11 @@ export interface WebuiThreadPersistedPayload {
   active_turn_id?: string | null;
   page?: WebuiThreadPagePayload;
   workspace_scope?: WorkspaceScopePayload;
+  conversation_path?: {
+    path_revision: number | null;
+    active_leaf_id: string | null;
+    nodes: ConversationPathNode[];
+  };
 }
 
 export interface WebuiThreadTraceDetailPayload {
@@ -2007,7 +2105,15 @@ export type Outbound =
       action: string;
       payload: Record<string, unknown>;
     }
-  | { type: "fork_chat"; source_chat_id: string; before_user_index: number; title?: string; request_id?: string }
+  | {
+      type: "fork_chat";
+      source_chat_id: string;
+      before_user_index?: number;
+      node_id?: string;
+      include_target?: boolean;
+      title?: string;
+      request_id?: string;
+    }
   | { type: "attach"; chat_id: string }
   | { type: "set_sidebar_state"; state: SidebarStatePayload }
   | { type: "discard_temporary_chat"; chat_id: string }

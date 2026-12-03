@@ -1829,6 +1829,22 @@
     "error": "連線錯誤"
   },
   "thread": {
+    "messageEdit": "編輯",
+    "messageRetry": "重試回覆",
+    "messageVersion": "{{index}} / {{count}}",
+    "messageVersionPrevious": "上一個版本",
+    "messageVersionNext": "下一個版本",
+    "messageReadonly": "已壓縮，僅可檢視或 Fork",
+    "messageFork": "Fork",
+    "messageEditUserTitle": "編輯使用者訊息",
+    "messageEditAssistantTitle": "編輯 AI 回覆",
+    "messageEditUserHint": "傳送後會建立新版本，並讓 AI 重新回覆。",
+    "messageEditAssistantHint": "儲存為新版本，不會發出新的 AI 請求。",
+    "messageEditExistingAttachments": "原有附件",
+    "messageEditRemoveAttachment": "移除",
+    "messageEditCancel": "取消",
+    "messageEditSave": "儲存變更",
+    "messageOperationFailed": "無法更新這則訊息，請重試或重新整理對話。",
     "subagents": {
       "stopFailed": "無法停止此任務。",
       "stopTask": "停止 {{label}}",

@@ -4,7 +4,12 @@ import { useStreamBatch } from "@/hooks/useStreamBatch";
 
 import { useClient } from "@/providers/ClientProvider";
 import { hasPendingAgentActivity } from "@/lib/activity-timeline";
-import { ApiError, fetchWebuiThread, fetchWebuiThreadTraceDetail } from "@/lib/api";
+import {
+  ApiError,
+  fetchWebuiThread,
+  fetchWebuiThreadTraceDetail,
+  parseWebuiThreadPayload,
+} from "@/lib/api";
 import { fetchLatestWebuiThread } from "@/lib/latest-thread-request";
 import { isImageRequestFailure } from "@/lib/model-request-failure";
 import { persistedCanonicalRunState } from "@/lib/canonical-run-snapshot";
@@ -16,6 +21,7 @@ import type { StreamError } from "@/lib/nanobot-client";
 import {
   clearThreadProjectionActivity,
   closeThreadProjectionAnswer,
+  conversationFieldsFromEvent,
   finalizeStreamedTurn,
   resetThreadProjectionCursor,
   turnFieldsFromEvent,
@@ -28,10 +34,17 @@ import { formatQuotedUserMessage } from "@/lib/user-message-quote";
 import { toMediaAttachment } from "@/lib/media";
 import { playTurnCompleteSound } from "@/lib/notification-sound";
 import type {
+  ConversationMutationResult,
+  ConversationMutationTarget,
+  ConversationPathNode,
+  EditAssistantMessageInput,
+  EditUserMessageInput,
   InboundEvent,
   OutboundCliAppMention,
   OutboundMcpPresetMention,
   OutboundMedia,
+  WebuiThreadPersistedPayload,
+  RetryAssistantMessageInput,
   SessionMention,
   SessionModelOptions,
   GoalStateWsPayload,
@@ -128,6 +141,8 @@ export function useNanobotStream(
   historyActiveTurnId: string | null = null,
 ): {
   messages: UIMessage[];
+  conversationPathRevision: number | null;
+  conversationPathNodes: readonly ConversationPathNode[];
   /** Stable across text-only updates; refreshed at exec/history boundaries. */
   execSourceMessages: UIMessage[];
   modelRequests: ReadonlyMap<string, UIModelRequestSnapshot>;
@@ -149,6 +164,18 @@ export function useNanobotStream(
     images?: SendAttachment[],
     options?: SendOptions,
   ) => SubmittedTurn | null;
+  selectConversationVersion: (
+    input: Omit<ConversationMutationTarget, "chatId">,
+  ) => Promise<ConversationMutationResult>;
+  editUserMessage: (
+    input: Omit<EditUserMessageInput, "chatId">,
+  ) => Promise<ConversationMutationResult>;
+  editAssistantMessage: (
+    input: Omit<EditAssistantMessageInput, "chatId">,
+  ) => Promise<ConversationMutationResult>;
+  retryAssistantMessage: (
+    input: Omit<RetryAssistantMessageInput, "chatId">,
+  ) => Promise<ConversationMutationResult>;
   transcribeAudio: (dataUrl: string, options?: { durationMs?: number }) => Promise<string>;
   stop: () => void;
   history: ThreadPaging;
@@ -171,6 +198,8 @@ export function useNanobotStream(
   const publishHistory = useCallback(() => setHistoryState(transcriptRef.current.paging), []);
   const [refreshSeq, setRefreshSeq] = useState(0);
   const refreshHistory = useCallback(() => setRefreshSeq((value) => value + 1), []);
+  const refreshHistoryRef = useRef(refreshHistory);
+  refreshHistoryRef.current = refreshHistory;
   const [runState, setRunState] = useState(() => chatId ? client.getRunState(chatId) : null);
   const isStreaming = runState?.active ?? false;
   const runStartedAt = runState?.startedAt ?? null;
@@ -198,7 +227,22 @@ export function useNanobotStream(
     setModelRequests(transcriptRef.current.modelRequests);
     setHistoryState(transcriptRef.current.paging);
   }, []);
+  useEffect(() => {
+    if (!chatId) return;
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const revision = messages[index].pathRevision;
+      if (typeof revision !== "number") continue;
+      if (revision === conversationPathRevisionRef.current) return;
+      if (conversationPathRevisionRef.current !== null
+        && revision < conversationPathRevisionRef.current) return;
+      conversationPathRevisionRef.current = revision;
+      setConversationPathRevision(revision);
+      return;
+    }
+  }, [chatId, messages]);
   const [messageScope, setMessageScope] = useState({ chatId, historyKey, client });
+  const currentScope = useRef({ chatId, historyKey, client });
+  currentScope.current = { chatId, historyKey, client };
   const initialStreaming = useMemo(() => {
     if (completedTurnIds.length === 0) return hasPendingAgentActivity(initialMessages);
     const completedInitialTurns = new Set(completedTurnIds);
@@ -210,6 +254,16 @@ export function useNanobotStream(
   const [goalState, setGoalState] = useState<GoalStateWsPayload | undefined>(undefined);
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
   const [streamError, setStreamError] = useState<StreamError | null>(null);
+  const [conversationPathRevision, setConversationPathRevision] = useState<number | null>(null);
+  const [conversationPathNodes, setConversationPathNodes] = useState<
+    readonly ConversationPathNode[]
+  >([]);
+  const conversationPathRevisionRef = useRef<number | null>(null);
+  const installedConversationPathRevisionRef = useRef<number | null>(null);
+  const installConversationPathRef = useRef<(
+    pathRevision: number,
+    thread: WebuiThreadPersistedPayload | null,
+  ) => boolean>(() => false);
 
   const dismissStreamError = useCallback(() => setStreamError(null), []);
 
@@ -415,6 +469,10 @@ export function useNanobotStream(
     setGoalState(chatId ? client.getGoalState(chatId) : undefined);
     setRecoveryState(null);
     drainStreamEvents();
+    conversationPathRevisionRef.current = null;
+    installedConversationPathRevisionRef.current = null;
+    setConversationPathRevision(null);
+    setConversationPathNodes([]);
   }, [chatId, client, historyKey, temporary, clearActivitySegment, drainStreamEvents, setMessages]);
 
   useEffect(() => {
@@ -450,6 +508,92 @@ export function useNanobotStream(
     pending.owner.finishRead(pending.read);
     if (transcriptRef.current === pending.owner) publishHistory();
   }, [publishHistory]);
+  const installConversationPath = useCallback((
+    pathRevision: number,
+    thread: WebuiThreadPersistedPayload | null,
+  ): boolean => {
+    const installedRevision = installedConversationPathRevisionRef.current;
+    const latestRevision = conversationPathRevisionRef.current;
+    const scope = currentScope.current;
+    if (!chatId || scope.chatId !== chatId || scope.historyKey !== historyKey || scope.client !== client
+      || thread === null
+      || (installedRevision !== null && pathRevision <= installedRevision)
+      || (latestRevision !== null && pathRevision < latestRevision)) {
+      return false;
+    }
+    const owner = createTranscript([], undefined, historyKey, temporary);
+    const read = owner.begin("initial");
+    const parsedThread = parseWebuiThreadPayload(thread);
+    owner.accept(parsedThread, read);
+    cancelOlderRead();
+    discardStreamEvents(() => true);
+    transcriptRef.current = owner;
+    if (historyKey) webuiThreadCache.delete(historyKey);
+    messageCache?.delete(chatId);
+    messageCache?.deleteLoadedMessages(chatId);
+    conversationPathRevisionRef.current = pathRevision;
+    installedConversationPathRevisionRef.current = pathRevision;
+    setConversationPathRevision(pathRevision);
+    setConversationPathNodes(parsedThread.conversation_path?.nodes ?? []);
+    setMessages(owner.messages);
+    setExecSourceMessages(owner.messages);
+    setModelRequests(owner.modelRequests);
+    setHistoryState(owner.paging);
+    setMessageScope({ chatId, historyKey, client });
+    setRunState(client.getRunState(chatId));
+    setLiveInputs(null);
+    setRetryStatus(null);
+    setRecoveryState(null);
+    setStreamError(null);
+    return true;
+  }, [
+    cancelOlderRead,
+    chatId,
+    client,
+    discardStreamEvents,
+    historyKey,
+    messageCache,
+    setMessages,
+    temporary,
+  ]);
+  installConversationPathRef.current = installConversationPath;
+
+  const selectConversationVersion = useCallback(
+    async (input: Omit<ConversationMutationTarget, "chatId">) => {
+      if (!chatId) throw new Error("No active chat selected");
+      const result = await client.selectConversationVersion({ ...input, chatId });
+      installConversationPath(result.path_revision, result.thread);
+      return result;
+    },
+    [chatId, client, installConversationPath],
+  );
+  const editUserMessage = useCallback(
+    async (input: Omit<EditUserMessageInput, "chatId">) => {
+      if (!chatId) throw new Error("No active chat selected");
+      const result = await client.editUserMessage({ ...input, chatId });
+      installConversationPath(result.path_revision, result.thread);
+      return result;
+    },
+    [chatId, client, installConversationPath],
+  );
+  const editAssistantMessage = useCallback(
+    async (input: Omit<EditAssistantMessageInput, "chatId">) => {
+      if (!chatId) throw new Error("No active chat selected");
+      const result = await client.editAssistantMessage({ ...input, chatId });
+      installConversationPath(result.path_revision, result.thread);
+      return result;
+    },
+    [chatId, client, installConversationPath],
+  );
+  const retryAssistantMessage = useCallback(
+    async (input: Omit<RetryAssistantMessageInput, "chatId">) => {
+      if (!chatId) throw new Error("No active chat selected");
+      const result = await client.retryAssistantMessage({ ...input, chatId });
+      installConversationPath(result.path_revision, result.thread);
+      return result;
+    },
+    [chatId, client, installConversationPath],
+  );
   const detailRequestsRef = useRef(new WeakMap<ThreadTranscript, Map<string, Promise<{ ref: string; events: ThreadProjectionEvent[] } | null>>>());
   const reconcileCanonical = useCallback((generation: number, canonical: ReturnType<typeof persistedCanonicalRunState>, accepted: boolean) => {
     if (!chatId) return;
@@ -480,6 +624,18 @@ export function useNanobotStream(
       const decision = ownRead ? read : owner.begin(seed ? "initial" : "latest");
       const canonical = body ? persistedCanonicalRunState(body) : null;
       const accepted = owner.accept(body, decision);
+      if (accepted) {
+        const conversationPath = body?.conversation_path;
+        const pathRevision = conversationPath?.path_revision;
+        if (conversationPath && typeof pathRevision === "number"
+          && (conversationPathRevisionRef.current === null
+            || pathRevision >= conversationPathRevisionRef.current)) {
+          conversationPathRevisionRef.current = pathRevision;
+          installedConversationPathRevisionRef.current = pathRevision;
+          setConversationPathRevision(pathRevision);
+          setConversationPathNodes(conversationPath.nodes);
+        }
+      }
       // Commit the received owner before cache listeners/ledger callbacks can reenter.
       setMessages(owner.messages);
       setExecSourceMessages(owner.messages);
@@ -605,6 +761,42 @@ export function useNanobotStream(
     // A request may start before its acceptance frame reaches this tab.
     const startedInputs = new Set<string>();
     const handle = (ev: InboundEvent) => {
+      if (ev.event === "conversation_path_updated") {
+        if (ev.thread !== null) {
+          installConversationPathRef.current(ev.path_revision, ev.thread);
+        } else if (conversationPathRevisionRef.current === null
+          || ev.path_revision >= conversationPathRevisionRef.current) {
+          const byId = new Map(ev.path.map((node) => [node.node_id, node]));
+          const byInput = new Map<string, ConversationPathNode>();
+          const byTurn = new Map<string, ConversationPathNode>();
+          for (const node of ev.path) {
+            if (node.role === "user" && node.trigger_input_id) byInput.set(node.trigger_input_id, node);
+            if ((node.role === "assistant" || node.role === "delivery") && node.turn_id) {
+              byTurn.set(node.turn_id, node);
+            }
+          }
+          flushPendingStreamEvents();
+          conversationPathRevisionRef.current = ev.path_revision;
+          setConversationPathRevision(ev.path_revision);
+          setConversationPathNodes(ev.path);
+          setMessages((current) => current.map((message) => {
+            const node = (message.nodeId ? byId.get(message.nodeId) : undefined)
+              ?? (message.role === "user" && message.inputId ? byInput.get(message.inputId) : undefined)
+              ?? (message.role === "assistant" && message.turnId ? byTurn.get(message.turnId) : undefined);
+            return node ? {
+              ...message,
+              ...conversationFieldsFromEvent({ ...node, path_revision: ev.path_revision }),
+            } : message;
+          }));
+        }
+        return;
+      }
+      if ("path_revision" in ev && typeof ev.path_revision === "number"
+        && (conversationPathRevisionRef.current === null
+          || ev.path_revision > conversationPathRevisionRef.current)) {
+        conversationPathRevisionRef.current = ev.path_revision;
+        setConversationPathRevision(ev.path_revision);
+      }
       if (ev.event === "error") {
         if (ev.detail === "message_too_big") {
           applyStreamError({
@@ -910,12 +1102,14 @@ export function useNanobotStream(
     clearActivitySegment,
     drainStreamEvents,
     flushPendingStreamEvents,
+    historyKey,
     isSideChannelEvent,
     onTurnEnd,
     onStreamDetach,
     messageCache,
     enqueueStreamEvent,
     setMessages,
+    temporary,
   ]);
 
   const send = useCallback(
@@ -1058,6 +1252,8 @@ export function useNanobotStream(
 
   return {
     messages: visibleMessages,
+    conversationPathRevision,
+    conversationPathNodes,
     execSourceMessages,
     modelRequests,
     messagesKey: messageScope.historyKey ?? messageScope.chatId,
@@ -1070,6 +1266,10 @@ export function useNanobotStream(
     continueRecovery,
     dismissRecovery,
     send,
+    selectConversationVersion,
+    editUserMessage,
+    editAssistantMessage,
+    retryAssistantMessage,
     transcribeAudio,
     stop,
     history: historyState,

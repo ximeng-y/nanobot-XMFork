@@ -12,6 +12,8 @@ from datetime import datetime
 from typing import Any, TypeVar, cast
 
 from nanobot.bus.events import InboundMessage
+from nanobot.providers.base import ProviderConversationState
+from nanobot.session.conversation import ConversationTree
 from nanobot.session.display_history import HistoryFact, HistoryImport, HistoryKind, HistoryReader
 from nanobot.session.keys import is_dream_session
 from nanobot.session.manager import (
@@ -20,6 +22,7 @@ from nanobot.session.manager import (
     SessionInfo,
     SessionPolicy,
     fork_session,
+    fork_session_at_node,
 )
 from nanobot.session.sqlite_store import SessionConflictError, SqliteSessionStore
 from nanobot.session.types import PARENT_SESSION_KEY, SessionTypes
@@ -272,7 +275,9 @@ class SessionState:
     def _working(session: Session) -> Session:
         """Copy mutable headers and the list, sharing only owner-private message records."""
         return replace(session, _baseline=None, messages=list(session.messages),
-                       metadata=deepcopy(session.metadata), provider_state=deepcopy(session.provider_state))
+                       metadata=deepcopy(session.metadata),
+                       provider_state=deepcopy(session.provider_state),
+                       conversation=deepcopy(session.conversation))
 
     def _load(self, key: str, *, history: bool = True) -> Session | None:
         with self._cache_lock:
@@ -288,7 +293,11 @@ class SessionState:
                         session.revision,
                         session.generation,
                     ):
-                        return replace(session, messages=list(cached.messages))
+                        return replace(
+                            session,
+                            messages=list(cached.messages),
+                            conversation=cached.conversation,
+                        )
                 return self._store.load(key)
             return session
 
@@ -318,7 +327,14 @@ class SessionState:
             self._store.save(raw, message_start=message_start)
             session.revision = raw.revision
             session.persisted = raw.persisted
+            session.conversation = raw.conversation
+            session.messages = raw.messages
+            session.last_archived = raw.last_archived
+            session.replace_conversation_on_save = False
         else:
+            session.synchronize_conversation()
+            session.revision += 1
+            raw = replace(session, _baseline=None)
             with self._cache_lock:
                 self._transients[session.key] = self._working(raw)
 
@@ -333,7 +349,7 @@ class SessionState:
                 ):
                     self._snapshots.pop(session.key, None)
                     return
-                session = replace(session, messages=cached.messages)
+                session = replace(session, messages=cached.messages, conversation=cached.conversation)
             self._snapshots[session.key] = self._working(session)
             if len(self._snapshots) > 128:
                 self._snapshots.pop(next(iter(self._snapshots)))
@@ -349,7 +365,9 @@ class SessionState:
             # Retain records already owned by this caller; copy only merged changes.
             messages = SessionState._copy_changed_messages(raw.messages, previous.messages)
             draft = replace(raw, messages=messages, metadata=deepcopy(raw.metadata),
-                            provider_state=deepcopy(raw.provider_state))
+                            provider_state=deepcopy(raw.provider_state),
+                            conversation=deepcopy(raw.conversation),
+                            pending_request_descriptor=deepcopy(raw.pending_request_descriptor))
         draft._baseline = raw  # pyright: ignore[reportPrivateUsage]
         draft.persisted = present
         return draft
@@ -408,9 +426,13 @@ class SessionState:
     ) -> Session:
         """Create an owner-held non-persistent session for a temporary conversation."""
         def register() -> Session:
-            session = Session(key=key, policy=SessionPolicy(
-                persist=False, log_content=False, disabled_tools=disabled_tools,
-            ))
+            session = Session(
+                key=key,
+                conversation=ConversationTree.empty(),
+                policy=SessionPolicy(
+                    persist=False, log_content=False, disabled_tools=disabled_tools,
+                ),
+            )
             with self._cache_lock:
                 if key in self._transients:
                     raise SessionConflictError("transient session already exists")
@@ -564,7 +586,7 @@ class SessionState:
                 current.messages = current.messages + deepcopy(draft.messages[len(baseline.messages):])
             else:
                 raise SessionConflictError("session history changed")
-        for name in ("last_consolidated", "provider_state"):
+        for name in ("last_consolidated", "provider_state", "conversation"):
             before, after = getattr(baseline, name), getattr(draft, name)
             if before != after:
                 existing = getattr(current, name)
@@ -572,6 +594,7 @@ class SessionState:
                     raise SessionConflictError(f"session {name} changed")
                 setattr(current, name, deepcopy(after))
         acknowledge_pending_followups(current, draft.consumed_followup_ids)
+        current.pending_request_descriptor = draft.pending_request_descriptor
         current.policy = draft.policy
         current.updated_at = max(current.updated_at, draft.updated_at)
         return current, self._changed_start(before_messages, current.messages)
@@ -672,6 +695,91 @@ class SessionState:
     async def prepare_input(self, session: Session) -> None:
         """Commit the prepared input and recovery baseline before external execution."""
         await self._submit_draft(session)
+
+    async def mutate_conversation(
+        self,
+        key: str,
+        mutation: Callable[[Session, ConversationTree], tuple[ConversationTree, _T]],
+        *,
+        expected_generation: str | None = None,
+        expected_revision: int | None = None,
+    ) -> tuple[Session, _T]:
+        """Apply one WebUI branch mutation against the owner's committed state."""
+        def commit() -> tuple[Session, _T]:
+            def write() -> tuple[Session, _T]:
+                session = self._load(key)
+                if session is None:
+                    raise SessionConflictError("session does not exist")
+                if expected_generation is not None and session.generation != expected_generation:
+                    raise SessionConflictError("conversation belongs to a replaced session")
+                if expected_revision is not None and session.revision != expected_revision:
+                    raise SessionConflictError("conversation changed")
+                tree = session.conversation
+                if tree is None:
+                    summary = session.metadata.get("_last_summary")
+                    summary_text = (
+                        str(cast(dict[str, Any], summary).get("text", ""))
+                        if isinstance(summary, dict)
+                        else ""
+                    )
+                    tree = ConversationTree.from_messages(
+                        session.messages,
+                        last_archived=session.last_archived,
+                        summary=summary_text,
+                    )
+                next_tree, result = mutation(session, tree)
+                session.conversation = next_tree
+                session.provider_state = None
+                for reservation in (
+                    _PENDING_KEY,
+                    _CHECKPOINT_KEY,
+                    "webui_recovery",
+                    "_stopped_at_iteration_limit",
+                ):
+                    session.metadata.pop(reservation, None)
+                session.project_conversation()
+                session.updated_at = datetime.now()
+                self._commit(session, message_start=0)
+                return session, deepcopy(result)
+
+            session, result = self._store.run_write(write)
+            self._publish(session)
+            return self._draft(session), result
+
+        return await self._execute(key, commit, operation_name="mutate_conversation")
+
+    async def restore_conversation(
+        self,
+        key: str,
+        *,
+        conversation: ConversationTree,
+        messages: Sequence[Mapping[str, Any]],
+        metadata: Mapping[str, Any],
+        provider_state: ProviderConversationState | None,
+        expected_revision: int,
+    ) -> Session:
+        """Restore the exact conversation snapshot when dispatch admission fails."""
+        def commit() -> Session:
+            def write() -> Session:
+                session = self._load(key)
+                if session is None:
+                    raise SessionConflictError("session does not exist")
+                if session.revision != expected_revision:
+                    raise SessionConflictError("conversation changed before rollback")
+                session.conversation = deepcopy(conversation)
+                session.messages = [deepcopy(dict(message)) for message in messages]
+                session.metadata = deepcopy(dict(metadata))
+                session.provider_state = deepcopy(provider_state)
+                session.replace_conversation_on_save = True
+                session.updated_at = datetime.now()
+                self._commit(session, message_start=0)
+                return session
+
+            session = self._store.run_write(write)
+            self._publish(session)
+            return self._draft(session)
+
+        return await self._execute(key, commit, operation_name="restore_conversation")
 
     async def finish_turn(self, session: Session) -> None:
         """Commit the assembled transcript and clear its recovery checkpoint."""
@@ -1013,24 +1121,52 @@ class SessionState:
         await self._execute(key, discard, operation_name="discard")
 
     async def fork(
-        self, source_key: str, target_key: str, before_user_index: int,
+        self,
+        source_key: str,
+        target_key: str,
+        before_user_index: int | None = None,
         *, title: str | None = None,
+        node_id: str | None = None,
+        include_target: bool = False,
         history_projection: Callable[[Session], list[HistoryFact]] | None = None,
     ) -> Session | None:
+        if before_user_index is None and node_id is None:
+            return None
         def commit() -> Session | None:
             def write() -> Session | None:
                 source = self._load(source_key)
                 if source is None:
                     return None
-                target = fork_session(
-                    source, target_key, before_user_index, exclude_metadata=frozenset(self._generation_exclusions),
-                )
+                if node_id is not None:
+                    target = fork_session_at_node(
+                        source,
+                        target_key,
+                        node_id,
+                        include_target=include_target,
+                        exclude_metadata=frozenset(self._generation_exclusions),
+                    )
+                else:
+                    assert before_user_index is not None
+                    target = fork_session(
+                        source,
+                        target_key,
+                        before_user_index,
+                        exclude_metadata=frozenset(self._generation_exclusions),
+                    )
                 if target is None:
                     return None
                 if title:
                     target.metadata["title"] = title
                 self._commit(target)
-                copied = self._store.copy_history_prefix(source_key, target, before_user_index)
+                copied = (
+                    self._store.copy_history_prefix(
+                        source_key,
+                        target,
+                        before_user_index,
+                    )
+                    if node_id is None and before_user_index is not None
+                    else 0
+                )
                 if not copied and history_projection is not None:
                     facts = history_projection(target)
                     facts.append(HistoryFact(HistoryKind.FORK_BOUNDARY, created_at_ms=int(target.created_at.timestamp() * 1000)))

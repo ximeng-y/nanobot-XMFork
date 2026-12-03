@@ -1126,6 +1126,11 @@ class GatewayHTTPHandler:
     def _read_session_version(self, key: str) -> tuple[str, int] | None:
         return self.session_manager.read_session_version(key) if self.session_manager is not None else None
 
+    def _read_session_conversation(self, key: str):
+        if self.session_manager is None:
+            return None
+        return self.session_manager.read_session_conversation(key)
+
     async def _project_session_history(
         self, request: WsRequest, key: str, project: _HistoryProjection[_ProjectionResult],
     ) -> _ProjectionResult | Response:
@@ -1150,6 +1155,7 @@ class GatewayHTTPHandler:
             decoded_key, _query_first(query, "since"), history=history,
             session_messages_loader=lambda: self._read_session_messages(decoded_key),
             session_version_loader=lambda: self._read_session_version(decoded_key),
+            conversation=self._read_session_conversation(decoded_key),
         )
         headers = list(_NO_STORE_HEADERS)
         response_revision = data.get("revision")
@@ -1306,6 +1312,9 @@ class GatewayHTTPHandler:
                 return _http_response(b"", status=304, extra_headers=[*_NO_STORE_HEADERS, ("ETag", etag)])
         build_started = time.perf_counter()
         replay_stats = diagnostics.transcript if diagnostics is not None else TranscriptReplayStats()
+        from .conversation import conversation_attachment_refs
+
+        conversation = self._read_session_conversation(decoded_key)
         data = build_webui_thread_response(
             decoded_key, history=history, include_model_requests=include_model_requests,
             augment_user_media=lambda paths, local: self.media.augment_transcript_user_media(paths, local, session_key=decoded_key),
@@ -1329,6 +1338,12 @@ class GatewayHTTPHandler:
             before=before,
             after=after,
             stats=replay_stats,
+            conversation=conversation,
+            attachment_refs_for_node=(
+                lambda tree, node: conversation_attachment_refs(
+                    tree, node, self.attachments
+                )
+            ) if conversation is not None else None,
         )
         if diagnostics is not None:
             diagnostics.build_ms = (time.perf_counter() - build_started) * 1000

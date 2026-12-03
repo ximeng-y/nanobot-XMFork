@@ -30,6 +30,8 @@ Long-term memory updates in two ways:
 
 Every Dream update is versioned with Git in your agent workspace, so you can inspect what changed and roll back if needed.
 
+For WebUI conversations with message versions, automatic and manual compaction archive only the path selected when compaction runs. After a successful compaction, all versions before the covered boundary become read-only, including versions that were not selected. Switching versions or forking does not undo existing long-term memory or restore an older memory snapshot. Future requests still use the current long-term memory, and Dream processes archived summaries as usual.
+
 ## Where Memory Files Live
 
 All memory files belong to your **agent workspace** (`~/.nanobot/workspace/` by default):

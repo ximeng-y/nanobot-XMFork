@@ -1831,6 +1831,22 @@
     "error": "Erro de conexão"
   },
   "thread": {
+    "messageEdit": "Editar",
+    "messageRetry": "Gerar resposta novamente",
+    "messageVersion": "{{index}} de {{count}}",
+    "messageVersionPrevious": "Versão anterior",
+    "messageVersionNext": "Próxima versão",
+    "messageReadonly": "Compactado · apenas visualizar ou ramificar",
+    "messageFork": "Ramificar",
+    "messageEditUserTitle": "Editar sua mensagem",
+    "messageEditAssistantTitle": "Editar resposta da IA",
+    "messageEditUserHint": "Enviar cria uma versão e gera uma nova resposta.",
+    "messageEditAssistantHint": "Salvar cria uma versão sem gerar outra resposta.",
+    "messageEditExistingAttachments": "Anexos existentes",
+    "messageEditRemoveAttachment": "Remover",
+    "messageEditCancel": "Cancelar",
+    "messageEditSave": "Salvar alterações",
+    "messageOperationFailed": "Não foi possível atualizar a mensagem. Tente de novo ou recarregue a conversa.",
     "subagents": {
       "stopFailed": "Não foi possível interromper esta tarefa.",
       "stopTask": "Interromper {{label}}",

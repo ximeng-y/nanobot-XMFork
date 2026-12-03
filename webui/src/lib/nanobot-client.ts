@@ -3,11 +3,15 @@ import { DeliveryReceipts } from "../../../packages/client-events/delivery";
 import { decodeNotification } from "../../../packages/client-events/notifications";
 import type {
   ConnectionStatus,
+  ConversationMutationResult,
+  EditAssistantMessageInput,
+  EditUserMessageInput,
   InboundEvent,
   Outbound,
   OutboundCliAppMention,
   OutboundMcpPresetMention,
   OutboundMedia,
+  RetryAssistantMessageInput,
   SessionMention,
   SessionModelOptions,
   SidebarStatePayload,
@@ -745,13 +749,112 @@ export class NanobotClient {
     beforeUserIndex: number,
     title?: string,
     timeoutMs: number = 5_000,
+    nodeId?: string,
+    includeTarget: boolean = false,
   ): Promise<string> {
     return this.requestChat({
       type: "fork_chat",
       source_chat_id: sourceChatId,
       before_user_index: beforeUserIndex,
       ...(title?.trim() ? { title: title.trim() } : {}),
+      ...(nodeId ? { node_id: nodeId, include_target: includeTarget } : {}),
     }, timeoutMs, "forkChat");
+  }
+
+  selectConversationVersion(
+    input: { chatId: string; nodeId: string; expectedRevision: number; timeoutMs?: number },
+  ): Promise<ConversationMutationResult> {
+    const { chatId, nodeId, expectedRevision, timeoutMs = 20_000 } = input;
+    return this.requestMutation<ConversationMutationResult>(
+      "conversation.select_version",
+      { chat_id: chatId, node_id: nodeId, expected_revision: expectedRevision },
+      timeoutMs,
+    );
+  }
+
+  async editUserMessage(input: EditUserMessageInput): Promise<ConversationMutationResult> {
+    const {
+      chatId,
+      nodeId,
+      expectedRevision,
+      content,
+      retainedRefs = [],
+      media = [],
+      turnId: requestedTurnId,
+      timeoutMs = 20_000,
+    } = input;
+    const turnId = requestedTurnId ?? crypto.randomUUID();
+    const socket = this.socket;
+    const capability = this.upload;
+    const stillConnected = () => this.socket === socket
+      && socket?.readyState === WS_OPEN && this.upload === capability;
+    this.applyRunEffects(this.runs.transition({
+      kind: "submit", chatId, turnId, role: "candidate-owner",
+    }));
+    try {
+      const references = media.length > 0
+        ? await uploadAttachments(
+            media,
+            capability,
+            typeof window !== "undefined" ? window.location.href : this.currentUrl,
+            stillConnected,
+          )
+        : [];
+      if (!stillConnected()) throw new Error("Connection changed during attachment send");
+      return await this.requestMutation<ConversationMutationResult>(
+        "conversation.edit_user",
+        {
+          chat_id: chatId,
+          node_id: nodeId,
+          expected_revision: expectedRevision,
+          content,
+          retained_refs: retainedRefs,
+          media: references,
+          turn_id: turnId,
+        },
+        timeoutMs,
+      );
+    } catch (error) {
+      this.applyRunEffects(this.runs.transition({ kind: "reject", chatId, turnId }));
+      throw error;
+    }
+  }
+
+  editAssistantMessage(input: EditAssistantMessageInput): Promise<ConversationMutationResult> {
+    const { chatId, nodeId, expectedRevision, content, timeoutMs = 20_000 } = input;
+    return this.requestMutation<ConversationMutationResult>(
+      "conversation.edit_assistant",
+      {
+        chat_id: chatId,
+        node_id: nodeId,
+        expected_revision: expectedRevision,
+        content,
+      },
+      timeoutMs,
+    );
+  }
+
+  async retryAssistantMessage(input: RetryAssistantMessageInput): Promise<ConversationMutationResult> {
+    const { chatId, nodeId, expectedRevision, turnId: requestedTurnId, timeoutMs = 20_000 } = input;
+    const turnId = requestedTurnId ?? crypto.randomUUID();
+    this.applyRunEffects(this.runs.transition({
+      kind: "submit", chatId, turnId, role: "candidate-owner",
+    }));
+    try {
+      return await this.requestMutation<ConversationMutationResult>(
+        "conversation.retry",
+        {
+          chat_id: chatId,
+          node_id: nodeId,
+          expected_revision: expectedRevision,
+          turn_id: turnId,
+        },
+        timeoutMs,
+      );
+    } catch (error) {
+      this.applyRunEffects(this.runs.transition({ kind: "reject", chatId, turnId }));
+      throw error;
+    }
   }
 
   attach(chatId: string): void {
@@ -1174,6 +1277,9 @@ export class NanobotClient {
   }
 
   private dispatch(chatId: string, ev: InboundEvent): void {
+    if (ev.event === "conversation_path_updated" && ev.thread !== null) {
+      this.pendingInboundByChat.delete(chatId);
+    }
     const transcript = this.transcriptHandlers.get(chatId);
     if (transcript) {
       transcript.handler(ev);

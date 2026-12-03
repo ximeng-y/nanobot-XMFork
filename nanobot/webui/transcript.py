@@ -20,9 +20,15 @@ from nanobot.bus.events import INBOUND_META_LOCAL_MEDIA, INBOUND_META_TURN_ID
 from nanobot.command.builtin import USER_SHELL_COMMAND
 from nanobot.runtime_context import public_history_message
 from nanobot.session.automation_turns import is_automation_kind
+from nanobot.session.conversation import (
+    CONVERSATION_NODE_META,
+    ConversationTree,
+    MessageNode,
+)
 from nanobot.session.display_history import (
     HISTORY_GENERATION_METADATA_KEY,
     HistoryFact,
+    HistoryKind,
     HistoryReader,
 )
 from nanobot.session.history_graph import (
@@ -369,6 +375,10 @@ class WebUITranscriptRecorder:
             event["input_id"] = f"user:{turn_id}"
         if include_source and metadata is not None and "response_input_ids" in metadata:
             event["response_input_ids"] = list(metadata["response_input_ids"])
+        if metadata is not None and isinstance(
+            node_id := metadata.get(CONVERSATION_NODE_META), str
+        ):
+            event["node_id"] = node_id
         self._annotate_turn(chat_id, event, metadata, phase)
 
     async def prepare_and_append(
@@ -1045,6 +1055,19 @@ def _client_projection_common_fields(record: dict[str, Any]) -> dict[str, Any]:
         "projection_id": projection_event_id(record),
         **_client_projection_turn_fields(record),
     }
+    for key in (
+        "node_id",
+        "version_group_id",
+        "version_index",
+        "version_count",
+        "version_ids",
+        "readonly",
+        "can_retry",
+        "trigger_input_id",
+        "path_revision",
+    ):
+        if key in record:
+            fields[key] = record[key]
     created_at_ms = _valid_created_at_ms(record.get("created_at_ms"))
     if created_at_ms is not None:
         fields["created_at_ms"] = created_at_ms
@@ -1453,6 +1476,392 @@ def build_session_thread_response(
             "active_turn_id": turn_id if active else None}
 
 
+def _conversation_node_fields(
+    tree: ConversationTree,
+    node: MessageNode,
+) -> dict[str, Any]:
+    index, count = tree.version_position(node.id)
+    parent = tree.node(node.parent_id) if node.parent_id is not None else None
+    return {
+        "node_id": node.id,
+        "version_group_id": node.version_group_id,
+        "version_index": index,
+        "version_count": count,
+        "version_ids": [item.id for item in tree.version_nodes(node.id)],
+        "readonly": tree.is_readonly(node.id),
+        "can_retry": (
+            node.role in {"assistant", "delivery"}
+            and bool(node.record_ids)
+            and parent is not None
+            and parent.role == "user"
+            and not tree.is_readonly(parent.id)
+            and not tree.is_readonly(node.id)
+        ),
+        "trigger_input_id": node.trigger_input_id,
+    }
+
+
+def _conversation_node_events(
+    session_key: str,
+    tree: ConversationTree,
+    node: MessageNode,
+    *,
+    path_revision: int | None,
+    display_facts: Sequence[HistoryFact] = (),
+    include_model_requests: bool = False,
+) -> list[dict[str, Any]]:
+    """Project one selected-path version without reading another branch's history."""
+    if not node.visible:
+        return []
+    fields = _conversation_node_fields(tree, node)
+    events: list[dict[str, Any]] = []
+
+    def append(record: dict[str, Any], suffix: str) -> None:
+        record.update(fields)
+        record["path_revision"] = path_revision
+        record["turn_id"] = record.get("turn_id") or node.turn_id
+        record[WEBUI_REPLAY_IDENTITY_KEY] = f"node:{node.id}:{suffix}"
+        events.append(record)
+
+    if node.role == "user":
+        record = tree.record(node.record_ids[0]) if node.record_ids else {}
+        event = _session_user_event(session_key, record)
+        if event is not None:
+            append(event, "user")
+        return events
+
+    if node.role not in {"assistant", "delivery"}:
+        return events
+
+    if display_facts:
+        canonical = next(version for version in tree.version_nodes(node.id) if version.turn_id == node.turn_id)
+        answer_kinds = {HistoryKind.ANSWER, HistoryKind.ANSWER_SEGMENT, HistoryKind.ANSWER_FRAGMENT}
+        completed = any(
+            fact.kind is HistoryKind.COMPLETION and not fact.content.get("transcript_incomplete")
+            for fact in display_facts
+        )
+        use_recorded_answer = canonical.id == node.id and completed and any(
+            fact.kind in answer_kinds for fact in display_facts
+        )
+        activity_kinds = {
+            HistoryKind.REASONING, HistoryKind.REASONING_SEGMENT, HistoryKind.REASONING_FRAGMENT,
+            HistoryKind.PROGRESS, HistoryKind.TOOL_ACTIVITY, HistoryKind.FILE_ACTIVITY,
+            HistoryKind.COMPACTION,
+        }
+        if include_model_requests:
+            activity_kinds.add(HistoryKind.MODEL_REQUEST)
+        for index, fact in enumerate(display_facts):
+            if fact.kind in activity_kinds or (use_recorded_answer and fact.kind in answer_kinds):
+                append(record_from_fact(fact, session_key), f"display:{index}")
+        if use_recorded_answer:
+            return events
+
+    recorded_kinds = {fact.kind for fact in display_facts}
+    for record_index, record_id in enumerate(node.record_ids):
+        record = tree.record(record_id)
+        role = record.get("role")
+        reasoning = record.get("reasoning_content")
+        if (
+            role == "assistant" and isinstance(reasoning, str) and reasoning
+            and not recorded_kinds.intersection({
+                HistoryKind.REASONING, HistoryKind.REASONING_SEGMENT, HistoryKind.REASONING_FRAGMENT,
+            })
+        ):
+            append(
+                {
+                    "event": "message",
+                    "text": reasoning,
+                    "kind": "reasoning",
+                },
+                f"{record_index}:reasoning",
+            )
+        calls = record.get("tool_calls")
+        has_calls = isinstance(calls, list) and bool(cast(list[object], calls))
+        if role == "assistant" and has_calls and HistoryKind.PROGRESS not in recorded_kinds:
+            progress_text = message_text(record.get("content", ""))
+            if progress_text.strip():
+                append(
+                    {
+                        "event": "message",
+                        "text": progress_text,
+                        "kind": "progress",
+                    },
+                    f"{record_index}:progress",
+                )
+        if role == "assistant":
+            tools = project_tool_events(_normalize_tool_events(record.get("tool_events")))
+            if tools and HistoryKind.TOOL_ACTIVITY not in recorded_kinds:
+                append(
+                    {
+                        "event": "message",
+                        "kind": "tool_hint",
+                        "text": "\n".join(tool_trace_lines_from_events(tools)),
+                        "tool_events": tools,
+                    },
+                    f"{record_index}:tools",
+                )
+            edits = record.get("file_edit_events")
+            if isinstance(edits, list) and edits and HistoryKind.FILE_ACTIVITY not in recorded_kinds:
+                append(
+                    {"event": "file_edit", "edits": edits},
+                    f"{record_index}:edits",
+                )
+        if role in {"assistant", "delivery"} and not has_calls:
+            event = _session_assistant_event(session_key, record)
+            if event is not None:
+                append(event, f"{record_index}:answer")
+    return events
+
+
+def _conversation_turn_groups(
+    tree: ConversationTree,
+) -> list[tuple[int, list[MessageNode]]]:
+    groups: list[tuple[int, list[MessageNode]]] = []
+    for node in tree.visible_nodes():
+        if node.role == "user" or not groups:
+            groups.append((len(groups), [node]))
+        else:
+            groups[-1][1].append(node)
+    return [
+        (ordinal, nodes)
+        for ordinal, (_, nodes) in enumerate(groups)
+    ]
+
+
+def _conversation_turn_end_event(
+    session_key: str,
+    tree: ConversationTree,
+    nodes: list[MessageNode],
+    *,
+    path_revision: int | None,
+    active_turn_id: str | None,
+) -> dict[str, Any] | None:
+    """Build an explicit completion event for a persisted final answer."""
+    completed_node: MessageNode | None = None
+    for node in reversed(nodes):
+        if node.role not in {"assistant", "delivery"} or not node.record_ids:
+            continue
+        for record_id in reversed(node.record_ids):
+            record = tree.record(record_id)
+            if (
+                record.get("role") in {"assistant", "delivery"}
+                and not record.get("tool_calls")
+                and (
+                    message_text(record.get("content", "")).strip()
+                    or bool(record.get("media"))
+                )
+            ):
+                completed_node = node
+                break
+        if completed_node is not None:
+            break
+    if completed_node is None:
+        return None
+    turn_id = completed_node.turn_id
+    if not isinstance(turn_id, str) or not turn_id or turn_id == active_turn_id:
+        return None
+    record = tree.record(completed_node.record_ids[-1])
+    created_at_ms = 0
+    timestamp = record.get("timestamp")
+    if isinstance(timestamp, str):
+        try:
+            created_at_ms = max(
+                0,
+                int(datetime.fromisoformat(timestamp).timestamp() * 1000),
+            )
+        except (ValueError, OverflowError, OSError):
+            pass
+    chat_id = session_key.split(":", 1)[1] if ":" in session_key else session_key
+    return {
+        "event": "turn_end",
+        "chat_id": chat_id,
+        "turn_id": turn_id,
+        "created_at_ms": created_at_ms,
+        "path_revision": path_revision,
+        WEBUI_REPLAY_IDENTITY_KEY: f"node:{completed_node.id}:turn_end",
+    }
+
+
+def _conversation_group_events(
+    session_key: str,
+    tree: ConversationTree,
+    nodes: list[MessageNode],
+    *,
+    path_revision: int | None,
+    active_turn_id: str | None,
+    display_facts: Mapping[str, list[HistoryFact]] | None = None,
+    include_model_requests: bool = False,
+) -> list[dict[str, Any]]:
+    events = [
+        event
+        for node in nodes
+        for event in _conversation_node_events(
+            session_key,
+            tree,
+            node,
+            path_revision=path_revision,
+            display_facts=(display_facts.get(node.turn_id) or ()) if display_facts and node.turn_id else (),
+            include_model_requests=include_model_requests,
+        )
+    ]
+    turn_end = _conversation_turn_end_event(
+        session_key,
+        tree,
+        nodes,
+        path_revision=path_revision,
+        active_turn_id=active_turn_id,
+    )
+    if turn_end is not None:
+        events.append(turn_end)
+    return events
+
+
+@graph_decoding()
+def build_conversation_thread_response(
+    session_key: str,
+    conversation: ConversationTree,
+    *,
+    history: HistoryReader | None = None,
+    include_model_requests: bool = False,
+    paginate: bool = True,
+    augment_user_media: Callable[[list[str], list[str]], list[dict[str, Any]]] | None = None,
+    augment_assistant_media: Callable[[list[str]], list[dict[str, Any]]] | None = None,
+    augment_assistant_text: Callable[[str], AssistantTextProjection] | None = None,
+    attachment_refs_for_node: (
+        Callable[[ConversationTree, MessageNode], tuple[dict[str, Any], ...]] | None
+    ) = None,
+    active_turn_started_at: float | None = None,
+    active_turn_id: str | None = None,
+    active_turn_transcript_persistence_failed: bool = False,
+    path_revision: int | None = None,
+    history_generation: str | None = None,
+    limit: int | None = None,
+    direction: str | None = None,
+    before: str | None = None,
+    after: str | None = None,
+) -> dict[str, Any] | None:
+    groups = _conversation_turn_groups(conversation)
+    if not groups and active_turn_started_at is None:
+        return None
+    page_limit = _coerce_page_limit(limit)
+    before_cursor = decode_transcript_cursor(before)
+    after_cursor = decode_transcript_cursor(after)
+    if after_cursor is not None:
+        start = min(max(after_cursor.turn, 0), len(groups))
+        candidate = list(range(start, len(groups)))
+    else:
+        end = len(groups)
+        if before_cursor is not None:
+            end = min(max(before_cursor.turn, 0), len(groups))
+        candidate = list(range(end - 1, -1, -1))
+
+    selected: list[int] = []
+    event_count = 0
+    for ordinal in candidate:
+        node_events = _conversation_group_events(
+            session_key,
+            conversation,
+            groups[ordinal][1],
+            path_revision=path_revision,
+            active_turn_id=active_turn_id,
+        )
+        selected.append(ordinal)
+        event_count += len(node_events)
+        if paginate and event_count >= page_limit:
+            break
+    selected.sort()
+    turn_ids = list(dict.fromkeys(
+        node.turn_id for ordinal in selected for node in groups[ordinal][1]
+        if node.turn_id and node.role in {"assistant", "delivery"}
+    ))
+    display_facts = history.read_turn_facts(turn_ids) if history is not None else None
+    records = [
+        event
+        for ordinal in selected
+        for event in _conversation_group_events(
+            session_key,
+            conversation,
+            groups[ordinal][1],
+            path_revision=path_revision,
+            active_turn_id=active_turn_id,
+            display_facts=display_facts,
+            include_model_requests=include_model_requests,
+        )
+    ]
+    first_ordinal = selected[0] if selected else None
+    last_ordinal = selected[-1] if selected else None
+    has_more_before = first_ordinal is not None and first_ordinal > 0
+    has_more_after = last_ordinal is not None and last_ordinal + 1 < len(groups)
+    user_offset = sum(
+        1
+        for ordinal, nodes in groups
+        if first_ordinal is not None and ordinal < first_ordinal
+        for node in nodes
+        if node.role == "user"
+    )
+    page: dict[str, Any] = {
+        "history_generation": history_generation,
+        "before_cursor": encode_page_cursor(first_ordinal) if first_ordinal is not None and has_more_before else None,
+        "has_more_before": has_more_before,
+        "after_cursor": encode_page_cursor(last_ordinal + 1) if last_ordinal is not None and has_more_after else None,
+        "has_more_after": has_more_after,
+        "loaded_event_count": 0,
+        "user_message_offset": user_offset,
+    }
+    completed = {
+        record.get("turn_id")
+        for record in records
+        if record.get("event") == "turn_end"
+        and isinstance(record.get("turn_id"), str)
+    }
+    events, _ = _client_projection_events(
+        records,
+        augment_user_media=augment_user_media,
+        augment_assistant_media=augment_assistant_media,
+        augment_assistant_text=augment_assistant_text,
+        defer_traces=False,
+    )
+    page["loaded_event_count"] = len(events)
+    return {
+        "schemaVersion": WEBUI_TRANSCRIPT_SCHEMA_VERSION,
+        "sessionKey": session_key,
+        "projection": "events",
+        "events": events,
+        "completed_turn_ids": sorted(item for item in completed if item),
+        "has_pending_tool_calls": has_pending_tool_calls(
+            records,
+            active_turn_started_at=active_turn_started_at,
+            active_turn_id=active_turn_id,
+            active_turn_transcript_persistence_failed=(
+                active_turn_transcript_persistence_failed
+            ),
+        ),
+        "active_turn_id": active_turn_id,
+        "page": page,
+        "conversation_path": {
+            "path_revision": path_revision,
+            "active_leaf_id": conversation.active_leaf_id,
+            "nodes": [
+                {
+                    **_conversation_node_fields(conversation, node),
+                    "role": node.role,
+                    "text": node.text,
+                    **(
+                        {
+                            "attachment_refs": list(
+                                attachment_refs_for_node(conversation, node)
+                            )
+                        }
+                        if attachment_refs_for_node is not None
+                        else {}
+                    ),
+                }
+                for node in conversation.visible_nodes()
+            ],
+        },
+    }
+
+
 @graph_decoding()
 def build_webui_thread_response(
     session_key: str,
@@ -1473,8 +1882,35 @@ def build_webui_thread_response(
     after: str | None = None,
     stats: TranscriptReplayStats | None = None,
     include_model_requests: bool = False,
+    conversation: ConversationTree | None = None,
+    attachment_refs_for_node: (
+        Callable[[ConversationTree, MessageNode], tuple[dict[str, Any], ...]] | None
+    ) = None,
 ) -> dict[str, Any] | None:
     """Return canonical events, hiding additive request events from old clients."""
+    if conversation is not None and len(conversation.nodes) > len(conversation.selected_path()):
+        version = session_version_loader() if session_version_loader is not None else None
+        return build_conversation_thread_response(
+            session_key,
+            conversation,
+            history=history,
+            include_model_requests=include_model_requests,
+            attachment_refs_for_node=attachment_refs_for_node,
+            augment_user_media=augment_user_media,
+            augment_assistant_media=augment_assistant_media,
+            augment_assistant_text=augment_assistant_text,
+            active_turn_started_at=active_turn_started_at,
+            active_turn_id=active_turn_id,
+            active_turn_transcript_persistence_failed=(
+                active_turn_transcript_persistence_failed
+            ),
+            path_revision=version[1] if version is not None else None,
+            history_generation=version[0] if version is not None else None,
+            limit=limit,
+            direction=direction,
+            before=before,
+            after=after,
+        )
     replay_stats = stats or TranscriptReplayStats()
     lines, page = select_transcript_page(
         history=history,
@@ -1618,6 +2054,43 @@ def build_webui_thread_response(
     if fork_boundary_event_index is not None:
         payload["fork_boundary_event_index"] = fork_boundary_event_index
     payload["page"] = page
+    if conversation is not None:
+        version = session_version_loader() if session_version_loader is not None else None
+        nodes = conversation.visible_nodes()
+        by_input = {node.trigger_input_id: node for node in nodes if node.role == "user" and node.trigger_input_id}
+        by_turn = {node.turn_id: node for node in nodes if node.role in {"assistant", "delivery"} and node.turn_id}
+        users = [node for node in nodes if node.role == "user"]
+        user_index = page.get("user_message_offset", 0)
+        answer: MessageNode | None = None
+        for event in events:
+            node = None
+            if event.get("event") == "user_message":
+                node = by_input.get(str(event.get("input_id") or ""))
+                if node is None and user_index < len(users):
+                    node = users[user_index]
+                user_index += 1
+                if node is not None:
+                    child = conversation.nodes.get(node.selected_child_id or "")
+                    answer = child if child is not None and child.role in {"assistant", "delivery"} else None
+            elif event.get("event") in {"message", "delta", "stream_end"}:
+                node = by_turn.get(str(event.get("turn_id") or "")) or answer
+            if node is not None:
+                event.update(_conversation_node_fields(conversation, node))
+                event["path_revision"] = version[1] if version is not None else None
+        payload["conversation_path"] = {
+            "path_revision": version[1] if version is not None else None,
+            "active_leaf_id": conversation.active_leaf_id,
+            "nodes": [
+                {
+                    **_conversation_node_fields(conversation, node),
+                    "role": node.role,
+                    "text": node.text,
+                    "attachment_refs": list(attachment_refs_for_node(conversation, node))
+                    if attachment_refs_for_node is not None else [],
+                }
+                for node in nodes
+            ],
+        }
     return payload
 
 
@@ -1629,6 +2102,54 @@ class PromptSummary(TypedDict):
     createdAt: int
     cursor: str
     turnId: str
+    node_id: NotRequired[str]
+    version_group_id: NotRequired[str]
+    version_index: NotRequired[int]
+    version_count: NotRequired[int]
+    version_ids: NotRequired[list[str]]
+    readonly: NotRequired[bool]
+
+
+def _conversation_prompt_summaries(
+    tree: ConversationTree,
+) -> list[PromptSummary]:
+    prompts: list[PromptSummary] = []
+    for ordinal, nodes in _conversation_turn_groups(tree):
+        user = next((node for node in nodes if node.role == "user"), None)
+        if user is None or not user.record_ids:
+            continue
+        record = tree.record(user.record_ids[0])
+        timestamp = record.get("timestamp")
+        created_at = 0
+        if isinstance(timestamp, str):
+            try:
+                created_at = int(datetime.fromisoformat(timestamp).timestamp() * 1000)
+            except ValueError:
+                pass
+        input_id = user.trigger_input_id
+        if not input_id and isinstance(record.get("input_id"), str):
+            input_id = record["input_id"]
+        index, count = tree.version_position(user.id)
+        prompts.append({
+            "id": f"node:{user.id}",
+            "inputId": input_id or "",
+            "preview": user.text.strip()[:320],
+            "answerPreview": " ".join(
+                node.text.strip()
+                for node in nodes
+                if node.role in {"assistant", "delivery"} and node.text.strip()
+            )[:240],
+            "createdAt": created_at,
+            "cursor": encode_page_cursor(ordinal),
+            "turnId": user.turn_id or input_id or "",
+            "node_id": user.id,
+            "version_group_id": user.version_group_id,
+            "version_index": index,
+            "version_count": count,
+            "version_ids": [item.id for item in tree.version_nodes(user.id)],
+            "readonly": tree.is_readonly(user.id),
+        })
+    return prompts
 
 
 class _BackfillCandidate(NamedTuple):
@@ -1907,8 +2428,19 @@ def prompt_index_response(
     history: HistoryReader,
     session_messages_loader: Callable[[], list[dict[str, Any]] | None] | None = None,
     session_version_loader: Callable[[], tuple[str, int] | None] | None = None,
+    conversation: ConversationTree | None = None,
 ) -> PromptIndexResponse:
     path = history.storage_path
+    if conversation is not None and len(conversation.nodes) > len(conversation.selected_path()):
+        version = session_version_loader() if session_version_loader is not None else None
+        revision = prompt_index_revision(session_key, version, history=history)
+        response: PromptIndexResponse = {
+            "prompts": _conversation_prompt_summaries(conversation),
+            "replaceFrom": 0,
+        }
+        if revision:
+            response["revision"] = revision
+        return response
     with _PROMPT_SNAPSHOT_LOCK:
         previous = _PROMPT_SNAPSHOTS.get((path, session_key, previous_revision)) if previous_revision else None
     view, revision = _prompt_view_snapshot(

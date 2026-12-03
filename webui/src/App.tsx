@@ -1092,17 +1092,18 @@ function Shell({
   const onForkChat = useCallback(async (
     sourceChatId: string,
     beforeUserIndex: number,
+    nodeId?: string,
+    includeTarget?: boolean,
   ) => {
     try {
       const sourceSession = sessions.find((session) => session.chatId === sourceChatId);
       const sourceTitle = sourceSession
         ? displayTitle(sourceSession, sidebarState.title_overrides, t("chat.newChat"))
         : t("chat.newChat");
-      const chatId = await forkChat(
-        sourceChatId,
-        beforeUserIndex,
-        t("chat.forkTitle", { title: sourceTitle }),
-      );
+      const title = t("chat.forkTitle", { title: sourceTitle });
+      const chatId = nodeId
+        ? await forkChat(sourceChatId, beforeUserIndex, title, nodeId, includeTarget)
+        : await forkChat(sourceChatId, beforeUserIndex, title);
       navigate({
         view: "chat",
         activeKey: `websocket:${chatId}`,

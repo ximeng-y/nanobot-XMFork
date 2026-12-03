@@ -139,6 +139,7 @@ def _scan_database(
             managed_ids: set[str] = set()
             for sql in (
                 "SELECT record FROM messages WHERE session_key=?",
+                "SELECT record FROM conversation_records WHERE session_key=?",
                 "SELECT record FROM history_entries WHERE session_key=?",
                 "SELECT record FROM checkpoints WHERE session_key=?",
                 "SELECT record FROM pending_inputs WHERE session_key=?",

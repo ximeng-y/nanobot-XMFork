@@ -1829,6 +1829,22 @@
     "error": "Kesalahan koneksi"
   },
   "thread": {
+    "messageEdit": "Edit",
+    "messageRetry": "Ulangi jawaban",
+    "messageVersion": "{{index}} dari {{count}}",
+    "messageVersionPrevious": "Versi sebelumnya",
+    "messageVersionNext": "Versi berikutnya",
+    "messageReadonly": "Diringkas · hanya bisa dilihat atau dicabangkan",
+    "messageFork": "Buat cabang",
+    "messageEditUserTitle": "Edit pesan Anda",
+    "messageEditAssistantTitle": "Edit jawaban AI",
+    "messageEditUserHint": "Mengirim akan membuat versi dan menghasilkan jawaban baru.",
+    "messageEditAssistantHint": "Menyimpan akan membuat versi tanpa menghasilkan jawaban baru.",
+    "messageEditExistingAttachments": "Lampiran yang ada",
+    "messageEditRemoveAttachment": "Hapus",
+    "messageEditCancel": "Batal",
+    "messageEditSave": "Simpan perubahan",
+    "messageOperationFailed": "Pesan tidak dapat diperbarui. Coba lagi atau muat ulang percakapan.",
     "subagents": {
       "stopFailed": "Tidak dapat menghentikan tugas ini.",
       "stopTask": "Hentikan {{label}}",

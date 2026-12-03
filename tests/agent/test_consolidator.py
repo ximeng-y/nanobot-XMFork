@@ -21,6 +21,7 @@ from nanobot.runtime_context import (
     RuntimeContextBlock,
     append_runtime_context,
 )
+from nanobot.session.conversation import ConversationTree
 from nanobot.session.manager import Session
 from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.prompt_templates import render_template
@@ -628,12 +629,23 @@ class TestCompactIdleSession:
         append = store._append_history_record
         writes = 0
 
-        def fail_second(content, *, session_key=None):
+        def fail_second(
+            content,
+            *,
+            session_key=None,
+            source_node_ids=(),
+            source_record_ids=(),
+        ):
             nonlocal writes
             writes += 1
             if writes == 2:
                 raise OSError("disk full")
-            return append(content, session_key=session_key)
+            return append(
+                content,
+                session_key=session_key,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
+            )
 
         with monkeypatch.context() as patcher:
             patcher.setattr(store, "_append_history_record", fail_second)
@@ -1504,6 +1516,57 @@ class TestCompactIdleSession:
             "new answer",
         ]
         assert sent[-1]["content"] == _ARCHIVE_PROMPT
+
+    @pytest.mark.asyncio
+    async def test_repeated_branch_fallback_keeps_context_without_duplicate_journal(
+        self,
+        real_consolidator,
+        mock_provider,
+        store,
+        runtime,
+    ):
+        tree = ConversationTree.from_messages([
+            {"role": "user", "content": "shared question"},
+            {"role": "assistant", "content": "first answer"},
+        ])
+        first_answer = tree.visible_nodes()[1]
+        tree, _ = tree.add_assistant_version(
+            first_answer.id,
+            [{"role": "assistant", "content": "second answer"}],
+            text="second answer",
+        )
+        session = Session(key="websocket:branch-raw", conversation=tree)
+        session.project_conversation()
+
+        mock_provider.chat_stream_with_retry.side_effect = RuntimeError(
+            "provider unavailable"
+        )
+        first_fallback = await real_consolidator.archive_session(
+            session,
+            archive_end=len(session.messages),
+            runtime=runtime,
+        )
+        assert first_fallback is not None
+        assert "shared question" in first_fallback
+        assert "second answer" in first_fallback
+        session.commit_summary_checkpoint(first_fallback)
+
+        session.conversation = session.conversation.select(first_answer.id)
+        session.project_conversation()
+        second_fallback = await real_consolidator.archive_session(
+            session,
+            archive_end=len(session.messages),
+            runtime=runtime,
+        )
+
+        assert second_fallback is not None
+        assert "shared question" in second_fallback
+        assert "first answer" in second_fallback
+        assert "second answer" not in second_fallback
+        entries = store.read_unprocessed_history(since_cursor=0)
+        assert len(entries) == 2
+        assert sum("shared question" in entry["content"] for entry in entries) == 1
+        assert "first answer" in entries[1]["content"]
 
     @pytest.mark.asyncio
     async def test_reuses_real_prefix_for_webui_session_workspace(

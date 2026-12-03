@@ -75,7 +75,11 @@ interface ThreadViewportProps {
   traceDetailScope?: string | null;
   onLoadTraceDetails?: (refs: string[]) => void | Promise<void>;
   onOpenFilePreview?: (path: string) => void;
-  onForkFromMessage?: (beforeUserIndex: number) => void;
+  onEditMessage?: (message: UIMessage) => void;
+  onRetryMessage?: (message: UIMessage) => void;
+  onSelectMessageVersion?: (message: UIMessage, nodeId: string) => void;
+  onForkFromMessage?: (beforeUserIndex: number, nodeId?: string, includeTarget?: boolean) => void;
+  messageOperationsDisabled?: boolean;
   onQuoteSelection?: (text: string) => void;
 }
 
@@ -303,7 +307,11 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
   traceDetailScope = null,
   onLoadTraceDetails,
   onOpenFilePreview,
+  onEditMessage,
+  onRetryMessage,
+  onSelectMessageVersion,
   onForkFromMessage,
+  messageOperationsDisabled = false,
   onQuoteSelection,
 }, ref) {
   const { t } = useTranslation();
@@ -1331,7 +1339,11 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
                   traceDetailScope={traceDetailScope}
                   onLoadTraceDetails={onLoadTraceDetails}
                   onOpenFilePreview={onOpenFilePreview}
+                  onEditMessage={onEditMessage}
+                  onRetryMessage={onRetryMessage}
+                  onSelectMessageVersion={onSelectMessageVersion}
                   onForkFromMessage={onForkFromMessage}
+                  messageOperationsDisabled={messageOperationsDisabled}
                   onQuoteSelection={onQuoteSelection}
                   onActivityToggle={yieldCameraToUser}
                 />

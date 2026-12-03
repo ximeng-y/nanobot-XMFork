@@ -18,6 +18,18 @@ import type {
 export type { ThreadProjectionEvent } from "@/lib/types";
 
 export type UIMessageTurnFields = Pick<UIMessage, "turnId" | "turnPhase" | "turnSeq">;
+export type UIMessageConversationFields = Pick<
+  UIMessage,
+  | "nodeId"
+  | "versionGroupId"
+  | "versionIndex"
+  | "versionCount"
+  | "versionIds"
+  | "readonly"
+  | "canRetry"
+  | "triggerInputId"
+  | "pathRevision"
+>;
 
 const FILE_EDIT_TOOL_NAMES = new Set(["write_file", "edit_file", "apply_patch"]);
 
@@ -71,6 +83,44 @@ export function turnFieldsFromEvent(
     fields.turnSeq = ev.turn_seq;
   }
   return fields;
+}
+
+export function conversationFieldsFromEvent(
+  event: {
+    node_id?: string;
+    version_group_id?: string;
+    version_index?: number;
+    version_count?: number;
+    version_ids?: string[];
+    readonly?: boolean;
+    can_retry?: boolean;
+    trigger_input_id?: string | null;
+    path_revision?: number | null;
+  },
+): UIMessageConversationFields {
+  return {
+    ...(typeof event.node_id === "string" ? { nodeId: event.node_id } : {}),
+    ...(typeof event.version_group_id === "string"
+      ? { versionGroupId: event.version_group_id }
+      : {}),
+    ...(typeof event.version_index === "number"
+      ? { versionIndex: event.version_index }
+      : {}),
+    ...(typeof event.version_count === "number"
+      ? { versionCount: event.version_count }
+      : {}),
+    ...(Array.isArray(event.version_ids) ? { versionIds: event.version_ids } : {}),
+    ...(typeof event.readonly === "boolean" ? { readonly: event.readonly } : {}),
+    ...(typeof event.can_retry === "boolean" ? { canRetry: event.can_retry } : {}),
+    ...(event.trigger_input_id !== undefined
+      ? { triggerInputId: event.trigger_input_id }
+      : {}),
+    ...(typeof event.path_revision === "number"
+      ? { pathRevision: event.path_revision }
+      : event.path_revision === null
+        ? { pathRevision: null }
+        : {}),
+  };
 }
 
 function matchesTurn(message: UIMessage, turn: UIMessageTurnFields): boolean {
@@ -603,6 +653,7 @@ function appendAnswerText(
     content: target.content + event.text,
     isStreaming: true,
     ...positionedTurnFields(target, turn, options),
+    ...conversationFieldsFromEvent(event),
     ...(event.stream_id ? { streamId: event.stream_id } : {}),
     ...(event.source ? { source: event.source } : {}),
     ...(event.response_sources !== undefined ? { responseSources: event.response_sources } : {}),
@@ -976,6 +1027,7 @@ function reduceThreadEvent(
       content: event.text,
       createdAt: projectionCreatedAt(event, options),
       ...turn,
+      ...conversationFieldsFromEvent(event),
       ...(!options.persisted ? { deliveryStatus: "accepted" as const } : {}),
       ...(media?.length ? { media } : {}),
       ...(event.cli_apps?.length ? { cliApps: event.cli_apps } : {}),
@@ -1047,6 +1099,7 @@ function reduceThreadEvent(
         content: text,
         isStreaming: true,
         ...positionedTurnFields(undefined, turn, options),
+        ...conversationFieldsFromEvent(event),
         ...(event.stream_id ? { streamId: event.stream_id } : {}),
         ...(event.source ? { source: event.source } : {}),
         ...(event.response_sources !== undefined ? { responseSources: event.response_sources } : {}),
@@ -1063,6 +1116,7 @@ function reduceThreadEvent(
         ...target,
         ...(typeof text === "string" ? { content: text } : {}),
         ...positionedTurnFields(target, turn, options),
+        ...conversationFieldsFromEvent(event),
         ...(event.stream_id ? { streamId: event.stream_id } : {}),
         ...(event.source ? { source: event.source } : {}),
         ...(event.response_sources !== undefined ? { responseSources: event.response_sources } : {}),
@@ -1173,6 +1227,7 @@ function reduceThreadEvent(
       ...(event.source ? { source: event.source } : {}),
       ...(event.response_sources !== undefined ? { responseSources: event.response_sources } : {}),
       ...(event.response_input_ids !== undefined ? { responseInputIds: event.response_input_ids } : {}),
+      ...conversationFieldsFromEvent(event),
       ...positionedTurnFields(
         sideChannel ? undefined : state.messages.find((message) => message.id === state.activeAssistantId),
         turnFieldsForProjection(state, event, "answer"),

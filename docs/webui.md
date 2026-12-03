@@ -66,6 +66,14 @@ Each topic in the sidebar keeps its own history, title, project folder, and link
 - **Delete with undo:** Deleting a topic hides it with an 8-second **Undo** window. Topics with linked automations pause for confirmation in the toast before starting the undo countdown.
 - **Navigate long conversations:** Use the message rail on wide screens or prompt-summary search in the header to jump directly to earlier messages. Scroll past the top (or pull down on touch devices) to load older history.
 
+### Message versions
+
+Edit one of your messages (including its attachments) and send it to create a new version and get a fresh reply. Editing an AI reply only saves a new version; it does not call the model. Use **Retry reply** to run the original prompt again from that point. If the original settings were not recorded, as with older history, the request uses the topic's current settings.
+
+Use the version arrows to return to a previous version and its own follow-up messages. Sending a new message continues the selected path. Versions and their follow-ups are saved in persistent topics; versions in temporary chats last only as long as the temporary chat.
+
+After a successful compaction, earlier versions can still be viewed or forked into a separate topic, but cannot be edited or retried. Edit, retry, and version switching are unavailable while the topic is running.
+
 ### Conversation groups and panes
 
 Open a topic's menu and choose **Create group** to arrange up to four topics side by side. Use **Add pane** in the header to start another topic alongside it, or drag an existing topic into the group.

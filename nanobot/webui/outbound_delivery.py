@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
@@ -30,6 +30,7 @@ from nanobot.context_graph import ContextGraph, ContextGraphParts, graph_from_pa
 from nanobot.context_sources import PromptSourcesEvent
 from nanobot.events import ModelRequestEvent
 from nanobot.pairing.events import PairingChanged
+from nanobot.session.conversation import CONVERSATION_NODE_META
 from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY
 from nanobot.session.webui_turns import (
     clear_websocket_turn_if_current,
@@ -127,9 +128,15 @@ class WebUIOutboundDelivery:
         self._transcripts = transcripts
         self._temporary_chats = temporary_chats
         self._session_projection = session_projection
+        self._conversation_path_publisher: Callable[[str], Awaitable[None]] | None = None
         self._context_graph = ContextGraphObserver(transcripts.sessions)
         self._stream_text_buffers: dict[tuple[str, str], _StreamBuffer] = {}
         self._reasoning_text_buffers: dict[tuple[str, str], _StreamBuffer] = {}
+
+    def set_conversation_path_publisher(
+        self, publisher: Callable[[str], Awaitable[None]],
+    ) -> None:
+        self._conversation_path_publisher = publisher
 
     async def _project_notification(self, msg: OutboundMessage) -> NotificationProjection | None:
         event = msg.event
@@ -355,6 +362,8 @@ class WebUIOutboundDelivery:
                 turn_owner=turn_owner if isinstance(turn_owner, str) else None,
             )
             await self.session_updated(msg.chat_id, scope=scope)
+            if self._conversation_path_publisher is not None:
+                await self._conversation_path_publisher(msg.chat_id)
             return
         if isinstance(event, SubagentTaskChanged):
             if recipients:
@@ -495,6 +504,9 @@ class WebUIOutboundDelivery:
         turn_id = msg.metadata.get(WEBUI_TURN_METADATA_KEY)
         if isinstance(turn_id, str) and turn_id:
             payload["turn_id"] = turn_id
+        node_id = msg.metadata.get(CONVERSATION_NODE_META)
+        if isinstance(node_id, str) and node_id:
+            payload["node_id"] = node_id
         if msg.media:
             payload["media"] = msg.media
             urls: list[dict[str, str]] = []

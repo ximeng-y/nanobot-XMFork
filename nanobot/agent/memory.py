@@ -271,6 +271,8 @@ class MemoryStore:
         *,
         max_chars: int | None = None,
         session_key: str | None = None,
+        source_node_ids: tuple[str, ...] = (),
+        source_record_ids: tuple[str, ...] = (),
     ) -> int:
         """Append *entry* to history.jsonl and return its auto-incrementing cursor.
 
@@ -292,18 +294,34 @@ class MemoryStore:
                 "history entry stripped to empty (likely template leak); "
                 "persisting empty content to avoid re-polluting Dream input",
             )
-        return self._append_history_record(content, session_key=session_key)
+        return self._append_history_record(
+            content,
+            session_key=session_key,
+            source_node_ids=source_node_ids,
+            source_record_ids=source_record_ids,
+        )
 
-    def _append_history_record(self, content: str, *, session_key: str | None = None) -> int:
+    def _append_history_record(
+        self,
+        content: str,
+        *,
+        session_key: str | None = None,
+        source_node_ids: tuple[str, ...] = (),
+        source_record_ids: tuple[str, ...] = (),
+    ) -> int:
         """Persist already sanitized, bounded content without rewriting chunk edges."""
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
         # Cursor allocation and the append must be atomic: concurrent writers
         # could otherwise read the same current cursor and emit duplicates.
         with self._append_lock:
             cursor = self._next_cursor()
-            record = {"cursor": cursor, "timestamp": ts, "content": content}
+            record: dict[str, Any] = {"cursor": cursor, "timestamp": ts, "content": content}
             if session_key:
                 record["session_key"] = session_key
+            if source_node_ids:
+                record["source_node_ids"] = list(dict.fromkeys(source_node_ids))
+            if source_record_ids:
+                record["source_record_ids"] = list(dict.fromkeys(source_record_ids))
             with open(self.history_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
             self._cursor_file.write_text(str(cursor), encoding="utf-8")
@@ -676,6 +694,8 @@ class MemoryStore:
         *,
         max_chars: int | None = None,
         session_key: str | None = None,
+        source_node_ids: tuple[str, ...] = (),
+        source_record_ids: tuple[str, ...] = (),
     ) -> str:
         """Persist raw messages in bounded chunks and return a checkpoint."""
         limit = max_chars if max_chars is not None else _RAW_ARCHIVE_MAX_CHARS
@@ -693,6 +713,8 @@ class MemoryStore:
             self._append_history_record(
                 f"[RAW] {len(messages)} messages{suffix}\n{chunk}",
                 session_key=session_key,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
             )
         logger.warning(
             "Memory consolidation degraded: raw-archived {} messages in {} entries",
@@ -782,12 +804,20 @@ class MemoryArchiver:
         previous_summary: str | None,
         max_tokens: int,
         persist: bool = True,
+        journal_messages: list[dict[str, Any]] | None = None,
+        source_node_ids: tuple[str, ...] = (),
+        source_record_ids: tuple[str, ...] = (),
     ) -> str:
-        raw = (
-            self.store.raw_archive(messages, session_key=session_key)
-            if persist
-            else self.store._build_raw_checkpoint(messages)
-        )
+        raw = self.store._build_raw_checkpoint(messages)
+        if persist:
+            journal = messages if journal_messages is None else journal_messages
+            if journal:
+                self.store.raw_archive(
+                    journal,
+                    session_key=session_key,
+                    source_node_ids=source_node_ids,
+                    source_record_ids=source_record_ids,
+                )
         return self._combine_raw_checkpoint(
             raw,
             previous_summary=previous_summary,
@@ -839,6 +869,9 @@ class MemoryArchiver:
         fallback_max_tokens: int | None = None,
         provider_state: ProviderConversationState | None = None,
         persist: bool = True,
+        raw_journal_messages: list[dict[str, Any]] | None = None,
+        source_node_ids: tuple[str, ...] = (),
+        source_record_ids: tuple[str, ...] = (),
     ) -> str | None:
         """Generate a replacement checkpoint and optionally persist it."""
         if not source_messages:
@@ -855,6 +888,9 @@ class MemoryArchiver:
                     else runtime.generation.max_tokens
                 ),
                 persist=persist,
+                journal_messages=raw_journal_messages,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
             )
 
         prompt = render_template(
@@ -998,7 +1034,12 @@ class MemoryArchiver:
             )
             return raw_fallback()
         if persist and summary != "(nothing)":
-            self.store.append_history(summary, session_key=session_key)
+            self.store.append_history(
+                summary,
+                session_key=session_key,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
+            )
         return summary
 
     async def archive_session(
@@ -1010,10 +1051,22 @@ class MemoryArchiver:
         input_token_budget: int,
     ) -> str | None:
         """Archive a captured session prefix without mutating the session."""
-        messages = [
-            message for message in session.messages[session.last_archived:archive_end]
-            if not message.get("_command") and not is_summary_checkpoint(message)
-        ]
+        source_node_ids: tuple[str, ...] = ()
+        source_record_ids: tuple[str, ...] = ()
+        if session.conversation is not None:
+            messages, raw_journal_messages, source_node_ids, source_record_ids = (
+                session.conversation.archive_batch_for_projection(
+                    session.messages,
+                    archive_end=archive_end,
+                )
+            )
+        else:
+            messages = [
+                message
+                for message in session.messages[session.last_archived:archive_end]
+                if not message.get("_command") and not is_summary_checkpoint(message)
+            ]
+            raw_journal_messages = messages
         if not messages:
             return None
         session_summary = session_summary_from_metadata(
@@ -1032,6 +1085,9 @@ class MemoryArchiver:
                 session_key=session.key,
                 previous_summary=previous_summary,
                 max_tokens=runtime.generation.max_tokens,
+                journal_messages=raw_journal_messages,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
             )
         prefix = Session(
             key=session.key,
@@ -1053,6 +1109,9 @@ class MemoryArchiver:
                 session_key=session.key,
                 previous_summary=previous_summary,
                 max_tokens=runtime.generation.max_tokens,
+                journal_messages=raw_journal_messages,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
             )
         channel = session.key.split(":", 1)[0] if ":" in session.key else None
         workspace: Path | None = None
@@ -1074,6 +1133,9 @@ class MemoryArchiver:
             request_tools=tools,
             previous_summary=previous_summary,
             input_token_budget=input_token_budget,
+            raw_journal_messages=raw_journal_messages,
+            source_node_ids=source_node_ids,
+            source_record_ids=source_record_ids,
         )
 
 
@@ -1118,6 +1180,10 @@ class Consolidator:
         tools: list[dict[str, Any]],
         provider_state: ProviderConversationState | None = None,
         persist: bool = True,
+        source_ids_resolver: Callable[
+            [list[dict[str, Any]]],
+            tuple[tuple[str, ...], tuple[str, ...]],
+        ] | None = None,
     ) -> str | None:
         """Summarize the exact transcript prefix already accepted by the model."""
         source_messages = [
@@ -1127,6 +1193,11 @@ class Consolidator:
         ]
         if not source_messages:
             return None
+        source_node_ids, source_record_ids = (
+            source_ids_resolver(source_messages)
+            if source_ids_resolver is not None
+            else ((), ())
+        )
 
         max_output_tokens = max(0, runtime.generation.max_tokens)
         input_token_budget = runtime.context_window_tokens - max_output_tokens
@@ -1146,6 +1217,8 @@ class Consolidator:
             fallback_max_tokens=max(1, checkpoint_tokens),
             provider_state=provider_state,
             persist=persist,
+            source_node_ids=source_node_ids,
+            source_record_ids=source_record_ids,
         )
         if summary is None:
             return None
@@ -1161,6 +1234,10 @@ class Consolidator:
         session_key: str,
         tools: list[dict[str, Any]],
         persist: bool = True,
+        source_ids_resolver: Callable[
+            [list[dict[str, Any]]],
+            tuple[tuple[str, ...], tuple[str, ...]],
+        ] | None = None,
     ) -> str | None:
         """Prompt a native compacted state without replaying its raw history."""
         return await self.summarize_transcript(
@@ -1171,6 +1248,7 @@ class Consolidator:
             tools=tools,
             provider_state=state,
             persist=persist,
+            source_ids_resolver=source_ids_resolver,
         )
 
     def estimate_session_prompt_tokens(

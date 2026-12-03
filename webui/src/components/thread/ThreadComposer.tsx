@@ -142,6 +142,7 @@ interface ThreadComposerProps {
     options?: SendOptions,
   ) => boolean | void | Promise<boolean | void>;
   disabled?: boolean;
+  hasExternalAttachments?: boolean;
   placeholder?: string;
   inputAriaLabel?: string;
   expandable?: boolean;
@@ -438,6 +439,7 @@ function autosizeTextarea(input: HTMLTextAreaElement) {
 export function ThreadComposer({
   onSend,
   disabled,
+  hasExternalAttachments = false,
   placeholder,
   inputAriaLabel,
   expandable = true,
@@ -801,7 +803,9 @@ export function ThreadComposer({
 
   const isUserShell = value.trimStart().startsWith("!");
   const requiresModelSetup = modelNeedsSetup && !isUserShell;
-  const hasComposerContent = value.trim().length > 0 || readyImages.length > 0;
+  const hasComposerContent = value.trim().length > 0
+    || readyImages.length > 0
+    || hasExternalAttachments;
   const canSend =
     !interactionDisabled
     && !requiresModelSetup

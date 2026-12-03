@@ -111,6 +111,8 @@ for (const width of [1280, 390]) {
           actionTop: actionRect.top,
           actionContentLeft: actionRect.left + parseFloat(actionStyle.paddingLeft),
           actionContentRight: actionRect.right - parseFloat(actionStyle.paddingRight),
+          actionPaddingLeft: parseFloat(actionStyle.paddingLeft),
+          actionPaddingRight: parseFloat(actionStyle.paddingRight),
           groupLeft: Math.min(...buttons.map((button) => button.left)),
           groupRight: Math.max(...buttons.map((button) => button.right)),
         };
@@ -126,9 +128,9 @@ for (const width of [1280, 390]) {
 
     expect(layout.pageOverflows).toBe(false);
     expect(layout.user.groupRight).toBe(layout.user.actionContentRight);
-    expect(Math.abs(layout.user.actionContentRight - layout.user.rowRight)).toBeLessThan(2);
+    expect(Math.abs(layout.user.actionContentRight - (layout.user.rowRight - layout.user.actionPaddingRight))).toBeLessThan(2);
     expect(layout.assistant.groupLeft).toBe(layout.assistant.actionContentLeft);
-    expect(Math.abs(layout.assistant.actionContentLeft - layout.assistant.rowLeft)).toBeLessThan(2);
+    expect(Math.abs(layout.assistant.actionContentLeft - (layout.assistant.rowLeft + layout.assistant.actionPaddingLeft))).toBeLessThan(2);
     expect(layout.user.actionTop).toBeGreaterThanOrEqual(layout.userBubbleBottom);
   });
 }

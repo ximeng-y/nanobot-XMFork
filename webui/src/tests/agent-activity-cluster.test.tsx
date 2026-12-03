@@ -1031,9 +1031,10 @@ describe("AgentActivityCluster", () => {
             fireEvent.click(toggle);
           }
           const diff = screen.getByTestId("file-edit-diff");
-          expect(screen.getByText("Before edit")).toBeVisible();
+          const beforeEdit = screen.getAllByText("Before edit")[0];
+          expect(beforeEdit).toBeVisible();
           expect(screen.getByText("After edit")).toBeVisible();
-          expect(screen.getByText("Before edit").compareDocumentPosition(diff)
+          expect(beforeEdit.compareDocumentPosition(diff)
             & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
           expect(diff.compareDocumentPosition(screen.getByText("After edit"))
             & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -2655,12 +2656,12 @@ describe("AgentActivityCluster", () => {
     expect(screen.queryByText("missing.png")).not.toBeInTheDocument();
   });
 
-  it("keeps summary actions on one line while expanded reasoning uses its body", () => {
+  it("keeps summary actions on one line and discloses reasoning segments independently", () => {
     render(
       <AgentActivityCluster
         messages={[
           {
-            id: "reasoning-line",
+            id: "reasoning-first",
             role: "assistant",
             content: "",
             reasoning: "**Planning** the next step\nwithout a nested title",
@@ -2676,22 +2677,44 @@ describe("AgentActivityCluster", () => {
             createdAt: 2,
           },
           {
+            id: "reasoning-second",
+            role: "assistant",
+            content: "",
+            reasoning: "**Checking** another source\nbefore answering",
+            reasoningStreaming: false,
+            createdAt: 3,
+          },
+          {
             id: "fetch-line",
             role: "tool",
             kind: "trace",
             content: 'web_fetch({"url":"https://example.com/docs"})',
             traces: ['web_fetch({"url":"https://example.com/docs"})'],
-            createdAt: 3,
+            createdAt: 4,
           },
         ]}
         isTurnStreaming={false}
         hasBodyBelow={false}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
+    const activityToggle = screen.getByRole("button", { name: /^Worked/ });
+    fireEvent.click(activityToggle);
+
+    const firstReasoning = screen.getByRole("button", {
+      name: "Planning the next step without a nested title",
+    });
+    const secondReasoning = screen.getByRole("button", {
+      name: "Checking another source before answering",
+    });
+    expect(firstReasoning).toHaveAttribute("aria-expanded", "false");
+    expect(secondReasoning).toHaveAttribute("aria-expanded", "false");
+    expect(firstReasoning.getAttribute("aria-controls")).not.toBe(
+      secondReasoning.getAttribute("aria-controls"),
+    );
+    expect(screen.queryByTestId("reasoning-body")).not.toBeInTheDocument();
 
     const steps = screen.getAllByTestId("activity-step");
-    expect(steps.length).toBeGreaterThanOrEqual(2);
+    expect(steps).toHaveLength(2);
     for (const step of steps) {
       expect(step).toHaveClass("grid-cols-[1.125rem_minmax(0,1fr)]");
       const line = step.children[1]?.firstElementChild;
@@ -2699,9 +2722,25 @@ describe("AgentActivityCluster", () => {
       expect(line).toHaveClass("whitespace-nowrap");
       expect(step.querySelector("br")).not.toBeInTheDocument();
     }
-    const reasoningBody = screen.getByTestId("reasoning-body");
+
+    fireEvent.click(firstReasoning);
+    expect(firstReasoning).toHaveAttribute("aria-expanded", "true");
+    expect(secondReasoning).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByTestId("reasoning-body")).toHaveLength(1);
+    const reasoningBody = document.getElementById(firstReasoning.getAttribute("aria-controls")!)!;
     expect(reasoningBody).toHaveClass("whitespace-pre-wrap", "break-words");
     expect(reasoningBody.textContent).toBe("**Planning** the next step\nwithout a nested title");
+
+    fireEvent.click(activityToggle);
+    expect(activityToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(activityToggle);
+    expect(firstReasoning).toHaveAttribute("aria-expanded", "true");
+    expect(secondReasoning).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByTestId("reasoning-body")).toHaveLength(1);
+
+    fireEvent.click(firstReasoning);
+    expect(firstReasoning).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("reasoning-body")).not.toBeInTheDocument();
     expect(document.querySelector("details")).not.toBeInTheDocument();
     expect(document.querySelector("ul, li, section")).not.toBeInTheDocument();
   });

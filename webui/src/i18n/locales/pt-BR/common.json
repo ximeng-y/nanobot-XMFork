@@ -459,10 +459,24 @@
   "settings": {
     "timezoneNoMatches": "Nenhum fuso horário encontrado.",
     "configure": "Configurar",
+    "restartConfirm": {
+      "title": "Reiniciar o nanobot?",
+      "description": "O nanobot será reiniciado. A conexão será interrompida temporariamente.",
+      "confirm": "Confirmar reinício"
+    },
+    "logoutConfirm": {
+      "title": "Sair?",
+      "description": "Isso desconecta este navegador do gateway e apaga as credenciais de login salvas neste navegador.",
+      "confirm": "Confirmar saída"
+    },
     "exit": {
       "title": "Reiniciar o nanobot antes de sair das configurações?",
       "description": "As alterações foram salvas. Reinicie para aplicá-las.",
-      "later": "Reiniciar mais tarde"
+      "later": "Reiniciar mais tarde",
+      "logoutTitle": "Reiniciar o nanobot antes de sair?",
+      "logoutDescription": "As alterações foram salvas. Você pode sair sem reiniciar ou reiniciar agora e permanecer nas configurações.",
+      "logoutWithoutRestart": "Sair sem reiniciar",
+      "restartAndStay": "Reiniciar agora e permanecer nas configurações"
     },
     "network": {
       "useProxy": "Usar proxy",

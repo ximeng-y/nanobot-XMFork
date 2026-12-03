@@ -459,10 +459,24 @@
   "settings": {
     "timezoneNoMatches": "沒有符合的時區。",
     "configure": "設定",
+    "restartConfirm": {
+      "title": "重新啟動 nanobot？",
+      "description": "nanobot 將重新啟動，連線會暫時中斷。",
+      "confirm": "確認重新啟動"
+    },
+    "logoutConfirm": {
+      "title": "退出登入？",
+      "description": "這會中斷此瀏覽器與閘道器的連線，並清除此瀏覽器儲存的登入憑證。",
+      "confirm": "確認退出登入"
+    },
     "exit": {
       "title": "離開設定前重新啟動 nanobot？",
       "description": "變更已儲存，重新啟動後生效。",
-      "later": "稍後重新啟動"
+      "later": "稍後重新啟動",
+      "logoutTitle": "退出登入前重新啟動 nanobot？",
+      "logoutDescription": "變更已儲存。你可以暫不重新啟動並退出登入，或立即重新啟動並留在設定。",
+      "logoutWithoutRestart": "暫不重新啟動，退出登入",
+      "restartAndStay": "立即重新啟動，留在設定"
     },
     "network": {
       "useProxy": "使用代理",

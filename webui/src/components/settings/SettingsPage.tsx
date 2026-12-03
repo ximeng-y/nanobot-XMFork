@@ -80,6 +80,11 @@ interface SettingsPageProps {
   hostChromeInset: boolean;
 }
 
+type SettingsConfirmation =
+  | { kind: "restart" }
+  | { kind: "logout" }
+  | { kind: "pending-restart"; leave: () => void; origin: "leave" | "logout" };
+
 export function SettingsPage({
   registerExitGuard,
   focusTarget,
@@ -111,7 +116,9 @@ export function SettingsPage({
     trigger: HTMLButtonElement | null;
     onAdded?: (provider: string) => void;
   } | null>(null);
-  const [pendingExit, setPendingExit] = useState<(() => void) | null>(null);
+  const [confirmation, setConfirmation] = useState<SettingsConfirmation | null>(null);
+  const confirmationContentRef = useRef<HTMLDivElement>(null);
+  const safeConfirmationActionRef = useRef<HTMLButtonElement>(null);
   const [automationDetailReturn, setAutomationDetailReturn] =
     useState<SessionAutomationJob | null>(null);
   const {
@@ -184,20 +191,54 @@ export function SettingsPage({
   };
   // Credential repair retains the capability draft in this controller rather than discarding it.
   const configureCapabilityProviders = () => selectSectionNow("models");
-  const requestExit = useCallback<SettingsExitGuard>((leave, { promptRestart = true } = {}) => {
+  const requestExitWithOrigin = useCallback((
+    leave: () => void,
+    origin: "leave" | "logout",
+    { promptRestart = true }: { promptRestart?: boolean } = {},
+  ) => {
     const finish = () => {
       const current = latestExitState.current;
-      if (promptRestart && current.requiresRestart && !current.restartInProgress) setPendingExit(() => leave);
+      if (promptRestart && current.requiresRestart && !current.restartInProgress) {
+        setConfirmation({ kind: "pending-restart", leave, origin });
+      }
       else leave();
     };
     if (!needsCompletion()) finish();
     else void flushEdits().then((saved) => { if (saved) finish(); });
   }, [flushEdits, needsCompletion]);
+  const requestExit = useCallback<SettingsExitGuard>((leave, options) => {
+    requestExitWithOrigin(leave, "leave", options);
+  }, [requestExitWithOrigin]);
   useEffect(() => {
     registerExitGuard?.(requestExit);
     return () => registerExitGuard?.(null);
   }, [registerExitGuard, requestExit]);
+  const focusConfirmationStart = useCallback(() => {
+    if (!confirmation) return;
+    const target = confirmation.kind === "pending-restart"
+      ? confirmationContentRef.current
+      : safeConfirmationActionRef.current;
+    target?.focus({ preventScroll: true });
+  }, [confirmation]);
+  useEffect(() => {
+    focusConfirmationStart();
+  }, [focusConfirmationStart]);
   const backToChat = () => registerExitGuard ? onBackToChat() : requestExit(onBackToChat);
+  const requestLogout = onLogout ? () => setConfirmation({ kind: "logout" }) : undefined;
+  const confirmLogout = () => {
+    setConfirmation(null);
+    if (onLogout) requestExitWithOrigin(onLogout, "logout");
+  };
+  const confirmRestart = () => {
+    setConfirmation(null);
+    void restartViaSettingsSurface();
+  };
+  const leaveFromRestartPrompt = () => {
+    if (!confirmation || confirmation.kind !== "pending-restart") return;
+    const leave = confirmation.leave;
+    setConfirmation(null);
+    leave();
+  };
   const pendingRestartSections = showSidebar
     ? { runtime: false, image: false, browser: false }
     : controllerPendingRestartSections;
@@ -649,26 +690,49 @@ export function SettingsPage({
   return (
     <DialogLayoutContext.Provider value={dialogLayoutAnchor}>
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-settings-canvas lg:flex-row">
-      <Dialog open={pendingExit !== null} onOpenChange={(open) => { if (!open) setPendingExit(null); }}>
-        <DialogContent showCloseButton={false}>
+      <Dialog open={confirmation !== null} onOpenChange={(open) => { if (!open) setConfirmation(null); }}>
+        {confirmation ? <DialogContent ref={confirmationContentRef} tabIndex={-1}
+          key={`${confirmation.kind}-${confirmation.kind === "pending-restart" ? confirmation.origin : "confirm"}`}
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            focusConfirmationStart();
+          }}>
           <DialogHeader>
-            <DialogTitle>{t("settings.exit.title")}</DialogTitle>
-            <DialogDescription>{t("settings.exit.description")}</DialogDescription>
+            <DialogTitle>{confirmation.kind === "restart" ? t("settings.restartConfirm.title")
+              : confirmation.kind === "logout" ? t("settings.logoutConfirm.title")
+              : confirmation.origin === "logout" ? t("settings.exit.logoutTitle")
+              : t("settings.exit.title")}</DialogTitle>
+            <DialogDescription>{confirmation.kind === "restart" ? t("settings.restartConfirm.description")
+              : confirmation.kind === "logout" ? t("settings.logoutConfirm.description")
+              : confirmation.origin === "logout" ? t("settings.exit.logoutDescription")
+              : t("settings.exit.description")}</DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => { const leave = pendingExit; setPendingExit(null); leave?.(); }}>{t("settings.exit.later")}</Button>
-            <Button onClick={() => { setPendingExit(null); void restartViaSettingsSurface(); }}>{t("app.system.restartAction")}</Button>
+            {confirmation.kind === "restart" ? <>
+              <Button ref={safeConfirmationActionRef} variant="outline" onClick={() => setConfirmation(null)}>{t("common.cancel")}</Button>
+              <Button onClick={confirmRestart}>{t("settings.restartConfirm.confirm")}</Button>
+            </> : confirmation.kind === "logout" ? <>
+              <Button ref={safeConfirmationActionRef} variant="outline" onClick={() => setConfirmation(null)}>{t("common.cancel")}</Button>
+              <Button variant="destructive" onClick={confirmLogout}>{t("settings.logoutConfirm.confirm")}</Button>
+            </> : confirmation.origin === "logout" ? <>
+              <Button variant="outline" onClick={leaveFromRestartPrompt}>{t("settings.exit.logoutWithoutRestart")}</Button>
+              <Button onClick={confirmRestart}>{t("settings.exit.restartAndStay")}</Button>
+            </> : <>
+              <Button variant="outline" onClick={leaveFromRestartPrompt}>{t("settings.exit.later")}</Button>
+              <Button onClick={confirmRestart}>{t("app.system.restartAction")}</Button>
+            </>}
           </DialogFooter>
-        </DialogContent>
+        </DialogContent> : null}
       </Dialog>
       {showSidebar ? (
         <SettingsSidebar
           activeSection={activeSection}
           onSelectSection={selectSection}
           onBackToChat={backToChat}
-          onLogout={onLogout ? () => requestExit(onLogout) : undefined}
+          onLogout={requestLogout}
           hostChromeInset={hostChromeInset}
-          onRestart={settings ? restartViaSettingsSurface : undefined}
+          onRestart={settings ? () => setConfirmation({ kind: "restart" }) : undefined}
           isRestarting={restartInProgress}
           restartPending={settings?.requires_restart}
           isNativeHost={(settings?.surface ?? settings?.runtime_surface) === "native"}

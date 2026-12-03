@@ -53,7 +53,7 @@ function selectAutomationFilter(name: string) {
 describe("Settings system domains", () => {
   installSettingsViewTestHooks();
 
-  it("asks before leaving with pending changes and lets the user restart later", () => {
+  it("asks before leaving with pending changes and lets the user restart later", async () => {
     const leave = vi.fn();
     renderSettingsView({ initialSection: "runtime", initialSettings: {
       ...settingsPayload(), requires_restart: true, restart_required_sections: ["runtime"],
@@ -61,6 +61,7 @@ describe("Settings system domains", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
     const dialog = screen.getByRole("dialog", { name: "Restart before leaving?" });
     expect(leave).not.toHaveBeenCalled();
+    await waitFor(() => expect(dialog).toHaveFocus());
     expect(within(dialog).getByText("Your changes are saved. Restart to apply them.")).toBeVisible();
     expect(within(dialog).getAllByRole("button").map((button) => button.textContent)).toEqual([
       "Restart later", "Restart",
@@ -78,6 +79,77 @@ describe("Settings system domains", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Restart" }));
     expect(restart).toHaveBeenCalledTimes(1);
+  });
+
+  it("confirms a sidebar restart and keeps the page when cancelled", async () => {
+    const restart = vi.fn();
+    renderSettingsView({ initialSection: "runtime", initialSettings: settingsPayload(), onRestart: restart });
+    const sidebar = screen.getByRole("complementary");
+
+    fireEvent.click(within(sidebar).getByRole("button", { name: "Restart" }));
+    const dialog = screen.getByRole("dialog", { name: "Restart nanobot?" });
+    expect(restart).not.toHaveBeenCalled();
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus());
+    expect(within(dialog).getByText("nanobot will restart. The connection will be temporarily interrupted.")).toBeVisible();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(restart).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(within(sidebar).getByRole("button", { name: "Restart" })).toBeVisible();
+
+    fireEvent.click(within(sidebar).getByRole("button", { name: "Restart" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm restart" }));
+    expect(restart).toHaveBeenCalledOnce();
+  });
+
+  it("confirms logout before handing saved restart decisions to the existing prompt", async () => {
+    const logout = vi.fn();
+    const restart = vi.fn();
+    renderSettingsView({
+      initialSection: "runtime",
+      initialSettings: { ...settingsPayload(), requires_restart: true },
+      onLogout: logout,
+      onRestart: restart,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    const logoutDialog = screen.getByRole("dialog", { name: "Sign out?" });
+    expect(logout).not.toHaveBeenCalled();
+    await waitFor(() => expect(within(logoutDialog).getByRole("button", { name: "Cancel" })).toHaveFocus());
+    expect(within(logoutDialog).getByText(
+      "This disconnects this browser from the gateway and clears the login credentials saved in this browser.",
+    )).toBeVisible();
+    fireEvent.click(within(logoutDialog).getByRole("button", { name: "Confirm sign out" }));
+
+    const restartDialog = await screen.findByRole("dialog", { name: "Restart before signing out?" });
+    expect(logout).not.toHaveBeenCalled();
+    expect(restart).not.toHaveBeenCalled();
+    await waitFor(() => expect(restartDialog).toHaveFocus());
+    expect(within(restartDialog).getAllByRole("button").map((button) => button.textContent)).toEqual([
+      "Sign out without restarting", "Restart now and stay in Settings",
+    ]);
+    fireEvent.click(within(restartDialog).getByRole("button", { name: "Restart now and stay in Settings" }));
+    expect(restart).toHaveBeenCalledOnce();
+    expect(logout).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("signs out without restarting from the logout-specific restart prompt", async () => {
+    const logout = vi.fn();
+    const restart = vi.fn();
+    renderSettingsView({
+      initialSection: "runtime",
+      initialSettings: { ...settingsPayload(), requires_restart: true },
+      onLogout: logout,
+      onRestart: restart,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "Sign out?" }))
+      .getByRole("button", { name: "Confirm sign out" }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Restart before signing out?" }))
+      .getByRole("button", { name: "Sign out without restarting" }));
+    expect(logout).toHaveBeenCalledOnce();
+    expect(restart).not.toHaveBeenCalled();
   });
 
   it("announces transient desktop utility failures once per action and keeps the exported path", async () => {

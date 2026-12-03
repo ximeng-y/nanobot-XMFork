@@ -1411,6 +1411,9 @@ describe("App layout", () => {
     mockFetchRoutes({ "/api/settings": baseSettingsPayload() });
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    const restartDialog = screen.getByRole("dialog", { name: "Restart nanobot?" });
+    expect(sendSystemCommandSpy).not.toHaveBeenCalled();
+    fireEvent.click(within(restartDialog).getByRole("button", { name: "Confirm restart" }));
     expect(sendSystemCommandSpy).toHaveBeenCalledWith("restart-fixture", "/restart");
     expect(screen.getByRole("button", { name: "Restarting..." })).toBeDisabled();
     act(() => {
@@ -4908,6 +4911,9 @@ describe("App layout", () => {
     const signOut = await screen.findByRole("button", { name: "Sign out" }, { timeout: 4_000 });
     await waitFor(() => expect(fetchBootstrap).toHaveBeenCalledTimes(2), { timeout: 8_000 });
     fireEvent.click(signOut);
+    const logoutDialog = screen.getByRole("dialog", { name: "Sign out?" });
+    expect(screen.queryByLabelText("WebUI password")).not.toBeInTheDocument();
+    fireEvent.click(within(logoutDialog).getByRole("button", { name: "Confirm sign out" }));
     await screen.findByLabelText("WebUI password");
 
     await act(async () => complete({ token: "late", api_token: "late-api", ws_path: "/" }));

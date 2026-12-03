@@ -459,10 +459,24 @@
   "settings": {
     "timezoneNoMatches": "一致するタイムゾーンがありません。",
     "configure": "設定",
+    "restartConfirm": {
+      "title": "nanobot を再起動しますか？",
+      "description": "nanobot が再起動し、接続が一時的に中断されます。",
+      "confirm": "再起動を実行"
+    },
+    "logoutConfirm": {
+      "title": "ログアウトしますか？",
+      "description": "このブラウザーとゲートウェイの接続を切断し、このブラウザーに保存されたログイン認証情報を消去します。",
+      "confirm": "ログアウトする"
+    },
     "exit": {
       "title": "設定を閉じる前に nanobot を再起動しますか？",
       "description": "変更は保存されています。反映するには再起動してください。",
-      "later": "後で再起動"
+      "later": "後で再起動",
+      "logoutTitle": "ログアウト前に nanobot を再起動しますか？",
+      "logoutDescription": "変更は保存されています。再起動せずにログアウトするか、今すぐ再起動して設定に留まることができます。",
+      "logoutWithoutRestart": "再起動せずログアウト",
+      "restartAndStay": "今すぐ再起動して設定に留まる"
     },
     "network": {
       "useProxy": "プロキシを使う",

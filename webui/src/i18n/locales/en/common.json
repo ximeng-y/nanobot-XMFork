@@ -459,10 +459,24 @@
   "settings": {
     "timezoneNoMatches": "No matching timezones.",
     "configure": "Configure",
+    "restartConfirm": {
+      "title": "Restart nanobot?",
+      "description": "nanobot will restart. The connection will be temporarily interrupted.",
+      "confirm": "Confirm restart"
+    },
+    "logoutConfirm": {
+      "title": "Sign out?",
+      "description": "This disconnects this browser from the gateway and clears the login credentials saved in this browser.",
+      "confirm": "Confirm sign out"
+    },
     "exit": {
       "title": "Restart before leaving?",
       "description": "Your changes are saved. Restart to apply them.",
-      "later": "Restart later"
+      "later": "Restart later",
+      "logoutTitle": "Restart before signing out?",
+      "logoutDescription": "Your changes are saved. Sign out without restarting, or restart now and stay in Settings.",
+      "logoutWithoutRestart": "Sign out without restarting",
+      "restartAndStay": "Restart now and stay in Settings"
     },
     "network": {
       "useProxy": "Use proxy",

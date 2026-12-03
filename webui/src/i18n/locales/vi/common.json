@@ -459,10 +459,24 @@
   "settings": {
     "timezoneNoMatches": "Không tìm thấy múi giờ phù hợp.",
     "configure": "Cấu hình",
+    "restartConfirm": {
+      "title": "Khởi động lại nanobot?",
+      "description": "nanobot sẽ khởi động lại. Kết nối sẽ tạm thời bị gián đoạn.",
+      "confirm": "Xác nhận khởi động lại"
+    },
+    "logoutConfirm": {
+      "title": "Đăng xuất?",
+      "description": "Thao tác này ngắt kết nối trình duyệt này khỏi gateway và xóa thông tin đăng nhập được lưu trong trình duyệt này.",
+      "confirm": "Xác nhận đăng xuất"
+    },
     "exit": {
       "title": "Khởi động lại nanobot trước khi rời phần cài đặt?",
       "description": "Thay đổi đã được lưu. Khởi động lại để áp dụng.",
-      "later": "Khởi động lại sau"
+      "later": "Khởi động lại sau",
+      "logoutTitle": "Khởi động lại nanobot trước khi đăng xuất?",
+      "logoutDescription": "Thay đổi đã được lưu. Bạn có thể đăng xuất mà không khởi động lại hoặc khởi động lại ngay và tiếp tục ở phần cài đặt.",
+      "logoutWithoutRestart": "Đăng xuất không khởi động lại",
+      "restartAndStay": "Khởi động lại ngay và ở lại phần cài đặt"
     },
     "network": {
       "useProxy": "Dùng proxy",

@@ -459,10 +459,24 @@
   "settings": {
     "timezoneNoMatches": "No hay zonas horarias que coincidan.",
     "configure": "Configurar",
+    "restartConfirm": {
+      "title": "¿Reiniciar nanobot?",
+      "description": "nanobot se reiniciará. La conexión se interrumpirá temporalmente.",
+      "confirm": "Confirmar reinicio"
+    },
+    "logoutConfirm": {
+      "title": "¿Cerrar sesión?",
+      "description": "Esto desconecta este navegador de la puerta de enlace y borra las credenciales de inicio de sesión guardadas en este navegador.",
+      "confirm": "Confirmar cierre de sesión"
+    },
     "exit": {
       "title": "¿Reiniciar nanobot antes de salir de los ajustes?",
       "description": "Los cambios están guardados. Reinicia para aplicarlos.",
-      "later": "Reiniciar más tarde"
+      "later": "Reiniciar más tarde",
+      "logoutTitle": "¿Reiniciar nanobot antes de cerrar sesión?",
+      "logoutDescription": "Los cambios están guardados. Puedes cerrar sesión sin reiniciar o reiniciar ahora y permanecer en Ajustes.",
+      "logoutWithoutRestart": "Cerrar sesión sin reiniciar",
+      "restartAndStay": "Reiniciar ahora y permanecer en Ajustes"
     },
     "network": {
       "useProxy": "Usar proxy",

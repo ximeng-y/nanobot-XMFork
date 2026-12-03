@@ -459,10 +459,24 @@
   "settings": {
     "timezoneNoMatches": "Aucun fuseau horaire correspondant.",
     "configure": "Configurer",
+    "restartConfirm": {
+      "title": "Redémarrer nanobot ?",
+      "description": "nanobot va redémarrer. La connexion sera temporairement interrompue.",
+      "confirm": "Confirmer le redémarrage"
+    },
+    "logoutConfirm": {
+      "title": "Se déconnecter ?",
+      "description": "Cela déconnecte ce navigateur de la passerelle et efface les identifiants de connexion enregistrés dans ce navigateur.",
+      "confirm": "Confirmer la déconnexion"
+    },
     "exit": {
       "title": "Redémarrer nanobot avant de quitter les réglages ?",
       "description": "Vos modifications sont enregistrées. Redémarrez pour les appliquer.",
-      "later": "Redémarrer plus tard"
+      "later": "Redémarrer plus tard",
+      "logoutTitle": "Redémarrer nanobot avant de vous déconnecter ?",
+      "logoutDescription": "Vos modifications sont enregistrées. Vous pouvez vous déconnecter sans redémarrer ou redémarrer maintenant et rester dans les réglages.",
+      "logoutWithoutRestart": "Se déconnecter sans redémarrer",
+      "restartAndStay": "Redémarrer maintenant et rester dans les réglages"
     },
     "network": {
       "useProxy": "Utiliser le proxy",

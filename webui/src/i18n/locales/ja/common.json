@@ -1158,7 +1158,15 @@
       "noModelResults": "一致するモデルはありません。",
       "unsupportedModelList": "モデル ID を手動で入力してください。",
       "providerNotConfigured": "モデルを読み込む前にこのプロバイダーを設定してください。",
-      "autoProviderCustomOnly": "プロバイダーを自動で選ぶ場合は、モデル ID を直接入力してください。"
+      "autoProviderCustomOnly": "プロバイダーを自動で選ぶ場合は、モデル ID を直接入力してください。",
+      "backgroundModels": "バックグラウンドタスクのモデル",
+      "dreamModel": "メモリ整理",
+      "dreamModelHelp": "定期的および手動のメモリ整理に使用します。開始済みの実行は、開始時のモデルを維持します。",
+      "topicModel": "会話タイトル",
+      "topicModelHelp": "実行開始時に選ばれたモデルをその実行で使用します。既存のタイトルと手動で編集したタイトルは変更されません。",
+      "followGlobalDefault": "グローバルデフォルトに従う",
+      "legacyDefaultPreset": "従来のデフォルトプリセット",
+      "followCurrentTurn": "現在の会話に従う"
     },
     "timezone": {
       "select": "タイムゾーンを選択",

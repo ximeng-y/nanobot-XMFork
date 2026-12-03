@@ -27,6 +27,7 @@ from nanobot.config.schema import (
     ModelAPIConfig,
     ModelPresetConfig,
     ProviderConfig,
+    background_model_preset_references,
     normalize_allowed_reasoning_efforts,
     validate_reasoning_effort_choices,
 )
@@ -107,6 +108,7 @@ class ModelSettingsOperations:
 
 class ModelSettingsPayload(TypedDict):
     agent: dict[str, Any]
+    background_models: dict[str, Any]
     model_presets: list[dict[str, Any]]
     model_call_order: list[str]
     model_call_order_editable: bool
@@ -807,6 +809,11 @@ def _rename_model_configuration(config: Config, old_name: str, new_name: str) ->
     ]
     if defaults.dream.model_override == old_name:
         defaults.dream.model_override = new_name
+    if (
+        defaults.topic_generation.model_mode == "preset"
+        and defaults.topic_generation.model_preset == old_name
+    ):
+        defaults.topic_generation.model_preset = new_name
     return True
 
 
@@ -1182,6 +1189,15 @@ def model_settings_payload(
             "timezone": defaults.timezone,
             "tool_hint_max_length": defaults.tool_hint_max_length,
         },
+        "background_models": {
+            "dream": {
+                "model_preset": defaults.dream.model_override,
+            },
+            "topic_generation": {
+                "model_mode": defaults.topic_generation.model_mode,
+                "model_preset": defaults.topic_generation.model_preset,
+            },
+        },
         "model_presets": model_presets,
         "model_request_overrides_supported": True,
         "model_call_order": model_call_order,
@@ -1288,6 +1304,50 @@ def update_agent_model_settings(
             changed = True
     elif identity_changed:
         defaults.api = None
+
+    if query_has_alias(query, "dream_model_preset", "dreamModelPreset"):
+        dream_preset = (
+            query_first_alias(query, "dream_model_preset", "dreamModelPreset") or ""
+        ).strip() or None
+        if (
+            dream_preset is not None
+            and dream_preset != "default"
+            and dream_preset not in config.model_presets
+        ):
+            raise WebUISettingsError("unknown model preset")
+        if defaults.dream.model_override != dream_preset:
+            defaults.dream.model_override = dream_preset
+            changed = True
+
+    topic_mode_changed = query_has_alias(query, "topic_model_mode", "topicModelMode")
+    topic_preset_changed = query_has_alias(query, "topic_model_preset", "topicModelPreset")
+    if topic_preset_changed and not topic_mode_changed:
+        raise WebUISettingsError("topic_model_mode is required when changing topic generation")
+    if topic_mode_changed:
+        topic_mode = (
+            query_first_alias(query, "topic_model_mode", "topicModelMode") or ""
+        ).strip()
+        if topic_mode not in {"current", "default", "preset"}:
+            raise WebUISettingsError("topic_model_mode must be current, default, or preset")
+        topic_preset = (
+            (query_first_alias(query, "topic_model_preset", "topicModelPreset") or "").strip()
+            or None
+        )
+        if topic_mode == "preset":
+            if topic_preset is None:
+                raise WebUISettingsError("topic_model_preset is required in preset mode")
+            if topic_preset not in config.model_presets:
+                raise WebUISettingsError("unknown model preset")
+        elif topic_preset is not None:
+            raise WebUISettingsError(
+                "topic_model_preset is only valid when topic_model_mode is preset"
+            )
+        topic = defaults.topic_generation
+        if topic.model_mode != topic_mode or topic.model_preset != topic_preset:
+            topic.model_mode = cast(Any, topic_mode)
+            topic.model_preset = topic_preset
+            changed = True
+
     return changed
 
 
@@ -1679,6 +1739,13 @@ def delete_model_configuration(config: Config, query: QueryParams) -> None:
     if defaults.model_preset == name:
         raise WebUISettingsError(
             "the primary model preset cannot be deleted",
+            status=409,
+        )
+    references = background_model_preset_references(config, name)
+    if references:
+        raise WebUISettingsError(
+            "the preset is used by background tasks "
+            f"({', '.join(references)}); change those bindings before deleting it",
             status=409,
         )
     defaults.fallback_models = [fallback for fallback in defaults.fallback_models if fallback != name]

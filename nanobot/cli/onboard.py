@@ -29,7 +29,7 @@ from nanobot.cli.models import (
     get_model_context_limit,
 )
 from nanobot.config.loader import get_config_path, load_config
-from nanobot.config.schema import Config, ModelPresetConfig
+from nanobot.config.schema import Config, ModelPresetConfig, background_model_preset_references
 from nanobot.providers.oauth_guidance import OAUTH_CLI_KIT_MISSING_MESSAGE
 
 console = Console()
@@ -1025,6 +1025,15 @@ def _configure_model_presets(config: Config) -> None:
                 continue
 
             if action == "Delete":
+                references = background_model_preset_references(config, preset_name)
+                if references:
+                    console.print(
+                        f"[yellow]Preset '{preset_name}' is used by background tasks "
+                        f"({', '.join(references)}). "
+                        "Change those bindings before deleting it.[/yellow]"
+                    )
+                    _pause()
+                    continue
                 confirm = _get_questionary().confirm(
                     f"Delete preset '{preset_name}'?",
                     default=False,

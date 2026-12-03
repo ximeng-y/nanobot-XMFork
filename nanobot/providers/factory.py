@@ -199,6 +199,7 @@ def make_provider(
     preset_name: str | None = None,
     preset: ModelPresetConfig | None = None,
     model: str | None = None,
+    include_fallbacks: bool = True,
 ) -> LLMProvider:
     """Create the LLM provider implied by config.
 
@@ -207,7 +208,7 @@ def make_provider(
     """
     resolved = _resolve_model_preset(config, preset_name=preset_name, preset=preset)
     provider = _make_provider_core(config, preset=resolved, model=model)
-    fallback_presets = _resolve_fallback_presets(config, resolved)
+    fallback_presets = _resolve_fallback_presets(config, resolved) if include_fallbacks else []
 
     if fallback_presets:
         provider = FallbackProvider(
@@ -225,11 +226,16 @@ def make_provider(
     return provider
 
 
-def build_unconfigured_provider_snapshot(config: Config, setup_error: str) -> ProviderSnapshot:
+def build_unconfigured_provider_snapshot(
+    config: Config,
+    setup_error: str,
+    *,
+    preset_name: str | None = None,
+) -> ProviderSnapshot:
     """Build a non-networking runtime while provider/model setup is incomplete."""
     from nanobot.providers.unconfigured_provider import UnconfiguredProvider
 
-    preset = config.resolve_preset()
+    preset = config.resolve_preset(preset_name)
     provider = UnconfiguredProvider(preset.model)
     provider.generation = preset.to_generation_settings()
     return ProviderSnapshot(
@@ -238,6 +244,7 @@ def build_unconfigured_provider_snapshot(config: Config, setup_error: str) -> Pr
         context_window_tokens=preset.context_window_tokens,
         signature=("unconfigured", setup_error, preset.model),
         generation=provider.generation,
+        model_preset=preset_name,
     )
 
 
@@ -277,9 +284,12 @@ def provider_signature(
     *,
     preset_name: str | None = None,
     preset: ModelPresetConfig | None = None,
+    include_fallbacks: bool = True,
 ) -> tuple[object, ...]:
     """Return the config fields that affect the active provider chain."""
     resolved = _resolve_model_preset(config, preset_name=preset_name, preset=preset)
+    if not include_fallbacks:
+        return _preset_provider_signature(config, resolved)
     fallback_presets = _resolve_fallback_presets(config, resolved)
     return (
         *_preset_provider_signature(config, resolved),
@@ -301,6 +311,7 @@ def build_provider_snapshot(
     *,
     preset_name: str | None = None,
     preset: ModelPresetConfig | None = None,
+    include_fallbacks: bool = True,
 ) -> ProviderSnapshot:
     resolved = _resolve_model_preset(config, preset_name=preset_name, preset=preset)
     selected_preset = (
@@ -308,15 +319,23 @@ def build_provider_snapshot(
         if preset_name is None and preset is None
         else preset_name
     )
-    fallback_windows = [
-        fallback.context_window_tokens
-        for fallback in _resolve_fallback_presets(config, resolved)
-    ]
+    fallback_windows = (
+        [
+            fallback.context_window_tokens
+            for fallback in _resolve_fallback_presets(config, resolved)
+        ]
+        if include_fallbacks
+        else []
+    )
     return ProviderSnapshot(
-        provider=make_provider(config, preset=resolved),
+        provider=make_provider(config, preset=resolved, include_fallbacks=include_fallbacks),
         model=resolved.model,
         context_window_tokens=min([resolved.context_window_tokens, *fallback_windows]),
-        signature=provider_signature(config, preset=resolved),
+        signature=provider_signature(
+            config,
+            preset=resolved,
+            include_fallbacks=include_fallbacks,
+        ),
         generation=resolved.to_generation_settings(),
         model_preset=selected_preset,
     )
@@ -350,6 +369,7 @@ def load_provider_snapshot(
     config_path: Path | None = None,
     *,
     preset_name: str | None = None,
+    include_fallbacks: bool = True,
 ) -> ProviderSnapshot:
     from nanobot.config.loader import load_config, resolve_config_env_vars
 
@@ -359,4 +379,5 @@ def load_provider_snapshot(
             config_path=config_path,
         ),
         preset_name=preset_name,
+        include_fallbacks=include_fallbacks,
     )

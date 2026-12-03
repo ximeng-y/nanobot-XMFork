@@ -85,6 +85,7 @@ class ModelRuntimeResolver:
         configured_default_preset: str | None = None,
         provider_snapshot_loader: Callable[[], ProviderSnapshot] | None = None,
         preset_snapshot_loader: preset_helpers.PresetSnapshotLoader | None = None,
+        single_preset_snapshot_loader: preset_helpers.SinglePresetSnapshotLoader | None = None,
     ) -> None:
         self._runtime = initial_runtime
         self._providers: set[LLMProvider] = {initial_runtime.provider}
@@ -93,8 +94,10 @@ class ModelRuntimeResolver:
         self._preset_catalog_refresh_required = False
         self._provider_snapshot_loader = provider_snapshot_loader
         self._preset_snapshot_loader = preset_snapshot_loader
+        self._single_preset_snapshot_loader = single_preset_snapshot_loader
         self._refresh_required = False
         self._resolved_presets: dict[str, LLMRuntime] = {}
+        self._resolved_single_presets: dict[str, LLMRuntime] = {}
         self._recent_override: _RecentOverride | None = None
         self._tracks_provider_generation = initial_runtime.model_preset is None
         self._default_selection_signature = preset_helpers.default_selection_signature(
@@ -159,6 +162,7 @@ class ModelRuntimeResolver:
         self._refresh_required = True
         self._preset_catalog_refresh_required = True
         self._resolved_presets.clear()
+        self._resolved_single_presets.clear()
         self._recent_override = None
 
     def _refresh_preset_catalog(self) -> None:
@@ -217,6 +221,23 @@ class ModelRuntimeResolver:
         self._resolved_presets[normalized] = runtime
         return runtime
 
+    def resolve_single_preset(self, name: str | None) -> LLMRuntime:
+        """Resolve a named preset without attaching the primary fallback chain."""
+        self._refresh_preset_catalog()
+        normalized = preset_helpers.normalize_preset_name(name, self._model_presets)
+        cached = self._resolved_single_presets.get(normalized)
+        if cached is not None:
+            return cached
+        snapshot = preset_helpers.build_runtime_preset_snapshot(
+            name=normalized,
+            presets=self._model_presets,
+            provider=self._runtime.provider,
+            loader=self._single_preset_snapshot_loader,
+        )
+        runtime = self.resolve_snapshot(snapshot)
+        self._resolved_single_presets[normalized] = runtime
+        return runtime
+
     def select_preset(self, name: str | None) -> LLMRuntime:
         """Select a named preset as the default for future turns."""
         runtime = self.resolve_preset(name)
@@ -273,6 +294,7 @@ class ModelRuntimeResolver:
             return None
 
         self._resolved_presets.clear()
+        self._resolved_single_presets.clear()
         snapshot = self._provider_snapshot_loader()
         default_selection = preset_helpers.default_selection_signature(
             snapshot.signature,

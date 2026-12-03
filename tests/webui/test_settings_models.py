@@ -155,6 +155,7 @@ def test_model_domain_owns_dto_and_config_updates() -> None:
     assert config.providers.openrouter.api_key == "sk-after"
     assert set(payload) == {
         "agent",
+        "background_models",
         "model_presets",
         "model_call_order",
         "model_call_order_editable",

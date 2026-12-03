@@ -1158,7 +1158,15 @@
       "noModelResults": "沒有符合的模型。",
       "unsupportedModelList": "手動輸入模型 ID。",
       "providerNotConfigured": "載入模型前請先設定此供應商。",
-      "autoProviderCustomOnly": "自動選擇供應商時，請手動輸入模型 ID。"
+      "autoProviderCustomOnly": "自動選擇供應商時，請手動輸入模型 ID。",
+      "backgroundModels": "背景任務用模型",
+      "dreamModel": "記憶整理",
+      "dreamModelHelp": "用於定時與手動記憶整理。已開始的執行會繼續使用啟動時選定的模型。",
+      "topicModel": "對話標題生成",
+      "topicModelHelp": "每次執行會沿用啟動時選定的模型。既有標題與手動編輯的標題不會被改寫。",
+      "followGlobalDefault": "跟隨全域預設",
+      "legacyDefaultPreset": "舊版預設",
+      "followCurrentTurn": "跟隨目前對話"
     },
     "timezone": {
       "select": "選擇時區",

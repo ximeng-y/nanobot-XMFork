@@ -1,15 +1,27 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 from nanobot.config.schema import Config, ModelPresetConfig
 from nanobot.providers.base import LLMProvider
 from nanobot.providers.factory import ProviderSnapshot, build_provider_snapshot
 
 PresetSnapshotLoader = Callable[[str], ProviderSnapshot]
+SinglePresetSnapshotLoader = Callable[[str], ProviderSnapshot]
 PresetCatalogLoader = Callable[[], Mapping[str, ModelPresetConfig]]
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundModelSelection:
+    dream_model_preset: str | None
+    topic_model_mode: Literal["current", "default", "preset"]
+    topic_model_preset: str | None
+
+
+BackgroundModelLoader = Callable[[], BackgroundModelSelection]
 
 
 def default_selection_signature(
@@ -37,6 +49,22 @@ def load_model_preset_catalog(
     )
 
 
+def load_background_model_selection(config_path: Path | None = None) -> BackgroundModelSelection:
+    """Load background-task model choices from the gateway's active config file."""
+    from nanobot.config.loader import load_config, resolve_config_env_vars
+
+    config = resolve_config_env_vars(
+        load_config(config_path),
+        config_path=config_path,
+    )
+    defaults = config.agents.defaults
+    return BackgroundModelSelection(
+        dream_model_preset=defaults.dream.model_override,
+        topic_model_mode=defaults.topic_generation.model_mode,
+        topic_model_preset=defaults.topic_generation.model_preset,
+    )
+
+
 def make_preset_snapshot_loader(
     config: Config,
     provider_snapshot_loader: Callable[..., ProviderSnapshot] | None,
@@ -44,6 +72,22 @@ def make_preset_snapshot_loader(
     if provider_snapshot_loader is not None:
         return lambda name: provider_snapshot_loader(preset_name=name)
     return lambda name: build_provider_snapshot(config, preset_name=name)
+
+
+def make_single_preset_snapshot_loader(
+    config: Config,
+    provider_snapshot_loader: Callable[..., ProviderSnapshot] | None,
+) -> SinglePresetSnapshotLoader:
+    if provider_snapshot_loader is not None:
+        return lambda name: provider_snapshot_loader(
+            preset_name=name,
+            include_fallbacks=False,
+        )
+    return lambda name: build_provider_snapshot(
+        config,
+        preset_name=name,
+        include_fallbacks=False,
+    )
 
 
 def build_static_preset_snapshot(

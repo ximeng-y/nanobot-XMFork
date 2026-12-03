@@ -740,7 +740,15 @@
       "noModelResults": "Nenhum modelo correspondente.",
       "unsupportedModelList": "Digite o ID do modelo manualmente.",
       "providerNotConfigured": "Configure este provedor antes de carregar modelos.",
-      "autoProviderCustomOnly": "Digite um ID de modelo para usar a seleção automática de provedor."
+      "autoProviderCustomOnly": "Digite um ID de modelo para usar a seleção automática de provedor.",
+      "backgroundModels": "Modelos para tarefas em segundo plano",
+      "dreamModel": "Organização da memória",
+      "dreamModelHelp": "Usado na organização da memória agendada e manual. Execuções já iniciadas mantêm o modelo com o qual começaram.",
+      "topicModel": "Títulos das conversas",
+      "topicModelHelp": "Cada execução mantém o modelo escolhido no início. Títulos existentes e títulos editados manualmente não são alterados.",
+      "followGlobalDefault": "Seguir o padrão global",
+      "legacyDefaultPreset": "Predefinição padrão antiga",
+      "followCurrentTurn": "Seguir a conversa atual"
     },
     "notifications": {
       "scope": "Este navegador",

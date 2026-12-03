@@ -140,6 +140,7 @@ class FallbackProvider(LLMProvider):
         fallback_model_observer: FallbackModelObserver | None = None,
         primary_context_window_tokens: int | None = None,
         fallback_preset_names: list[str | None] | None = None,
+        switch_model_on_retry: int | None = None,
     ):
         primary_generation = primary.generation
         self._primary = primary
@@ -154,6 +155,7 @@ class FallbackProvider(LLMProvider):
         self._provider_factory = provider_factory
         self._fallback_model_observer = fallback_model_observer
         self._primary_context_window_tokens = primary_context_window_tokens
+        self._switch_model_on_retry = switch_model_on_retry
         self._has_fallbacks = bool(fallback_presets)
         self._primary_failures = 0
         self._primary_tripped_at: float | None = None
@@ -233,6 +235,7 @@ class FallbackProvider(LLMProvider):
         on_retry_status: RetryStatusCallback | None,
         should_retry_guard: Callable[[], bool] | None = None,
         on_stream_recover: Callable[[], Awaitable[None]] | None = None,
+        max_retries: int | None = None,
     ) -> LLMResponse:
         call_kwargs = dict(kw)
         provider_context = call_kwargs.get("provider_context")
@@ -396,13 +399,19 @@ class FallbackProvider(LLMProvider):
                 last_exhausted_status = None
                 if provider is self._primary:
                     primary_attempted = True
-                response = await call(provider, {
+                request_kwargs = {
                     **candidate_kwargs,
                     "retry_mode": "standard",
                     "on_retry_wait": on_retry_wait,
                     "on_retry_exhausted": _capture_exhaustion,
                     "on_retry_status": _capture_status,
-                })
+                }
+                if (
+                    provider is self._primary
+                    and self._switch_model_on_retry is not None
+                ):
+                    request_kwargs["max_retries"] = self._switch_model_on_retry - 1
+                response = await call(provider, request_kwargs)
                 if provider is self._primary:
                     primary_exhausted_message = last_exhausted_message
                     primary_exhausted_status = last_exhausted_status

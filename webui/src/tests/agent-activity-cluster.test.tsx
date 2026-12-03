@@ -428,14 +428,14 @@ describe("AgentActivityCluster", () => {
   it.each([
     {
       locale: "en" as const,
-      waiting: "Connection failed. Retrying in 5s",
-      retrying: "Connection failed. Retrying",
+      waiting: "Connection failed. Retrying in 5s (attempt 2/4)",
+      retrying: "Connection failed. Retrying (attempt 2/4)",
       exhausted: "Connection failed. Ending turn",
     },
     {
       locale: "zh-CN" as const,
-      waiting: "连接失败，5 秒后重试",
-      retrying: "连接失败，正在重试",
+      waiting: "连接失败，5 秒后重试（第 2/4 次尝试）",
+      retrying: "连接失败，正在重试（第 2/4 次尝试）",
       exhausted: "连接失败，正在结束本轮",
     },
   ])("shows localized model retry progress in the activity header ($locale)", async ({
@@ -468,6 +468,31 @@ describe("AgentActivityCluster", () => {
         />,
       );
       expect(screen.getByRole("status", { name: exhausted })).toBeVisible();
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the next retry number when the maximum is unknown", async () => {
+    await act(async () => setAppLanguage("en"));
+    vi.useFakeTimers();
+    try {
+      const retryStatus = {
+        state: "waiting" as const,
+        attempt: 2,
+        error_kind: "timeout" as const,
+        next_retry_at: Date.now() / 1000 + 5,
+      };
+      const { unmount } = render(
+        <AgentActivityCluster messages={[]} isTurnStreaming hasBodyBelow={false} retryStatus={retryStatus} />,
+      );
+
+      expect(screen.getByRole("status", { name: "Model timed out. Retrying in 5s (attempt 3)" }))
+        .toBeVisible();
+      act(() => { vi.advanceTimersByTime(5_000); });
+      expect(screen.getByRole("status", { name: "Model timed out. Retrying (attempt 3)" }))
+        .toBeVisible();
       unmount();
     } finally {
       vi.useRealTimers();
@@ -1056,7 +1081,7 @@ describe("AgentActivityCluster", () => {
             retryStatus={{ state: "waiting", attempt: 1, max_attempts: 4, error_kind: "connection" }}
           />,
         );
-        expect(screen.getByRole("status", { name: "Connection failed. Retrying" }))
+        expect(screen.getByRole("status", { name: "Connection failed. Retrying (attempt 2/4)" }))
           .toBeVisible();
         unmount();
         render(<AgentActivityCluster messages={messages} isTurnStreaming={false} hasBodyBelow />);

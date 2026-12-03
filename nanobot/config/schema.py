@@ -9,6 +9,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     StrictBool,
+    StrictInt,
     field_validator,
     model_validator,
 )
@@ -242,6 +243,7 @@ class AgentDefaults(Base):
     context_window_tokens: int = 200_000
     temperature: float = 0.1
     fallback_models: list[FallbackCandidate] = Field(default_factory=list)
+    switch_model_on_retry: StrictInt | None = Field(default=None, gt=0)
     max_tool_iterations: int = 200
     max_concurrent_subagents: int = Field(default=4, ge=1)
     max_tool_result_chars: int = 16_000

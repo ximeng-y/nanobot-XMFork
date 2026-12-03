@@ -1249,6 +1249,7 @@ class LLMProvider(ABC):
         provider_context: ProviderCallContext | None = None,
         on_retry_exhausted: RetryEventCallback | None = None,
         on_retry_status: RetryStatusCallback | None = None,
+        max_retries: int | None = None,
     ) -> LLMResponse:
         """Call chat_stream() with retry on transient provider failures."""
         if max_tokens is self._SENTINEL or max_tokens is None:
@@ -1297,6 +1298,7 @@ class LLMProvider(ABC):
             on_retry_status=on_retry_status,
             should_retry_guard=lambda: not has_streamed_content,
             on_stream_recover=_recover_stream if on_stream_recover else None,
+            max_retries=max_retries,
         )
 
     async def chat_with_retry(
@@ -1313,6 +1315,7 @@ class LLMProvider(ABC):
         provider_context: ProviderCallContext | None = None,
         on_retry_exhausted: RetryEventCallback | None = None,
         on_retry_status: RetryStatusCallback | None = None,
+        max_retries: int | None = None,
     ) -> LLMResponse:
         """Call chat() with retry on transient provider failures.
 
@@ -1347,6 +1350,7 @@ class LLMProvider(ABC):
             on_retry_wait=on_retry_wait,
             on_retry_exhausted=on_retry_exhausted,
             on_retry_status=on_retry_status,
+            max_retries=max_retries,
         )
 
     @staticmethod
@@ -1384,6 +1388,7 @@ class LLMProvider(ABC):
         on_retry_status: RetryStatusCallback | None,
         should_retry_guard: Callable[[], bool] | None = None,
         on_stream_recover: Callable[[], Awaitable[None]] | None = None,
+        max_retries: int | None = None,
     ) -> LLMResponse:
         if not self.supports_images:
             kw = {**kw, "messages": replace_replayed_images(kw["messages"])}
@@ -1445,6 +1450,7 @@ class LLMProvider(ABC):
                 on_retry_status=on_retry_status,
                 should_retry_guard=should_retry_guard,
                 on_stream_recover=on_stream_recover,
+                max_retries=max_retries,
             )
         # A generic 400 rejects the request, but does not establish why the image
         # request failed or whether the model supports images at all.
@@ -1610,6 +1616,7 @@ class LLMProvider(ABC):
         on_retry_status: RetryStatusCallback | None,
         should_retry_guard: Callable[[], bool] | None = None,
         on_stream_recover: Callable[[], Awaitable[None]] | None = None,
+        max_retries: int | None = None,
     ) -> LLMResponse:
         response = await call(**kw)
         if response.finish_reason != "error":
@@ -1618,7 +1625,8 @@ class LLMProvider(ABC):
         attempt = 1
         delays = self._CHAT_RETRY_DELAYS
         persistent = retry_mode == "persistent"
-        max_attempts = None if persistent else len(delays) + 1
+        retry_limit = len(delays) if max_retries is None else max_retries
+        max_attempts = None if persistent else retry_limit + 1
         last_error_key: str | None = None
         identical_error_count = 0
         async def _finish_retry_status(
@@ -1671,7 +1679,7 @@ class LLMProvider(ABC):
 
             if (
                 persistent and identical_error_count >= self._PERSISTENT_IDENTICAL_ERROR_LIMIT
-                or not persistent and attempt > len(delays)
+                or not persistent and attempt > retry_limit
             ):
                 break
 
@@ -1686,7 +1694,7 @@ class LLMProvider(ABC):
             logger.warning(
                 "LLM transient error (attempt {}{}), retrying in {}s: {}",
                 attempt,
-                "+" if persistent and attempt > len(delays) else f"/{len(delays)}",
+                "+" if persistent and attempt > retry_limit else f"/{retry_limit}",
                 int(round(delay)),
                 (response.content or "")[:120].lower(),
             )

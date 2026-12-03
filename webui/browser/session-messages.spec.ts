@@ -69,3 +69,66 @@ for (const theme of ["light", "dark"] as const) {
     });
   }
 }
+
+for (const width of [1280, 390]) {
+  test(`message version actions keep role alignment at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/browser/fixture.html?case=message-version-actions");
+
+    const userRow = page.locator("[data-thread-display-unit]")
+      .filter({ has: page.getByText("hello", { exact: true }) });
+    const assistantRow = page.locator("[data-thread-display-unit]")
+      .filter({ has: page.getByText("Assistant response", { exact: true }) });
+    const userActions = userRow.locator("[data-message-version-actions]");
+    const assistantActions = assistantRow.locator("[data-message-version-actions]");
+
+    await expect(userActions).toHaveCount(1);
+    await expect(assistantActions).toHaveCount(1);
+    await expect(userActions.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+    await expect(userActions.getByRole("button", { name: "Fork", exact: true })).toBeVisible();
+    await expect(assistantActions.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+    await expect(assistantActions.getByRole("button", { name: "Retry reply", exact: true })).toBeVisible();
+    await expect(assistantActions.getByRole("button", { name: "Fork", exact: true })).toBeVisible();
+
+    const layout = await page.getByRole("main", { name: "Message version actions" }).evaluate((main) => {
+      const userRow = [...main.querySelectorAll<HTMLElement>("[data-thread-display-unit]")]
+        .find((row) => row.textContent?.includes("hello"))!;
+      const assistantRow = [...main.querySelectorAll<HTMLElement>("[data-thread-display-unit]")]
+        .find((row) => row.textContent?.includes("Assistant response"))!;
+      const userBubble = userRow.querySelector<HTMLElement>("[data-user-text-bubble]")!;
+
+      const measureActions = (row: HTMLElement) => {
+        const actions = row.querySelector<HTMLElement>("[data-message-version-actions]")!;
+        const rowStyle = getComputedStyle(row);
+        const actionStyle = getComputedStyle(actions);
+        const rowRect = row.getBoundingClientRect();
+        const actionRect = actions.getBoundingClientRect();
+        const buttons = [...actions.querySelectorAll<HTMLElement>("button")]
+          .map((button) => button.getBoundingClientRect());
+        return {
+          rowLeft: rowRect.left + parseFloat(rowStyle.paddingLeft),
+          rowRight: rowRect.right - parseFloat(rowStyle.paddingRight),
+          actionTop: actionRect.top,
+          actionContentLeft: actionRect.left + parseFloat(actionStyle.paddingLeft),
+          actionContentRight: actionRect.right - parseFloat(actionStyle.paddingRight),
+          groupLeft: Math.min(...buttons.map((button) => button.left)),
+          groupRight: Math.max(...buttons.map((button) => button.right)),
+        };
+      };
+
+      return {
+        user: measureActions(userRow),
+        assistant: measureActions(assistantRow),
+        userBubbleBottom: userBubble.getBoundingClientRect().bottom,
+        pageOverflows: document.documentElement.scrollWidth > innerWidth,
+      };
+    });
+
+    expect(layout.pageOverflows).toBe(false);
+    expect(layout.user.groupRight).toBe(layout.user.actionContentRight);
+    expect(Math.abs(layout.user.actionContentRight - layout.user.rowRight)).toBeLessThan(2);
+    expect(layout.assistant.groupLeft).toBe(layout.assistant.actionContentLeft);
+    expect(Math.abs(layout.assistant.actionContentLeft - layout.assistant.rowLeft)).toBeLessThan(2);
+    expect(layout.user.actionTop).toBeGreaterThanOrEqual(layout.userBubbleBottom);
+  });
+}

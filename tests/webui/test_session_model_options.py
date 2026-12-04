@@ -23,6 +23,7 @@ from nanobot.providers.factory import ProviderSnapshot, provider_signature
 from nanobot.providers.fallback_provider import FallbackProvider
 from nanobot.providers.model_options import ModelOptions
 from nanobot.session.manager import SessionManager
+from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY
 from nanobot.session.model_selection import SESSION_LOCAL_PRESET_KEY, SessionModelPreset
 from nanobot.session.webui_turns import clear_websocket_turns
 from nanobot.webui.gateway_services import GatewayServices, build_gateway_services
@@ -159,6 +160,23 @@ class RecordingProvider(LLMProvider):
         return LLMResponse(content="done")
 
 
+async def _webui_mutation(gateway: Gateway, connection, request_id: str, action: str, payload: dict):
+    await gateway.channel._dispatch_envelope(connection, "test-client", {
+        "type": "webui_request",
+        "request_id": request_id,
+        "action": action,
+        "payload": payload,
+    })
+    tasks = tuple(gateway.channel._commands.request_tasks.values())
+    if tasks:
+        await asyncio.gather(*tasks)
+    return next(
+        event
+        for event in reversed(gateway.events(connection))
+        if event["event"] == "webui_response" and event.get("request_id") == request_id
+    )
+
+
 async def test_draft_then_ordinary_send_persists_and_projects_choices(gateway):
     before = gateway.path.read_bytes()
     connection = gateway.connection()
@@ -190,6 +208,140 @@ async def test_draft_then_ordinary_send_persists_and_projects_choices(gateway):
     assert attached["model_options"] == options.to_dict()
     assert gateway.path.read_bytes() == before
     assert provider.generation.reasoning_effort == "high"
+
+
+async def test_session_memory_first_chat_lock_mutation_and_projection(gateway) -> None:
+    connection = gateway.connection()
+    await gateway.channel._dispatch_envelope(connection, "test-client", {"type": "new_chat"})
+    attached = next(event for event in gateway.events(connection) if event["event"] == "attached")
+    chat_id = attached["chat_id"]
+    gateway.chats.add(chat_id)
+    session_key = f"websocket:{chat_id}"
+    assert attached["session_memory"] == {
+        "use_memory": True,
+        "generate_memory": True,
+        "started": False,
+        "contributed": False,
+    }
+    assert await gateway.sessions.state.read_metadata(session_key) is None
+
+    await gateway.send(
+        connection=connection,
+        chat_id=chat_id,
+        content="/model",
+        session_memory={"use_memory": False},
+    )
+    snapshot = await gateway.sessions.state.read_metadata(session_key)
+    assert snapshot["metadata"][SESSION_MEMORY_METADATA_KEY] == {
+        "use_memory": False,
+        "generate_memory": True,
+        "started": False,
+        "contributed": False,
+    }
+
+    changed = await _webui_mutation(gateway, connection, "memory-before-chat", "session.memory", {
+        "chat_id": chat_id,
+        "session_memory": {"generate_memory": False},
+    })
+    assert changed["ok"] is True
+    assert changed["result"] == {
+        "session_memory": {
+            "use_memory": False,
+            "generate_memory": False,
+            "started": False,
+            "contributed": False,
+        }
+    }
+
+    await gateway.send(connection=connection, chat_id=chat_id, content="hello")
+    snapshot = await gateway.sessions.state.read_metadata(session_key)
+    assert snapshot["metadata"][SESSION_MEMORY_METADATA_KEY]["started"] is True
+
+    locked = await _webui_mutation(gateway, connection, "memory-use-locked", "session.memory", {
+        "chat_id": chat_id,
+        "session_memory": {"use_memory": True},
+    })
+    assert locked["ok"] is False
+    assert locked["error"]["status"] == 409
+
+    unlocked = await _webui_mutation(gateway, connection, "memory-generate", "session.memory", {
+        "chat_id": chat_id,
+        "session_memory": {"generate_memory": True},
+    })
+    assert unlocked["ok"] is True
+    expected = {
+        "use_memory": False,
+        "generate_memory": True,
+        "started": True,
+        "contributed": False,
+    }
+    assert unlocked["result"] == {"session_memory": expected}
+
+    await gateway.send(
+        connection=connection,
+        chat_id=chat_id,
+        content="later message",
+        session_memory={"use_memory": True, "generate_memory": False},
+    )
+    snapshot = await gateway.sessions.state.read_metadata(session_key)
+    assert snapshot["metadata"][SESSION_MEMORY_METADATA_KEY] == expected
+
+    await gateway.channel._dispatch_envelope(connection, "test-client", {
+        "type": "attach",
+        "chat_id": chat_id,
+    })
+    attached = next(
+        event
+        for event in reversed(gateway.events(connection))
+        if event["event"] == "attached"
+    )
+    assert attached["session_memory"] == expected
+
+    response = await gateway.services.http.dispatch(
+        SimpleNamespace(remote_address=("127.0.0.1", 12345)),
+        Request("/api/sessions", gateway.headers),
+    )
+    row = next(row for row in json.loads(response.body)["sessions"] if row["key"] == session_key)
+    assert row["session_memory"] == expected
+
+    response = await gateway.services.http.dispatch(
+        SimpleNamespace(remote_address=("127.0.0.1", 12345)),
+        Request(f"/api/sessions/{session_key}/webui-thread", gateway.headers),
+    )
+    assert json.loads(response.body)["session_memory"] == expected
+
+    await gateway.sessions.state.reset(session_key)
+    snapshot = await gateway.sessions.state.read_metadata(session_key)
+    assert SESSION_MEMORY_METADATA_KEY not in snapshot["metadata"]
+
+
+@pytest.mark.parametrize("patch", [
+    None,
+    [],
+    {"started": True},
+    {"use_memory": 1},
+    {"use_memory": True, "unknown": False},
+])
+async def test_session_memory_rejects_invalid_patch(gateway, patch) -> None:
+    connection = gateway.connection()
+    await gateway.channel._dispatch_envelope(connection, "test-client", {"type": "new_chat"})
+    chat_id = next(
+        event for event in gateway.events(connection) if event["event"] == "attached"
+    )["chat_id"]
+    gateway.chats.add(chat_id)
+    await gateway.send(
+        connection=connection,
+        chat_id=chat_id,
+        content="/model",
+        session_memory={"use_memory": False},
+    )
+
+    response = await _webui_mutation(gateway, connection, "invalid-memory", "session.memory", {
+        "chat_id": chat_id,
+        "session_memory": patch,
+    })
+    assert response["ok"] is False
+    assert response["error"]["status"] == 400
 
 
 @pytest.mark.parametrize("value", [None, [], False, {"extra_body": {}}, {"codex_fast_mode": 1},

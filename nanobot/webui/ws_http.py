@@ -34,6 +34,7 @@ from nanobot.runtime_admission import RuntimeMaintenanceError
 from nanobot.security.workspace_access import WorkspaceScope, WorkspaceScopeError
 from nanobot.session.display_history import HistoryReader
 from nanobot.session.manager import SessionManager
+from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY
 from nanobot.session.session_handles import (
     SessionHandle,
     SessionHandleResolver,
@@ -105,6 +106,7 @@ from nanobot.webui.session_list_index import (
     indexed_workspace_scope,
     list_webui_sessions,
 )
+from nanobot.webui.session_memory import has_user_chat_activity, project_session_memory
 from nanobot.webui.settings_contracts import MutationParams
 from nanobot.webui.settings_contracts import query_first as _mutation_text
 from nanobot.webui.sidebar_state import (
@@ -1350,6 +1352,24 @@ class GatewayHTTPHandler:
         if data is None:
             return _http_error(404, "webui thread not found")
         data["workspace_scope"] = scope.payload()
+        metadata_payload = (
+            self.session_manager.read_session_metadata(decoded_key)
+            if self.session_manager is not None
+            else None
+        )
+        raw_metadata = metadata_payload.get("metadata") if metadata_payload is not None else None
+        metadata = cast(dict[str, object], raw_metadata) if isinstance(raw_metadata, dict) else None
+        has_user_activity = False
+        if metadata is None or (
+            SESSION_MEMORY_METADATA_KEY not in metadata
+            and not metadata.get("_last_summary")
+        ):
+            messages = self._read_session_messages(decoded_key) or []
+            has_user_activity = has_user_chat_activity(messages)
+        data["session_memory"] = project_session_memory(
+            metadata,
+            has_user_activity=has_user_activity,
+        )
         revision_variant["session_version"] = self._read_session_version(decoded_key)
         final_revision = webui_transcript_revision(decoded_key, history=history, variant=revision_variant)
         response_headers = list(_NO_STORE_HEADERS)

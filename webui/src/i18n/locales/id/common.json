@@ -2073,6 +2073,16 @@
         "tooManyMentions": "Satu pesan dapat menyebut hingga {{max}} percakapan"
       },
       "attachImage": "Lampirkan file",
+      "memory": {
+        "open": "Pengaturan memori",
+        "title": "Memori",
+        "use": "Gunakan memori",
+        "contribute": "Izinkan pembuatan memori",
+        "useLocked": "Dikunci setelah pesan pertama dikirim.",
+        "useSending": "Dikunci hingga pesan pertama diterima.",
+        "contributeLocked": "Dikunci setelah percakapan ini pertama kali menyumbang ke memori.",
+        "saveFailed": "Tidak dapat menyimpan pengaturan memori. Muat ulang lalu coba lagi."
+      },
       "imageMode": {
         "label": "Buat gambar",
         "toggle": "Mode gambar",

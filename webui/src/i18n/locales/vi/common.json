@@ -2073,6 +2073,16 @@
         "tooManyMentions": "Mỗi tin nhắn có thể nhắc đến tối đa {{max}} cuộc trò chuyện"
       },
       "attachImage": "Đính kèm tệp",
+      "memory": {
+        "open": "Cài đặt bộ nhớ",
+        "title": "Bộ nhớ",
+        "use": "Sử dụng bộ nhớ",
+        "contribute": "Cho phép tạo bộ nhớ",
+        "useLocked": "Bị khóa sau khi gửi tin nhắn đầu tiên.",
+        "useSending": "Bị khóa cho đến khi tin nhắn đầu tiên được chấp nhận.",
+        "contributeLocked": "Bị khóa sau khi cuộc trò chuyện này lần đầu được ghi vào bộ nhớ.",
+        "saveFailed": "Không thể lưu cài đặt bộ nhớ. Hãy làm mới và thử lại."
+      },
       "imageMode": {
         "label": "Tạo ảnh",
         "toggle": "Chế độ ảnh",

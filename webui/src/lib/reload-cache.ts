@@ -1,4 +1,4 @@
-import type { ChatSummary, WorkspaceScopePayload } from "./types";
+import type { ChatSummary, SessionMemoryState, WorkspaceScopePayload } from "./types";
 
 const PREFIX = "nanobot.reload.v1.";
 const MAX_CHARS = 512 * 1024;
@@ -50,6 +50,7 @@ export function readReloadSessions(): ChatSummary[] {
     if (!isRecord(row) || typeof row.key !== "string" || typeof row.channel !== "string"
       || typeof row.chatId !== "string" || typeof row.preview !== "string") return [];
     const workspaceScope = readWorkspaceScope(row.workspaceScope);
+    const sessionMemory = readSessionMemoryState(row.sessionMemory);
     return [{
       key: row.key, channel: row.channel, chatId: row.chatId, preview: row.preview,
       title: typeof row.title === "string" ? row.title : undefined,
@@ -58,9 +59,26 @@ export function readReloadSessions(): ChatSummary[] {
       ...(typeof row.modelPreset === "string" ? { modelPreset: row.modelPreset } : {}),
       ...(typeof row.runStartedAt === "number" ? { runStartedAt: row.runStartedAt } : {}),
       ...(workspaceScope ? { workspaceScope } : {}),
+      ...(sessionMemory ? { sessionMemory } : {}),
       ...(typeof row.projectLocked === "boolean" ? { projectLocked: row.projectLocked } : {}),
     }];
   });
+}
+
+function readSessionMemoryState(value: unknown): SessionMemoryState | undefined {
+  if (!isRecord(value)) return undefined;
+  if (
+    typeof value.use_memory !== "boolean"
+    || typeof value.generate_memory !== "boolean"
+    || typeof value.started !== "boolean"
+    || typeof value.contributed !== "boolean"
+  ) return undefined;
+  return {
+    use_memory: value.use_memory,
+    generate_memory: value.generate_memory,
+    started: value.started,
+    contributed: value.contributed,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -2073,6 +2073,16 @@
         "tooManyMentions": "Un message peut mentionner jusqu’à {{max}} conversations"
       },
       "attachImage": "Joindre des fichiers",
+      "memory": {
+        "open": "Paramètres de mémoire",
+        "title": "Mémoire",
+        "use": "Utiliser la mémoire",
+        "contribute": "Autoriser la génération de mémoire",
+        "useLocked": "Verrouillé après l’envoi du premier message.",
+        "useSending": "Verrouillé jusqu’à l’acceptation du premier message.",
+        "contributeLocked": "Verrouillé lorsque cette conversation contribue pour la première fois à la mémoire.",
+        "saveFailed": "Impossible d’enregistrer les paramètres de mémoire. Actualisez puis réessayez."
+      },
       "imageMode": {
         "label": "Génération d’image",
         "toggle": "Mode image",

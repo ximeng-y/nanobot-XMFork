@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from loguru import logger as default_logger
 
 from nanobot.agent.subagent import SubagentControlError
 from nanobot.providers.base import LLMUsage
+from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY
 from nanobot.session.model_selection import SessionModelPreset
 from nanobot.session.recovery import recovery_state_from_metadata
 from nanobot.session.state import SessionState
 from nanobot.session.webui_turns import latest_live_websocket_turn
 from nanobot.webui.goal_state import goal_state_ws_blob
+from nanobot.webui.session_memory import has_user_chat_activity, project_session_memory
 
 if TYPE_CHECKING:
     from nanobot.agent.subagent import SubagentManager
@@ -21,6 +25,8 @@ class SessionMetadataReader(Protocol):
 
     @property
     def state(self) -> SessionState: ...
+
+    def read_session_snapshot(self, key: str) -> object | None: ...
 
 
 class WebUISessionProjection:
@@ -50,6 +56,7 @@ class WebUISessionProjection:
         """Return the session runtime facts sent with an attach handshake."""
         if self._sessions is None:
             return {}
+        identity = self._sessions.state.peek_identity(session_key)
         snapshot = await self._sessions.state.read_metadata(session_key)
         raw_metadata = snapshot.get("metadata") if snapshot is not None else None
         metadata = cast(dict[str, object], raw_metadata) if isinstance(raw_metadata, dict) else None
@@ -63,9 +70,17 @@ class WebUISessionProjection:
             "model_preset": selection.base_preset,
             "model_options": selection.overrides.to_dict(),
         }
+        if identity is not None and not identity.policy.persist:
+            return fields
         if metadata is None:
+            fields["session_memory"] = project_session_memory(None)
             return fields
 
+        has_user_activity = await self._legacy_user_activity(session_key, metadata)
+        fields["session_memory"] = project_session_memory(
+            metadata,
+            has_user_activity=has_user_activity,
+        )
         recovery_state = recovery_state_from_metadata(metadata)
         if recovery_state is not None:
             fields["recovery_state"] = recovery_state
@@ -73,6 +88,31 @@ class WebUISessionProjection:
         if usage is not None:
             fields["usage"] = usage.to_turn_dict()
         return fields
+
+    async def _legacy_user_activity(
+        self,
+        session_key: str,
+        metadata: Mapping[str, object],
+    ) -> bool:
+        if SESSION_MEMORY_METADATA_KEY in metadata or metadata.get("_last_summary"):
+            return False
+        reader = getattr(self._sessions, "read_session_snapshot", None)
+        if reader is None:
+            return False
+        try:
+            session = await asyncio.to_thread(reader, session_key)
+        except Exception as exc:
+            self._log.warning("could not inspect legacy session memory state for {}: {}", session_key, exc)
+            return False
+        raw_messages = getattr(session, "messages", None)
+        if not isinstance(raw_messages, list):
+            return False
+        messages = [
+            cast(Mapping[str, object], message)
+            for message in raw_messages
+            if isinstance(message, Mapping)
+        ]
+        return has_user_chat_activity(messages)
 
     async def hydration_events(self, session_key: str, chat_id: str) -> tuple[dict[str, Any], ...]:
         """Return reconnect events for durable and same-process session state."""

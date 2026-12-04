@@ -55,6 +55,12 @@ Picking a different **project workspace** in the WebUI changes where the agent w
 > [!IMPORTANT]
 > Starting a new topic or choosing a different project does **not** isolate long-term memory. If you need separate memory for different clients or users, run [Multiple Instances](./multiple-instances.md).
 
+## Per-topic Memory Controls
+
+In the WebUI composer, open **Memory** in the lower-left corner to turn **Use memory** or **Allow memory generation** on or off. Both are enabled by default for saved topics. **Use memory** locks after the first message is accepted. **Allow memory generation** locks after the topic first contributes a summary to Dream's journal.
+
+With **Use memory** off, the topic does not load resident files such as `SOUL.md`, `USER.md`, or `memory/MEMORY.md`, or memory-related skills. With **Allow memory generation** off, new summaries from the entire topic are not added to Dream's journal; existing contributions are kept, and current conversation history and context compaction remain available. Dream runs and Markdown imports are unchanged, and you can still inspect or edit memory from the Memory page.
+
 ## Save and Check a Preference
 
 In any WebUI or terminal chat, state a clear preference:

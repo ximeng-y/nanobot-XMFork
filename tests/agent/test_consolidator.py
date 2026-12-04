@@ -23,6 +23,10 @@ from nanobot.runtime_context import (
 )
 from nanobot.session.conversation import ConversationTree
 from nanobot.session.manager import Session
+from nanobot.session.memory_settings import (
+    SESSION_MEMORY_METADATA_KEY,
+    parse_session_memory_settings,
+)
 from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.prompt_templates import render_template
 
@@ -1649,6 +1653,60 @@ class TestCompactIdleSession:
         release_chat.set()
         await task
         assert not lock.locked()
+
+    @pytest.mark.asyncio
+    async def test_disabling_generation_during_archive_skips_publish(
+        self,
+        real_consolidator,
+        mock_provider,
+        runtime,
+        store,
+    ):
+        import asyncio
+
+        started = asyncio.Event()
+        release_chat = asyncio.Event()
+
+        async def slow_chat(**kwargs):
+            started.set()
+            await release_chat.wait()
+            return LLMResponse(content="Summary.", finish_reason="stop")
+
+        mock_provider.chat_stream_with_retry = slow_chat
+        sessions = real_consolidator.sessions
+        session = sessions.get_or_create("cli:disable-during-archive")
+        session.add_message("user", "remember this")
+        session.add_message("assistant", "acknowledged")
+        sessions.save(session)
+
+        task = asyncio.ensure_future(
+            real_consolidator.compact_idle_session(
+                session.key,
+                runtime=runtime,
+            )
+        )
+        await started.wait()
+
+        def disable_generation(metadata: dict[str, object]) -> None:
+            settings = parse_session_memory_settings(metadata)
+            metadata[SESSION_MEMORY_METADATA_KEY] = settings.with_preferences(
+                {"generate_memory": False}
+            ).metadata_value()
+
+        await sessions.state.mutate_metadata(
+            session.key,
+            disable_generation,
+            expected_generation=session.generation,
+        )
+        release_chat.set()
+
+        assert await task == "Summary."
+        assert store.read_unprocessed_history(since_cursor=0) == []
+        updated = await sessions.state.read_metadata(session.key)
+        assert updated is not None
+        settings = parse_session_memory_settings(updated["metadata"])
+        assert settings.generate_memory is False
+        assert settings.contributed is False
 
 
 class TestRawArchiveChunks:

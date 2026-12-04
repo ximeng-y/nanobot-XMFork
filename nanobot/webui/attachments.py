@@ -63,22 +63,18 @@ def inspect_local_attachment(
 
 def upload_limits_payload(config: Config) -> dict[str, int]:
     """Return the effective WebSocket upload limits in snake-case form."""
-    from nanobot.channels.websocket.runtime import UploadConfig
+    from nanobot.channels.websocket.runtime import WebSocketConfig
 
-    section = getattr(config.channels, "websocket", None)
-    raw = section.get("uploads") if isinstance(section, dict) else None
-    return UploadConfig.model_validate(raw or {}).model_dump()
+    current: Any = getattr(config.channels, "websocket", None) or {}
+    return WebSocketConfig.model_validate(current).uploads.model_dump()
 
 
 def update_upload_limits(config: Config, values: dict[str, Any]) -> dict[str, int]:
     """Persist partial WebSocket upload limits while keeping unspecified fields."""
-    from nanobot.channels.websocket.runtime import UploadConfig
+    from nanobot.channels.websocket.runtime import UploadConfig, WebSocketConfig
 
-    section = getattr(config.channels, "websocket", None)
-    section = dict(section) if isinstance(section, dict) else {}
-    raw = section.get("uploads")
-    existing = UploadConfig.model_validate(raw or {}).model_dump()
-    parsed = UploadConfig.model_validate({**existing, **values})
-    section["uploads"] = parsed.model_dump(by_alias=True)
-    config.channels.websocket = section
-    return parsed.model_dump()
+    current: Any = getattr(config.channels, "websocket", None) or {}
+    model = WebSocketConfig.model_validate(current)
+    model.uploads = UploadConfig.model_validate({**model.uploads.model_dump(), **values})
+    setattr(config.channels, "websocket", model.model_dump(by_alias=True, exclude_none=True))
+    return model.uploads.model_dump()

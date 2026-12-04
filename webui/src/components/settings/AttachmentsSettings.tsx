@@ -84,7 +84,8 @@ function parseMiB(value: string): number | null {
 }
 
 function miBInput(bytes: number): string {
-  return String(Number((bytes / MIB).toFixed(6)));
+  // Keep the exact quotient so values saved outside WebUI round-trip losslessly.
+  return String(bytes / MIB);
 }
 
 function formatBytes(bytes: number): string {
@@ -182,11 +183,11 @@ export function AttachmentsSettings({
 
   const applyPayload = useCallback((
     next: ManagedAttachmentsPayload,
-    hydrateForms: boolean,
+    hydrate: { settings?: boolean; uploads?: boolean },
   ) => {
     setPayload(next);
-    if (hydrateForms) {
-      hydrateSettings(next.settings);
+    if (hydrate.settings) hydrateSettings(next.settings);
+    if (hydrate.uploads) {
       hydrateUploads(next.uploads);
       setUploadsRestart(Boolean(next.requires_restart));
     }
@@ -194,13 +195,13 @@ export function AttachmentsSettings({
     setSelected((current) => new Set([...current].filter((id) => available.has(id))));
   }, [hydrateSettings, hydrateUploads]);
 
-  const loadAttachments = useCallback(async (hydratePolicy: boolean) => {
+  const loadAttachments = useCallback(async (hydrateForms: boolean) => {
     setLoading(true);
     setLoadError(null);
     try {
       const next = await fetchManagedAttachments(token);
       if (!mounted.current) return;
-      applyPayload(next, hydratePolicy);
+      applyPayload(next, { settings: hydrateForms, uploads: hydrateForms });
     } catch (error) {
       if (!mounted.current) return;
       setLoadError(errorMessage(error));
@@ -291,7 +292,7 @@ export function AttachmentsSettings({
     try {
       const next = await updateManagedAttachmentSettings(transport, draftPolicy);
       if (!mounted.current) return;
-      applyPayload(next, true);
+      applyPayload(next, { settings: true });
       setSettingsNotice(t("settings.attachments.saved"));
     } catch (error) {
       if (!mounted.current) return;
@@ -311,9 +312,7 @@ export function AttachmentsSettings({
     try {
       const next = await updateUploadSettings(transport, uploadDraft);
       if (!mounted.current) return;
-      applyPayload(next, false);
-      hydrateUploads(next.uploads);
-      setUploadsRestart(next.requires_restart);
+      applyPayload(next, { uploads: true });
       setUploadsNotice(t("settings.attachments.uploadsSaved"));
     } catch (error) {
       if (!mounted.current) return;

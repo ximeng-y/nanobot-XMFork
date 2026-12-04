@@ -159,7 +159,7 @@ export function useNanobotStream(
   retryStatus: RetryStatus | null;
   /** Latest sustained goal for this ``chatId`` (``goal_state`` WS events). */
   goalState: GoalStateWsPayload | undefined;
-  sessionMemory: SessionMemoryState | null;
+  sessionMemory?: SessionMemoryState | null;
   recoveryState: RecoveryState | null;
   continueRecovery: () => Promise<void>;
   dismissRecovery: () => Promise<void>;

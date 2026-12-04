@@ -344,11 +344,40 @@ async def test_session_memory_rejects_invalid_patch(gateway, patch) -> None:
     assert response["error"]["status"] == 400
 
 
+async def test_session_memory_mutation_requires_attached_owner(gateway) -> None:
+    owner = gateway.connection()
+    await gateway.channel._dispatch_envelope(owner, "test-client", {"type": "new_chat"})
+    chat_id = next(event for event in gateway.events(owner) if event["event"] == "attached")["chat_id"]
+    gateway.chats.add(chat_id)
+    await gateway.send(connection=owner, chat_id=chat_id, content="/model")
+
+    intruder = gateway.connection()
+    response = await _webui_mutation(gateway, intruder, "intruder-memory", "session.memory", {
+        "chat_id": chat_id,
+        "session_memory": {"use_memory": False},
+    })
+    assert response["ok"] is False
+    assert response["error"]["status"] == 403
+
+
 @pytest.mark.parametrize("value", [None, [], False, {"extra_body": {}}, {"codex_fast_mode": 1},
                                    {"reasoning_effort": " high"}, {"reasoning_effort": "high\nlow"}])
 async def test_invalid_options_reject_before_admitting_session(gateway, value):
     connection = await gateway.send(model_options=value)
     assert gateway.events(connection)[-1]["event"] == "error"
+    assert gateway.bus.inbound_size == 0
+    assert await gateway.sessions.state.read_metadata("websocket:chat") is None
+
+
+@pytest.mark.parametrize("patch", [
+    None,
+    {"started": True},
+    {"use_memory": 1},
+    {"use_memory": True, "unknown": False},
+])
+async def test_invalid_session_memory_rejects_before_admitting_session(gateway, patch) -> None:
+    connection = await gateway.send(session_memory=patch)
+    assert gateway.events(connection)[-1]["detail"] == "invalid_session_memory"
     assert gateway.bus.inbound_size == 0
     assert await gateway.sessions.state.read_metadata("websocket:chat") is None
 
@@ -492,8 +521,18 @@ def test_settings_describe_codex_fast_mode_and_resolved_preset_default():
 async def test_temporary_choices_stay_with_owner_and_do_not_recreate_discarded_chat(gateway):
     owner, intruder = gateway.connection(), gateway.connection()
     await gateway.channel._dispatch_envelope(owner, "test-client", {"type": "new_temporary_chat"})
-    chat_id = next(event["chat_id"] for event in gateway.events(owner) if event["event"] == "attached")
+    attached = next(event for event in gateway.events(owner) if event["event"] == "attached")
+    chat_id = attached["chat_id"]
+    assert "session_memory" not in attached
     options = ModelOptions("low", False)
+    denied = await gateway.send(
+        connection=owner,
+        chat_id=chat_id,
+        content="temporary chat",
+        session_memory={"use_memory": False},
+    )
+    assert gateway.events(denied)[-1]["detail"] == "session_memory_unavailable"
+    assert gateway.bus.inbound_size == 0
     denied = await gateway.send(connection=intruder, chat_id=chat_id, model_options=options.to_dict())
     assert gateway.events(denied)[-1]["detail"] == "temporary_chat_unavailable"
     assert gateway.bus.inbound_size == 0

@@ -89,7 +89,6 @@ from nanobot.webui.session_memory import (
     admit_session_memory,
     has_user_chat_activity,
     read_session_memory_settings,
-    update_session_memory,
 )
 from nanobot.webui.temporary_chats import TemporaryChatError
 from nanobot.webui.transcript import build_conversation_thread_response
@@ -1514,6 +1513,29 @@ class WebUICommandRouter:
             "attachment_refs": [dict(item) for item in node.attachment_refs],
         }
 
+    async def _execute_session_memory_request(
+        self,
+        connection: ServerConnection,
+        payload: dict[str, Any],
+    ) -> WebUIRequestResult:
+        chat_id = payload.get("chat_id")
+        if not is_valid_webui_chat_id(chat_id):
+            return WebUIRequestResult(status=400, message="invalid chat_id")
+        if chat_id not in self._transport.webui_connection_chats(connection):
+            return WebUIRequestResult(status=403, message="chat is not attached")
+        response = await self._http_router.dispatch_webui_mutation(
+            connection,
+            "session.memory",
+            payload,
+        )
+        if 200 <= response.status_code < 300:
+            await self._outbound.session_updated(chat_id, scope="metadata")
+            return WebUIRequestResult(result=response.result)
+        return WebUIRequestResult(
+            status=response.status_code,
+            message=response.message,
+        )
+
     async def _legacy_session_user_activity(
         self,
         session_key: str,
@@ -1584,73 +1606,6 @@ class WebUICommandRouter:
             expected_generation=session_generation,
         )
         return True
-
-    async def _execute_session_memory_request(
-        self,
-        connection: ServerConnection,
-        payload: dict[str, Any],
-    ) -> WebUIRequestResult:
-        chat_id = payload.get("chat_id")
-        if not is_valid_webui_chat_id(chat_id):
-            return WebUIRequestResult(status=400, message="invalid chat_id")
-        if chat_id not in self._transport.webui_connection_chats(connection):
-            return WebUIRequestResult(status=403, message="chat is not attached")
-        raw_updates = payload.get("session_memory")
-        if not isinstance(raw_updates, Mapping):
-            return WebUIRequestResult(status=400, message="invalid session_memory")
-        try:
-            updates = parse_preference_updates(
-                cast(Mapping[str, object], raw_updates),
-            )
-        except ValueError as exc:
-            return WebUIRequestResult(status=400, message=str(exc))
-
-        manager = self.gateway.session_manager
-        if manager is None:
-            return WebUIRequestResult(status=503, message="session manager unavailable")
-        session_key = webui_session_key(chat_id)
-        identity = manager.state.peek_identity(session_key)
-        if identity is not None and not identity.policy.persist:
-            return WebUIRequestResult(
-                status=409,
-                message="memory controls are unavailable for temporary chats",
-            )
-        session = await asyncio.to_thread(manager.read_session_snapshot, session_key)
-        if session is None:
-            return WebUIRequestResult(status=404, message="session not found")
-        metadata = session.metadata
-        generation = session.generation
-        has_user_activity = False
-        if (
-            SESSION_MEMORY_METADATA_KEY not in metadata
-            and not metadata.get("_last_summary")
-        ):
-            has_user_activity = has_user_chat_activity([
-                cast(Mapping[str, object], message)
-                for message in session.messages
-                if isinstance(message, Mapping)
-            ])
-
-        def change(current: dict[str, Any]):
-            return update_session_memory(
-                current,
-                updates,
-                has_user_activity=has_user_activity,
-            )
-
-        try:
-            settings, _ = await manager.state.mutate_metadata(
-                session_key,
-                change,
-                expected_generation=generation,
-            )
-        except SessionConflictError as exc:
-            return WebUIRequestResult(status=409, message=str(exc))
-        except ValueError as exc:
-            return WebUIRequestResult(status=409, message=str(exc))
-
-        await self._outbound.session_updated(chat_id, scope="metadata")
-        return WebUIRequestResult(result={"session_memory": settings.metadata_value()})
 
     async def _execute_conversation_request(
         self,

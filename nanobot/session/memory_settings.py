@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import cast
 
 SESSION_MEMORY_METADATA_KEY = "session_memory"
 
@@ -92,8 +93,11 @@ def parse_session_memory_settings(
         return SessionMemorySettings()
     if not isinstance(raw, Mapping):
         raise ValueError(f"{SESSION_MEMORY_METADATA_KEY} must be an object")
-    values = {str(key): value for key, value in raw.items() if isinstance(key, str)}
-    if len(values) != len(raw) or set(values) - set(_SETTING_KEYS):
+    raw_mapping = cast(Mapping[object, object], raw)
+    values: dict[str, object] = {
+        str(key): value for key, value in raw_mapping.items() if isinstance(key, str)
+    }
+    if len(values) != len(raw_mapping) or set(values) - set(_SETTING_KEYS):
         raise ValueError(f"{SESSION_MEMORY_METADATA_KEY} contains unsupported fields")
     return SessionMemorySettings(
         use_memory=_strict_bool(

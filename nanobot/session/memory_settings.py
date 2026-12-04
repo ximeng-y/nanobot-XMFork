@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import cast
+
+from nanobot.session.message_content import message_text
 
 SESSION_MEMORY_METADATA_KEY = "session_memory"
 
@@ -82,6 +84,62 @@ class SessionMemorySettings:
         return replace(self, contributed=True)
 
 
+def _legacy_settings(
+    metadata: Mapping[str, object] | None,
+    *,
+    has_user_activity: bool,
+) -> SessionMemorySettings:
+    """Conservatively classify sessions created before explicit controls."""
+    has_summary = bool(metadata and metadata.get("_last_summary"))
+    return SessionMemorySettings(
+        started=has_summary or has_user_activity,
+        contributed=has_summary,
+    )
+
+
+def read_session_memory_settings(
+    metadata: Mapping[str, object] | None,
+    *,
+    has_user_activity: bool = False,
+) -> SessionMemorySettings:
+    """Read explicit controls, or infer only the legacy locked facts."""
+    if metadata is None or SESSION_MEMORY_METADATA_KEY not in metadata:
+        return _legacy_settings(metadata, has_user_activity=has_user_activity)
+    return parse_session_memory_settings(metadata)
+
+
+def has_user_chat_activity(messages: Sequence[object]) -> bool:
+    """Return whether stored history or transcript events contain a real user chat."""
+    from nanobot.command.application import builtin_command_starts_agent_turn
+
+    for raw_message in messages:
+        if not isinstance(raw_message, Mapping):
+            continue
+        message = cast(Mapping[object, object], raw_message)
+        if message.get("role") != "user" and message.get("event") not in {
+            "user",
+            "user_message",
+        }:
+            continue
+        content = message.get("content")
+        if content is None:
+            content = message.get("text")
+        text = message_text(content).strip()
+        if text and builtin_command_starts_agent_turn(text):
+            return True
+        if message.get("media_paths") or message.get("media"):
+            return True
+        if isinstance(content, list):
+            blocks = cast(list[object], content)
+            if any(
+                isinstance(block, Mapping)
+                and cast(Mapping[object, object], block).get("type") != "text"
+                for block in blocks
+            ):
+                return True
+    return False
+
+
 def parse_session_memory_settings(
     metadata: Mapping[str, object] | None,
 ) -> SessionMemorySettings:
@@ -119,12 +177,13 @@ def parse_session_memory_settings(
     )
 
 
-def parse_preference_updates(updates: Mapping[str, object]) -> dict[str, bool]:
+def parse_preference_updates(updates: object) -> dict[str, bool]:
     """Validate the only preference fields a client may submit."""
     if not isinstance(updates, Mapping):
         raise ValueError("memory control updates must be an object")
-    values = {str(key): value for key, value in updates.items() if isinstance(key, str)}
-    if len(values) != len(updates) or not values:
+    mapping = cast(Mapping[object, object], updates)
+    values = {key: value for key, value in mapping.items() if isinstance(key, str)}
+    if len(values) != len(mapping) or not values:
         raise ValueError("memory control updates must contain supported fields")
     unsupported = set(values) - _PREFERENCE_KEYS
     if unsupported:

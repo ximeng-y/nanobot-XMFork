@@ -28,7 +28,8 @@ from nanobot.runtime_context import public_history_messages
 from nanobot.session.manager import Session, SessionManager
 from nanobot.session.memory_settings import (
     SESSION_MEMORY_METADATA_KEY,
-    parse_session_memory_settings,
+    has_user_chat_activity,
+    read_session_memory_settings,
 )
 from nanobot.session.message_content import history_message_text
 from nanobot.session.sqlite_store import SessionConflictError
@@ -1218,10 +1219,15 @@ class Consolidator:
         self,
         session_key: str,
         expected_generation: str,
+        *,
+        has_user_activity: bool,
     ) -> MemoryPublish:
         async def publish(write: MemoryWrite) -> bool:
             def change(metadata: dict[str, Any]) -> bool:
-                settings = parse_session_memory_settings(metadata)
+                settings = read_session_memory_settings(
+                    metadata,
+                    has_user_activity=has_user_activity,
+                )
                 if not settings.generate_memory:
                     return False
                 write()
@@ -1287,7 +1293,11 @@ class Consolidator:
             max(1, (input_token_budget - self._SAFETY_BUFFER) // 2),
         )
         publish = (
-            self._publish_for_generation(session_key, session_generation)
+            self._publish_for_generation(
+                session_key,
+                session_generation,
+                has_user_activity=has_user_chat_activity(source_messages),
+            )
             if persist and session_generation is not None
             else None
         )
@@ -1387,7 +1397,11 @@ class Consolidator:
             session.memory_settings.generate_memory if snapshot else True
         )
         publish = (
-            self._publish_for_generation(session.key, session.generation)
+            self._publish_for_generation(
+                session.key,
+                session.generation,
+                has_user_activity=has_user_chat_activity(session.messages),
+            )
             if not snapshot and persist and session.persisted
             else None
         )

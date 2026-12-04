@@ -107,11 +107,7 @@ class WebUISessionProjection:
         raw_messages = getattr(session, "messages", None)
         if not isinstance(raw_messages, list):
             return False
-        messages = [
-            cast(Mapping[str, object], message)
-            for message in raw_messages
-            if isinstance(message, Mapping)
-        ]
+        messages = cast(list[object], raw_messages)
         return has_user_chat_activity(messages)
 
     async def hydration_events(self, session_key: str, chat_id: str) -> tuple[dict[str, Any], ...]:

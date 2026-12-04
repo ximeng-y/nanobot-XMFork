@@ -1551,14 +1551,11 @@ class WebUICommandRouter:
         except Exception:
             logger.exception("Could not inspect legacy session memory state for {}", session_key)
             return False
-        messages = getattr(snapshot, "messages", None)
-        if not isinstance(messages, list):
+        raw_messages = getattr(snapshot, "messages", None)
+        if not isinstance(raw_messages, list):
             return False
-        return has_user_chat_activity([
-            cast(Mapping[str, object], message)
-            for message in messages
-            if isinstance(message, Mapping)
-        ])
+        messages = cast(list[object], raw_messages)
+        return has_user_chat_activity(messages)
 
     async def _admit_session_memory(
         self,

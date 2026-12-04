@@ -525,25 +525,29 @@ async def test_temporary_choices_stay_with_owner_and_do_not_recreate_discarded_c
     chat_id = attached["chat_id"]
     assert "session_memory" not in attached
     options = ModelOptions("low", False)
-    denied = await gateway.send(
-        connection=owner,
-        chat_id=chat_id,
-        content="temporary chat",
-        session_memory={"use_memory": False},
-    )
-    assert gateway.events(denied)[-1]["detail"] == "session_memory_unavailable"
+    await gateway.channel._dispatch_envelope(owner, "test-client", {
+        "type": "message", "chat_id": chat_id, "content": "temporary chat",
+        "webui": True, "session_memory": {"use_memory": False},
+    })
+    assert gateway.events(owner)[-1]["detail"] == "session_memory_unavailable"
     assert gateway.bus.inbound_size == 0
-    denied = await gateway.send(connection=intruder, chat_id=chat_id, model_options=options.to_dict())
-    assert gateway.events(denied)[-1]["detail"] == "temporary_chat_unavailable"
+    await gateway.channel._dispatch_envelope(intruder, "test-client", {
+        "type": "message", "chat_id": chat_id, "content": "temporary chat",
+        "webui": True, "model_options": options.to_dict(),
+    })
+    assert gateway.events(intruder)[-1]["detail"] == "temporary_chat_unavailable"
     assert gateway.bus.inbound_size == 0
     provider = RecordingProvider()
     loop = gateway.loop(provider)
-    await gateway.run(loop, connection=owner, chat_id=chat_id, model_options=options.to_dict())
+    await gateway.send(connection=owner, chat_id=chat_id, model_options=options.to_dict())
+    message = await asyncio.wait_for(gateway.bus.consume_inbound(), 3)
+    await loop._dispatch_one(message, asyncio.Queue())
     assert provider.calls == [("low", options)]
     transient = await gateway.sessions.state.read(f"websocket:{chat_id}")
     assert transient.policy.persist is False
     assert await gateway.sessions.state.list_sessions() == []
-    late = await gateway.incoming(connection=owner, chat_id=chat_id, model_options={})
+    await gateway.send(connection=owner, chat_id=chat_id, model_options={})
+    late = await asyncio.wait_for(gateway.bus.consume_inbound(), 3)
     await gateway.channel._dispatch_envelope(owner, "test-client", {"type": "discard_temporary_chat", "chat_id": chat_id})
     with pytest.raises(RuntimeError, match="required session is not active"):
         await loop._process_message(late)

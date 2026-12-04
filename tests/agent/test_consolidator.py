@@ -785,6 +785,32 @@ class TestCompactIdleSession:
         assert reloaded.get_history() == []
 
     @pytest.mark.asyncio
+    async def test_legacy_user_chat_stays_started_after_contribution(
+        self, real_consolidator, mock_provider, runtime
+    ):
+        mock_provider.chat_stream_with_retry.return_value = MagicMock(
+            content="Legacy summary.", finish_reason="stop"
+        )
+        sessions = real_consolidator.sessions
+        session = sessions.get_or_create("cli:legacy-memory-user")
+        session.add_message("user", "real chat")
+        session.add_message("assistant", "reply")
+        sessions.save(session)
+
+        await real_consolidator.compact_idle_session(
+            "cli:legacy-memory-user",
+            runtime=runtime,
+        )
+
+        sessions.invalidate("cli:legacy-memory-user")
+        reloaded = sessions.get_or_create("cli:legacy-memory-user")
+        settings = parse_session_memory_settings(reloaded.metadata)
+        assert settings.started is True
+        assert settings.contributed is True
+        with pytest.raises(ValueError, match="use_memory is locked"):
+            settings.with_preferences({"use_memory": False})
+
+    @pytest.mark.asyncio
     async def test_idle_compaction_with_no_new_messages_is_noop(
         self, real_consolidator, mock_provider, store, runtime
     ):

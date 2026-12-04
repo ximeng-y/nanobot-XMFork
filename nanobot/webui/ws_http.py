@@ -1375,8 +1375,16 @@ class GatewayHTTPHandler:
             SESSION_MEMORY_METADATA_KEY not in metadata
             and not metadata.get("_last_summary")
         ):
-            messages = self._read_session_messages(decoded_key) or []
-            has_user_activity = has_user_chat_activity(messages)
+            raw_events = data.get("events")
+            display_events = (
+                cast(list[object], raw_events)
+                if isinstance(raw_events, list)
+                else []
+            )
+            has_user_activity = has_user_chat_activity(display_events)
+            if not has_user_activity:
+                messages = self._read_session_messages(decoded_key) or []
+                has_user_activity = has_user_chat_activity(messages)
         data["session_memory"] = project_session_memory(
             metadata,
             has_user_activity=has_user_activity,
@@ -1507,11 +1515,7 @@ class GatewayHTTPHandler:
             SESSION_MEMORY_METADATA_KEY not in metadata
             and not metadata.get("_last_summary")
         ):
-            has_user_activity = has_user_chat_activity([
-                cast(Mapping[str, object], message)
-                for message in session.messages
-                if isinstance(message, Mapping)
-            ])
+            has_user_activity = has_user_chat_activity(session.messages)
 
         def change(current: dict[str, Any]):
             return update_session_memory(

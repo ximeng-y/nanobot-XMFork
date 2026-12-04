@@ -84,8 +84,10 @@ async def test_attach_fields_infers_legacy_activity_and_summary_locks(tmp_path) 
         "contributed": False,
     }
 
-    session.metadata["_last_summary"] = {"text": "legacy checkpoint"}
-    sessions.save(session)
+    await sessions.state.update_metadata(
+        "websocket:legacy",
+        {"_last_summary": {"text": "legacy checkpoint"}},
+    )
     fields = await projection.attach_fields("websocket:legacy")
     assert fields["session_memory"] == {
         "use_memory": True,

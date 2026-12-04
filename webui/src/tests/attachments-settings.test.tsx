@@ -35,6 +35,13 @@ function attachmentPayload(overrides: Partial<ManagedAttachmentsPayload> = {}): 
       auto_cleanup: false,
       orphan_days: 30,
     },
+    uploads: {
+      max_count: 4,
+      max_file_bytes: 6 * 1024 ** 2,
+      max_total_bytes: 24 * 1024 ** 2,
+      max_video_count: 1,
+      max_video_bytes: 20 * 1024 ** 2,
+    },
     ...overrides,
   };
 }
@@ -188,6 +195,59 @@ describe("attachment management settings", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
 
     expect(await screen.findByText("Attachment settings saved.")).toBeVisible();
+    expect(requestMutation).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves per-message upload limits and reports the restart requirement", async () => {
+    const user = userEvent.setup();
+    installFetch([attachmentPayload()]);
+    const updated = attachmentPayload({
+      uploads: {
+        max_count: 8,
+        max_file_bytes: 12 * 1024 ** 2,
+        max_total_bytes: 36 * 1024 ** 2,
+        max_video_count: 2,
+        max_video_bytes: 40 * 1024 ** 2,
+      },
+    });
+    const requestMutation = vi.fn(async (action: string, values: Record<string, unknown>) => {
+      expect(action).toBe("attachments.uploads.update");
+      expect(values).toEqual({
+        max_count: 8,
+        max_file_bytes: 12 * 1024 ** 2,
+        max_total_bytes: 36 * 1024 ** 2,
+        max_video_count: 2,
+        max_video_bytes: 40 * 1024 ** 2,
+      });
+      return { ...updated, requires_restart: true };
+    });
+
+    render(
+      <AttachmentsSettings
+        token="tok"
+        transport={{ requestMutation } as unknown as WebUIMutationTransport}
+      />,
+    );
+
+    const count = await screen.findByRole("spinbutton", { name: "Attachments per message" });
+    await user.clear(count);
+    await user.type(count, "8");
+    const videoCount = screen.getByRole("spinbutton", { name: "Videos per message" });
+    await user.clear(videoCount);
+    await user.type(videoCount, "2");
+    const fileSize = screen.getByRole("spinbutton", { name: "File size limit" });
+    await user.clear(fileSize);
+    await user.type(fileSize, "12");
+    const totalSize = screen.getByRole("spinbutton", { name: "Total upload limit" });
+    await user.clear(totalSize);
+    await user.type(totalSize, "36");
+    const videoSize = screen.getByRole("spinbutton", { name: "Video size limit" });
+    await user.clear(videoSize);
+    await user.type(videoSize, "40");
+    await user.click(screen.getByRole("button", { name: "Save Per-message upload limits" }));
+
+    expect(await screen.findByText("Upload limits saved. Restart the gateway to apply them.")).toBeVisible();
+    expect(screen.getByText("Restart the gateway to apply the new upload limits.")).toBeVisible();
     expect(requestMutation).toHaveBeenCalledTimes(1);
   });
 

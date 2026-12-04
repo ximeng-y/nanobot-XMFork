@@ -64,6 +64,7 @@ import {
   updateModelConfiguration,
   updateMcpServerTools,
   updateManagedAttachmentSettings,
+  updateUploadSettings,
   updateNetworkSafetySettings,
   updateProviderSettings,
   updateSkillEnabled,
@@ -812,6 +813,25 @@ describe("webui API helpers", () => {
     expect(requestMutation).toHaveBeenLastCalledWith(
       "attachments.settings.update",
       { max_bytes: 1_073_741_824, auto_cleanup: true, orphan_days: 14 },
+      20_000,
+    );
+
+    await updateUploadSettings(mutationTransport, {
+      max_count: 8,
+      max_file_bytes: 12 * 1024 ** 2,
+      max_total_bytes: 36 * 1024 ** 2,
+      max_video_count: 2,
+      max_video_bytes: 40 * 1024 ** 2,
+    });
+    expect(requestMutation).toHaveBeenLastCalledWith(
+      "attachments.uploads.update",
+      {
+        max_count: 8,
+        max_file_bytes: 12 * 1024 ** 2,
+        max_total_bytes: 36 * 1024 ** 2,
+        max_video_count: 2,
+        max_video_bytes: 40 * 1024 ** 2,
+      },
       20_000,
     );
   });

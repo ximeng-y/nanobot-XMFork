@@ -3,7 +3,7 @@ from __future__ import annotations
 import mimetypes
 import os
 import stat
-from typing import Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from nanobot.channels.websocket.attachment_policy import (
     AttachmentIngressLimits,
@@ -11,6 +11,9 @@ from nanobot.channels.websocket.attachment_policy import (
 )
 from nanobot.security.workspace_access import WorkspaceScope
 from nanobot.webui.file_preview import WebUIFilePreviewError, resolve_file_path
+
+if TYPE_CHECKING:
+    from nanobot.config.schema import Config
 
 
 class LocalAttachment(TypedDict):
@@ -56,3 +59,26 @@ def inspect_local_attachment(
         raise WebUIFilePreviewError(400, str(exc)) from exc
     kind = "video" if mime.startswith("video/") else "image" if mime.startswith("image/") else "file"
     return {"path": str(resolved), "name": resolved.name, "size": info.st_size, "mime": mime, "kind": kind}
+
+
+def upload_limits_payload(config: Config) -> dict[str, int]:
+    """Return the effective WebSocket upload limits in snake-case form."""
+    from nanobot.channels.websocket.runtime import UploadConfig
+
+    section = getattr(config.channels, "websocket", None)
+    raw = section.get("uploads") if isinstance(section, dict) else None
+    return UploadConfig.model_validate(raw or {}).model_dump()
+
+
+def update_upload_limits(config: Config, values: dict[str, Any]) -> dict[str, int]:
+    """Persist partial WebSocket upload limits while keeping unspecified fields."""
+    from nanobot.channels.websocket.runtime import UploadConfig
+
+    section = getattr(config.channels, "websocket", None)
+    section = dict(section) if isinstance(section, dict) else {}
+    raw = section.get("uploads")
+    existing = UploadConfig.model_validate(raw or {}).model_dump()
+    parsed = UploadConfig.model_validate({**existing, **values})
+    section["uploads"] = parsed.model_dump(by_alias=True)
+    config.channels.websocket = section
+    return parsed.model_dump()

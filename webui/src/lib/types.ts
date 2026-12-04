@@ -481,10 +481,24 @@ export interface ManagedAttachmentSettings {
   orphan_days: number;
 }
 
+export interface ManagedUploadSettings {
+  max_count: number;
+  max_file_bytes: number;
+  max_total_bytes: number;
+  max_video_count: number;
+  max_video_bytes: number;
+}
+
 export interface ManagedAttachmentsPayload {
   items: ManagedAttachment[];
   usage: ManagedAttachmentsUsage;
   settings: ManagedAttachmentSettings;
+  uploads: ManagedUploadSettings;
+  requires_restart?: boolean;
+}
+
+export interface ManagedAttachmentsUpdateResult extends ManagedAttachmentsPayload {
+  requires_restart: boolean;
 }
 
 export interface AttachmentDeleteFailure {

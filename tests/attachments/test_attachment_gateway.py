@@ -782,6 +782,71 @@ async def test_attachment_mutations_use_contract_and_reject_unknown_ids(
         assert not path.exists()
 
 
+async def test_attachment_upload_limits_can_be_read_and_updated(
+    attachment_gateway,
+) -> None:
+    channel, http_url, ws_url = attachment_gateway
+    defaults = {
+        "max_count": 4,
+        "max_file_bytes": 6 * 1024 * 1024,
+        "max_total_bytes": 24 * 1024 * 1024,
+        "max_video_count": 1,
+        "max_video_bytes": 20 * 1024 * 1024,
+        "max_pending": 128,
+        "max_pending_bytes": 128 * 1024 * 1024,
+    }
+
+    token = channel.gateway.tokens.issue_api_token(60)
+    async with aiohttp.ClientSession(trust_env=False) as http:
+        response = await http.get(
+            http_url + "/api/attachments/managed",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status == 200
+        payload = await response.json()
+    assert payload["uploads"] == defaults
+
+    ws_token = channel.gateway.tokens.issue_token(300, audience="webui")
+    async with connect(ws_url.replace("gateway-secret", ws_token)) as ws:
+        await _event(ws, "ready")
+        updated = await _mutation(
+            ws,
+            "uploads",
+            "attachments.uploads.update",
+            {"max_count": 7, "max_video_count": 2},
+        )
+        assert updated["ok"] is True
+        assert updated["result"]["requires_restart"] is True
+        assert updated["result"]["uploads"]["max_count"] == 7
+        assert updated["result"]["uploads"]["max_video_count"] == 2
+        assert updated["result"]["uploads"]["max_pending"] == defaults["max_pending"]
+
+        revised = await _mutation(
+            ws,
+            "uploads-revised",
+            "attachments.uploads.update",
+            {"max_count": 9},
+        )
+        assert revised["ok"] is True
+        assert revised["result"]["uploads"]["max_count"] == 9
+
+        invalid = await _mutation(
+            ws,
+            "uploads-invalid",
+            "attachments.uploads.update",
+            {"max_count": 0},
+        )
+        assert invalid["ok"] is False
+        assert invalid["error"]["status"] == 400
+
+    saved = load_config(channel.gateway.settings.config.path)
+    uploads = saved.channels.websocket["uploads"]
+    assert uploads["maxCount"] == 9
+    assert uploads["maxVideoCount"] == 2
+    assert uploads["maxPending"] == defaults["max_pending"]
+    assert uploads["maxPendingBytes"] == defaults["max_pending_bytes"]
+
+
 async def test_session_delete_reclaims_its_unshared_attachment(
     attachment_gateway,
 ) -> None:

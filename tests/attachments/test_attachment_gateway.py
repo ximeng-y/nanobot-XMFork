@@ -806,6 +806,19 @@ async def test_attachment_upload_limits_can_be_read_and_updated(
         payload = await response.json()
     assert payload["uploads"] == defaults
 
+    channel.gateway.settings.config.path.write_text(
+        json.dumps({
+            "channels": {
+                "websocket": {
+                    "path": "/ws/",
+                    "customRouting": "keep-me",
+                    "uploads": {"maxFileBytes": 3_000_000},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
     ws_token = channel.gateway.tokens.issue_token(300, audience="webui")
     async with connect(ws_url.replace("gateway-secret", ws_token)) as ws:
         await _event(ws, "ready")
@@ -840,11 +853,14 @@ async def test_attachment_upload_limits_can_be_read_and_updated(
         assert invalid["error"]["status"] == 400
 
     saved = load_config(channel.gateway.settings.config.path)
-    uploads = saved.channels.websocket["uploads"]
-    assert uploads["maxCount"] == 9
-    assert uploads["maxVideoCount"] == 2
-    assert uploads["maxPending"] == defaults["max_pending"]
-    assert uploads["maxPendingBytes"] == defaults["max_pending_bytes"]
+    websocket = saved.channels.websocket
+    assert websocket["path"] == "/ws/"
+    assert websocket["customRouting"] == "keep-me"
+    assert websocket["uploads"] == {
+        "maxFileBytes": 3_000_000,
+        "maxCount": 9,
+        "maxVideoCount": 2,
+    }
 
 
 async def test_session_delete_reclaims_its_unshared_attachment(

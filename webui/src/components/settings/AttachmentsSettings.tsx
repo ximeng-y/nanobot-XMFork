@@ -42,6 +42,8 @@ import {
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 const DEFAULT_ORPHAN_DAYS = 30;
+// String() may emit exponent notation for very small byte counts.
+const DECIMAL_LITERAL = /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i;
 
 type CapacityUnit = "MiB" | "GiB";
 
@@ -53,7 +55,7 @@ type CapacityParse =
 function parseCapacity(value: string, unit: CapacityUnit): CapacityParse {
   const trimmed = value.trim();
   if (!trimmed) return { kind: "unlimited" };
-  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return { kind: "invalid" };
+  if (!DECIMAL_LITERAL.test(trimmed)) return { kind: "invalid" };
   const numeric = Number(trimmed);
   const bytes = numeric * (unit === "GiB" ? GIB : MIB);
   if (!Number.isFinite(numeric) || numeric <= 0 || !Number.isSafeInteger(bytes)) {
@@ -77,7 +79,7 @@ function parsePositiveInteger(value: string): number | null {
 
 function parseMiB(value: string): number | null {
   const trimmed = value.trim();
-  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  if (!DECIMAL_LITERAL.test(trimmed)) return null;
   const numeric = Number(trimmed);
   const bytes = numeric * MIB;
   return Number.isFinite(numeric) && numeric > 0 && Number.isSafeInteger(bytes) ? bytes : null;

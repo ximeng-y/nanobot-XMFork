@@ -3,7 +3,7 @@ from __future__ import annotations
 import mimetypes
 import os
 import stat
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 from nanobot.channels.websocket.attachment_policy import (
     AttachmentIngressLimits,
@@ -61,20 +61,30 @@ def inspect_local_attachment(
     return {"path": str(resolved), "name": resolved.name, "size": info.st_size, "mime": mime, "kind": kind}
 
 
+def _websocket_section(config: Config) -> dict[str, Any]:
+    """Return a mutable copy of the stored WebSocket channel settings."""
+    current = getattr(config.channels, "websocket", None)
+    if not isinstance(current, dict):
+        return {}
+    return dict(cast("dict[str, Any]", current))
+
+
 def upload_limits_payload(config: Config) -> dict[str, int]:
     """Return the effective WebSocket upload limits in snake-case form."""
-    from nanobot.channels.websocket.runtime import WebSocketConfig
+    from nanobot.channels.websocket.runtime import UploadConfig
 
-    current: Any = getattr(config.channels, "websocket", None) or {}
-    return WebSocketConfig.model_validate(current).uploads.model_dump()
+    raw = _websocket_section(config).get("uploads")
+    return UploadConfig.model_validate(raw or {}).model_dump()
 
 
 def update_upload_limits(config: Config, values: dict[str, Any]) -> dict[str, int]:
-    """Persist partial WebSocket upload limits while keeping unspecified fields."""
-    from nanobot.channels.websocket.runtime import UploadConfig, WebSocketConfig
+    """Persist partial WebSocket upload limits without rewriting other settings."""
+    from nanobot.channels.websocket.runtime import UploadConfig
 
-    current: Any = getattr(config.channels, "websocket", None) or {}
-    model = WebSocketConfig.model_validate(current)
-    model.uploads = UploadConfig.model_validate({**model.uploads.model_dump(), **values})
-    setattr(config.channels, "websocket", model.model_dump(by_alias=True, exclude_none=True))
-    return model.uploads.model_dump()
+    section = _websocket_section(config)
+    raw = section.get("uploads")
+    stored = UploadConfig.model_validate(raw or {}).model_dump(exclude_unset=True)
+    parsed = UploadConfig.model_validate({**stored, **values})
+    section["uploads"] = parsed.model_dump(by_alias=True, exclude_unset=True)
+    setattr(config.channels, "websocket", section)
+    return parsed.model_dump()

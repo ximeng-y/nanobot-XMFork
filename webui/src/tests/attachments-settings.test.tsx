@@ -286,6 +286,41 @@ describe("attachment management settings", () => {
     expect(requestMutation).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a one-byte upload limit editable", async () => {
+    const user = userEvent.setup();
+    const original = attachmentPayload({
+      uploads: {
+        max_count: 4,
+        max_file_bytes: 1,
+        max_total_bytes: 24 * 1024 ** 2,
+        max_video_count: 1,
+        max_video_bytes: 20 * 1024 ** 2,
+      },
+    });
+    installFetch([original]);
+    const updatePayload = { ...original.uploads, max_count: 7 };
+    const requestMutation = vi.fn(async (action: string, values: Record<string, unknown>) => {
+      expect(action).toBe("attachments.uploads.update");
+      expect(values).toEqual(updatePayload);
+      return { ...attachmentPayload({ uploads: updatePayload }), requires_restart: true };
+    });
+
+    render(
+      <AttachmentsSettings
+        token="tok"
+        transport={{ requestMutation } as unknown as WebUIMutationTransport}
+      />,
+    );
+
+    const count = await screen.findByRole("spinbutton", { name: "Attachments per message" });
+    await user.clear(count);
+    await user.type(count, "7");
+    await user.click(screen.getByRole("button", { name: "Save Per-message upload limits" }));
+
+    expect(await screen.findByText("Upload limits saved. Restart the gateway to apply them.")).toBeVisible();
+    expect(requestMutation).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps an unsaved upload draft when saving the storage policy", async () => {
     const user = userEvent.setup();
     installFetch([attachmentPayload()]);

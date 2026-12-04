@@ -35,11 +35,11 @@ from nanobot.security.workspace_access import WorkspaceScope, WorkspaceScopeErro
 from nanobot.session.display_history import HistoryReader
 from nanobot.session.manager import SessionManager
 from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY, parse_preference_updates
-from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.session.session_handles import (
     SessionHandle,
     SessionHandleResolver,
 )
+from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.webui.automation_routes import WebUIAutomationRoutes
 from nanobot.webui.file_preview import (
     WebUIFilePreviewError,

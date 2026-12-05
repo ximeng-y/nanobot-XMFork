@@ -2271,6 +2271,16 @@
         "tooManyMentions": "A message can mention up to {{max}} chats"
       },
       "attachImage": "Attach files",
+      "memory": {
+        "open": "Memory settings",
+        "title": "Memory",
+        "use": "Use memory",
+        "contribute": "Allow memory generation",
+        "useLocked": "Locked after the first message is sent.",
+        "useSending": "Waiting for the first message to be accepted.",
+        "contributeLocked": "Locked after this conversation first contributes to memory.",
+        "saveFailed": "Could not save memory settings. Refresh and try again."
+      },
       "imageMode": {
         "label": "Image Generation",
         "toggle": "Image mode",

@@ -56,6 +56,7 @@ from nanobot.bus.outbound_events import (
     StreamEndEvent,
 )
 from nanobot.bus.queue import MessageBus
+from nanobot.bus.runtime_events import SessionMemoryContributed
 from nanobot.command import CommandContext, CommandRouter
 from nanobot.command.builtin import register_core_commands
 from nanobot.command.router import CommandExpansion, command_text
@@ -428,6 +429,7 @@ class AgentLoop:
             resolve_prompt_context=PersistedPromptContextResolver(
                 workspace_scopes=self.workspace_scopes,
             ),
+            on_memory_contributed=self._publish_session_memory_contributed,
         )
         self.subagents = SubagentManager(
             workspace=workspace,
@@ -797,6 +799,7 @@ class AgentLoop:
         channel: str | None = None,
         session_summary: SessionSummary | None = None,
         workspace: Path | None = None,
+        include_memory: bool = True,
     ) -> list[dict[str, Any]]:
         return self.context.build_messages(
             history=history,
@@ -804,8 +807,12 @@ class AgentLoop:
             channel=channel,
             session_summary=session_summary,
             workspace=workspace,
+            include_memory=include_memory,
             has_cron=self.tools.has("cron"),
         )
+
+    def _publish_session_memory_contributed(self, session_key: str) -> None:
+        self.bus.publish_nowait(SessionMemoryContributed(session_key=session_key))
 
     def register_runtime_context_provider(
         self,
@@ -959,7 +966,7 @@ class AgentLoop:
         return await self._resolve_runtime_context_for_request(
             ctx.request_context,
             ctx.tools if ctx.tools is not None else self.tools,
-            include_memory=ctx.session.policy.include_memory,
+            include_memory=ctx.session.effective_include_memory,
         )
 
     async def _resolve_runtime_context_for_request(
@@ -1226,7 +1233,7 @@ class AgentLoop:
             blocks = await self._resolve_runtime_context_for_request(
                 pending_request,
                 tools,
-                include_memory=session is None or session.policy.include_memory,
+                include_memory=session is None or session.effective_include_memory,
             )
             row["content"], runtime_marker = append_runtime_context(user_content, blocks)
             if runtime_marker is not None:
@@ -1308,7 +1315,7 @@ class AgentLoop:
             message_metadata=_prompt_scope_metadata(request_metadata),
             session_metadata=_prompt_scope_metadata(session.metadata) if session is not None else None,
         )
-        include_memory = session is None or session.policy.include_memory
+        include_memory = session is None or session.effective_include_memory
         effective_tools = tools if tools is not None else self.tools
         has_cron = effective_tools.has("cron")
         transcript_builder = partial(
@@ -1431,6 +1438,11 @@ class AgentLoop:
                     session_key=consolidation_session_key,
                     tools=effective_tools.get_definitions(),
                     persist=session is not None and not ephemeral,
+                    session_generation=(
+                        session.generation
+                        if session is not None and not ephemeral
+                        else None
+                    ),
                     source_ids_resolver=(
                         session.conversation.source_ids_for_messages
                         if session is not None and session.conversation is not None
@@ -1443,6 +1455,11 @@ class AgentLoop:
                     session_key=consolidation_session_key,
                     tools=effective_tools.get_definitions(),
                     persist=session is not None and not ephemeral,
+                    session_generation=(
+                        session.generation
+                        if session is not None and not ephemeral
+                        else None
+                    ),
                     source_ids_resolver=(
                         session.conversation.source_ids_for_messages
                         if session is not None and session.conversation is not None
@@ -2399,7 +2416,7 @@ class AgentLoop:
                 self.context.build_current_message, ctx.msg.content,
                 media=ctx.msg.media if ctx.kind is TurnKind.USER else None,
                 runtime_context_blocks=ctx.runtime_context_blocks,
-                include_memory=session.policy.include_memory,
+                include_memory=session.effective_include_memory,
                 has_cron=(ctx.tools if ctx.tools is not None else self.tools).has("cron"),
             )
             task_id = ctx.msg.metadata.get("subagent_task_id") if is_subagent else None

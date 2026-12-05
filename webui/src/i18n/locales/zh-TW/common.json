@@ -2089,6 +2089,16 @@
         "tooManyMentions": "每則訊息最多提及 {{max}} 個對話"
       },
       "attachImage": "附加檔案",
+      "memory": {
+        "open": "記憶設定",
+        "title": "記憶",
+        "use": "使用記憶",
+        "contribute": "允許產生記憶",
+        "useLocked": "傳送第一則訊息後將鎖定。",
+        "useSending": "第一則訊息被接受前暫時無法變更。",
+        "contributeLocked": "此對話首次寫入記憶後將鎖定。",
+        "saveFailed": "無法儲存記憶設定，請重新整理後再試。"
+      },
       "imageMode": {
         "label": "圖片生成",
         "toggle": "圖片模式",

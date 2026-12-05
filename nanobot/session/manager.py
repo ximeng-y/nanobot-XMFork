@@ -21,6 +21,10 @@ from nanobot.session.display_history import HistoryFact, HistoryReader
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META, is_hidden_history_message
 from nanobot.session.image_attachments import replay_user_image_blocks
 from nanobot.session.location import SessionLocation
+from nanobot.session.memory_settings import (
+    SessionMemorySettings,
+    parse_session_memory_settings,
+)
 from nanobot.session.message_content import message_text, text_history_blocks
 from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT, is_summary_checkpoint
 from nanobot.session.types import PARENT_SESSION_KEY, SESSION_TYPE_KEY, SessionTypes
@@ -154,6 +158,15 @@ class Session:
     @last_archived.setter
     def last_archived(self, value: int) -> None:
         self.last_consolidated = value
+
+    @property
+    def memory_settings(self) -> SessionMemorySettings:
+        return parse_session_memory_settings(self.metadata)
+
+    @property
+    def effective_include_memory(self) -> bool:
+        """Combine runtime privacy with the durable per-session read preference."""
+        return self.policy.include_memory and self.memory_settings.use_memory
 
     def project_conversation(self) -> None:
         if self.conversation is None:

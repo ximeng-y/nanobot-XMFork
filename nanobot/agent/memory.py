@@ -13,7 +13,7 @@ import weakref
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, cast
 from uuid import uuid4
 
 from loguru import logger
@@ -26,7 +26,13 @@ from nanobot.providers.base import LLMResponse, ProviderConversationState
 from nanobot.providers.conversation_state import ProviderConversationStateController
 from nanobot.runtime_context import public_history_messages
 from nanobot.session.manager import Session, SessionManager
+from nanobot.session.memory_settings import (
+    SESSION_MEMORY_METADATA_KEY,
+    has_user_chat_activity,
+    read_session_memory_settings,
+)
 from nanobot.session.message_content import history_message_text
+from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.session.summary import is_summary_checkpoint, session_summary_from_metadata
 from nanobot.utils.gitstore import MEMORY_CONTENT_PATHS, MEMORY_WIKI_PATH, GitStore
 from nanobot.utils.helpers import (
@@ -775,6 +781,9 @@ _ARCHIVE_TOOL_RESULT = (
     "return the requested compact checkpoint now; do not call another tool."
 )
 
+MemoryWrite = Callable[[], object]
+MemoryPublish = Callable[[MemoryWrite], Awaitable[bool]]
+
 
 class MemoryArchiver:
     """Generate transcript checkpoints and optionally journal their source.
@@ -796,7 +805,21 @@ class MemoryArchiver:
         self._get_tool_definitions = get_tool_definitions
         self._resolve_prompt_context = resolve_prompt_context
 
-    def _raw_checkpoint(
+    @staticmethod
+    async def _publish_write(
+        *,
+        persist: bool,
+        publish: MemoryPublish | None,
+        write: MemoryWrite,
+    ) -> bool:
+        if not persist:
+            return False
+        if publish is None:
+            write()
+            return True
+        return await publish(write)
+
+    async def _raw_checkpoint(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -804,6 +827,7 @@ class MemoryArchiver:
         previous_summary: str | None,
         max_tokens: int,
         persist: bool = True,
+        publish: MemoryPublish | None = None,
         journal_messages: list[dict[str, Any]] | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
@@ -812,11 +836,15 @@ class MemoryArchiver:
         if persist:
             journal = messages if journal_messages is None else journal_messages
             if journal:
-                self.store.raw_archive(
-                    journal,
-                    session_key=session_key,
-                    source_node_ids=source_node_ids,
-                    source_record_ids=source_record_ids,
+                await self._publish_write(
+                    persist=True,
+                    publish=publish,
+                    write=lambda: self.store.raw_archive(
+                        journal,
+                        session_key=session_key,
+                        source_node_ids=source_node_ids,
+                        source_record_ids=source_record_ids,
+                    ),
                 )
         return self._combine_raw_checkpoint(
             raw,
@@ -869,6 +897,7 @@ class MemoryArchiver:
         fallback_max_tokens: int | None = None,
         provider_state: ProviderConversationState | None = None,
         persist: bool = True,
+        publish: MemoryPublish | None = None,
         raw_journal_messages: list[dict[str, Any]] | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
@@ -877,8 +906,8 @@ class MemoryArchiver:
         if not source_messages:
             return None
 
-        def raw_fallback() -> str:
-            return self._raw_checkpoint(
+        async def raw_fallback() -> str:
+            return await self._raw_checkpoint(
                 source_messages,
                 session_key=session_key,
                 previous_summary=previous_summary,
@@ -888,6 +917,7 @@ class MemoryArchiver:
                     else runtime.generation.max_tokens
                 ),
                 persist=persist,
+                publish=publish,
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
@@ -923,7 +953,7 @@ class MemoryArchiver:
                 context_window_tokens=runtime.context_window_tokens,
             )
             if provider_context is None or provider_context.conversation_state is None:
-                return raw_fallback()
+                return await raw_fallback()
             call_tools = []
         else:
             request_messages = [
@@ -946,7 +976,7 @@ class MemoryArchiver:
                     input_token_budget,
                     source,
                 )
-                return raw_fallback()
+                return await raw_fallback()
 
         response: LLMResponse | None = None
         for attempt in range(2):
@@ -967,7 +997,7 @@ class MemoryArchiver:
                     "Memory archive {} failed; using raw checkpoint",
                     phase,
                 )
-                return raw_fallback()
+                return await raw_fallback()
             if response.should_execute_tools is not True or attempt == 1:
                 break
 
@@ -1012,33 +1042,37 @@ class MemoryArchiver:
                     context_window_tokens=runtime.context_window_tokens,
                 )
                 if provider_context is None or provider_context.conversation_state is None:
-                    return raw_fallback()
+                    return await raw_fallback()
         assert response is not None
         if response.finish_reason in {"error", "length"}:
             logger.warning(
                 "Memory archive provider did not complete ({}); using raw checkpoint",
                 response.finish_reason,
             )
-            return raw_fallback()
+            return await raw_fallback()
         if response.has_tool_calls is True:
             logger.warning("Memory archive provider returned tool calls; using raw checkpoint")
-            return raw_fallback()
+            return await raw_fallback()
         summary = response.content
         if not summary or not summary.strip():
             logger.warning("Memory archive provider returned no summary; using raw checkpoint")
-            return raw_fallback()
+            return await raw_fallback()
         summary = self.store._normalize_history_entry(summary)
         if not summary:
             logger.warning(
                 "Memory archive provider summary was not safe to replay; using raw checkpoint"
             )
-            return raw_fallback()
+            return await raw_fallback()
         if persist and summary != "(nothing)":
-            self.store.append_history(
-                summary,
-                session_key=session_key,
-                source_node_ids=source_node_ids,
-                source_record_ids=source_record_ids,
+            await self._publish_write(
+                persist=True,
+                publish=publish,
+                write=lambda: self.store.append_history(
+                    summary,
+                    session_key=session_key,
+                    source_node_ids=source_node_ids,
+                    source_record_ids=source_record_ids,
+                ),
             )
         return summary
 
@@ -1049,6 +1083,8 @@ class MemoryArchiver:
         archive_end: int,
         runtime: LLMRuntime,
         input_token_budget: int,
+        persist: bool = True,
+        publish: MemoryPublish | None = None,
     ) -> str | None:
         """Archive a captured session prefix without mutating the session."""
         source_node_ids: tuple[str, ...] = ()
@@ -1080,11 +1116,13 @@ class MemoryArchiver:
                 "Memory archive has no safe input budget for {}; raw-dumping",
                 session.key,
             )
-            return self._raw_checkpoint(
+            return await self._raw_checkpoint(
                 messages,
                 session_key=session.key,
                 previous_summary=previous_summary,
                 max_tokens=runtime.generation.max_tokens,
+                persist=persist,
+                publish=publish,
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
@@ -1104,11 +1142,13 @@ class MemoryArchiver:
                 "Memory archive cannot replay the full chunk for {}; raw-dumping",
                 session.key,
             )
-            return self._raw_checkpoint(
+            return await self._raw_checkpoint(
                 messages,
                 session_key=session.key,
                 previous_summary=previous_summary,
                 max_tokens=runtime.generation.max_tokens,
+                persist=persist,
+                publish=publish,
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
@@ -1123,6 +1163,7 @@ class MemoryArchiver:
             channel=channel,
             session_summary=session_summary,
             workspace=workspace,
+            include_memory=session.effective_include_memory,
         )
         tools = self._get_tool_definitions()
         return await self.archive(
@@ -1133,6 +1174,8 @@ class MemoryArchiver:
             request_tools=tools,
             previous_summary=previous_summary,
             input_token_budget=input_token_budget,
+            persist=persist,
+            publish=publish,
             raw_journal_messages=raw_journal_messages,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
@@ -1151,11 +1194,13 @@ class Consolidator:
         build_messages: Callable[..., list[dict[str, Any]]],
         get_tool_definitions: Callable[[], list[dict[str, Any]]],
         resolve_prompt_context: Callable[[Session], tuple[str | None, Path | None]] | None = None,
+        on_memory_contributed: Callable[[str], None] | None = None,
     ):
         self.store = store
         self.sessions = sessions
         self._build_messages = build_messages
         self._get_tool_definitions = get_tool_definitions
+        self._on_memory_contributed = on_memory_contributed
         self.archiver = MemoryArchiver(
             store=store,
             build_messages=build_messages,
@@ -1170,6 +1215,47 @@ class Consolidator:
         """Return the shared consolidation lock for one session."""
         return self._locks.setdefault(session_key, asyncio.Lock())
 
+    def _publish_for_generation(
+        self,
+        session_key: str,
+        expected_generation: str,
+        *,
+        has_user_activity: bool,
+    ) -> MemoryPublish:
+        async def publish(write: MemoryWrite) -> bool:
+            def change(metadata: dict[str, Any]) -> bool:
+                settings = read_session_memory_settings(
+                    metadata,
+                    has_user_activity=has_user_activity,
+                )
+                if not settings.generate_memory:
+                    return False
+                write()
+                newly_contributed = not settings.contributed
+                metadata[SESSION_MEMORY_METADATA_KEY] = (
+                    settings.mark_contributed().metadata_value()
+                )
+                return newly_contributed
+
+            try:
+                newly_contributed, _ = await self.sessions.state.mutate_metadata(
+                    session_key,
+                    change,
+                    expected_generation=expected_generation,
+                )
+            except SessionConflictError:
+                logger.info(
+                    "Skipping stale memory contribution for {} generation {}",
+                    session_key,
+                    expected_generation,
+                )
+                return False
+            if newly_contributed and self._on_memory_contributed is not None:
+                self._on_memory_contributed(session_key)
+            return newly_contributed
+
+        return publish
+
     async def summarize_transcript(
         self,
         accepted_messages: list[dict[str, Any]],
@@ -1180,6 +1266,7 @@ class Consolidator:
         tools: list[dict[str, Any]],
         provider_state: ProviderConversationState | None = None,
         persist: bool = True,
+        session_generation: str | None = None,
         source_ids_resolver: Callable[
             [list[dict[str, Any]]],
             tuple[tuple[str, ...], tuple[str, ...]],
@@ -1205,6 +1292,15 @@ class Consolidator:
             max_output_tokens,
             max(1, (input_token_budget - self._SAFETY_BUFFER) // 2),
         )
+        publish = (
+            self._publish_for_generation(
+                session_key,
+                session_generation,
+                has_user_activity=has_user_chat_activity(source_messages),
+            )
+            if persist and session_generation is not None
+            else None
+        )
 
         summary = await self.archiver.archive(
             source_messages,
@@ -1217,6 +1313,7 @@ class Consolidator:
             fallback_max_tokens=max(1, checkpoint_tokens),
             provider_state=provider_state,
             persist=persist,
+            publish=publish,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
         )
@@ -1234,6 +1331,7 @@ class Consolidator:
         session_key: str,
         tools: list[dict[str, Any]],
         persist: bool = True,
+        session_generation: str | None = None,
         source_ids_resolver: Callable[
             [list[dict[str, Any]]],
             tuple[tuple[str, ...], tuple[str, ...]],
@@ -1248,6 +1346,7 @@ class Consolidator:
             tools=tools,
             provider_state=state,
             persist=persist,
+            session_generation=session_generation,
             source_ids_resolver=source_ids_resolver,
         )
 
@@ -1269,6 +1368,7 @@ class Consolidator:
             current_message="[token-probe]",
             channel=channel,
             session_summary=summary,
+            include_memory=session.effective_include_memory,
         )
         return estimate_prompt_tokens_chain(
             runtime.provider,
@@ -1290,13 +1390,28 @@ class Consolidator:
         *,
         archive_end: int,
         runtime: LLMRuntime,
+        snapshot: bool = False,
     ) -> str | None:
         """Archive one captured session range through the shared Memory path."""
+        persist = session.policy.persist and (
+            session.memory_settings.generate_memory if snapshot else True
+        )
+        publish = (
+            self._publish_for_generation(
+                session.key,
+                session.generation,
+                has_user_activity=has_user_chat_activity(session.messages),
+            )
+            if not snapshot and persist and session.persisted
+            else None
+        )
         return await self.archiver.archive_session(
             session,
             archive_end=archive_end,
             runtime=runtime,
             input_token_budget=self._input_token_budget(runtime),
+            persist=persist,
+            publish=publish,
         )
 
     async def compact_idle_session(

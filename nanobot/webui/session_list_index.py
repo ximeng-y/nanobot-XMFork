@@ -8,6 +8,7 @@ from nanobot.security.workspace_access import WORKSPACE_SCOPE_METADATA_KEY
 from nanobot.session.manager import SessionManager
 from nanobot.session.model_selection import SessionModelPreset
 from nanobot.session.recovery import recovery_state_from_metadata
+from nanobot.webui.session_memory import project_session_memory
 
 _WORKSPACE_SCOPE_PRESENT_FIELD = "_workspace_scope_present"
 _WORKSPACE_SCOPE_VALUE_FIELD = "_workspace_scope_value"
@@ -38,6 +39,10 @@ def list_webui_sessions(
             "title": row["title"], "preview": row["preview"] or row["history_preview"],
             "model_preset": selection.base_preset,
             "model_options": selection.overrides.to_dict(),
+            "session_memory": project_session_memory(
+                metadata,
+                has_user_activity=bool(row.get("history_updated_at_ms")),
+            ),
             "recovery_state": recovery_state_from_metadata(metadata),
             **_indexed_workspace_scope_fields(metadata), "path": row["path"],
         })

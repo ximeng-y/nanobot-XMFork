@@ -2091,6 +2091,16 @@
         "tooManyMentions": "Uma mensagem pode mencionar até {{max}} conversas"
       },
       "attachImage": "Anexar imagem",
+      "memory": {
+        "open": "Configurações de memória",
+        "title": "Memória",
+        "use": "Usar memória",
+        "contribute": "Permitir geração de memória",
+        "useLocked": "Bloqueado após o envio da primeira mensagem.",
+        "useSending": "Bloqueado até o primeiro envio ser aceito.",
+        "contributeLocked": "Bloqueado quando esta conversa contribui pela primeira vez para a memória.",
+        "saveFailed": "Não foi possível salvar as configurações de memória. Atualize e tente novamente."
+      },
       "imageMode": {
         "label": "Geração de imagens",
         "toggle": "Modo de imagem",

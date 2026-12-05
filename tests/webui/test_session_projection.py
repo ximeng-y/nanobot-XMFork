@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from nanobot.providers.base import LLMUsage
+from nanobot.session.manager import SessionManager
 from nanobot.session.model_selection import SESSION_MODEL_PRESET_METADATA_KEY
 from nanobot.session.recovery import RECOVERY_METADATA_KEY
 from nanobot.webui.session_projection import WebUISessionProjection
@@ -29,6 +30,12 @@ async def test_attach_fields_restore_session_runtime_metadata() -> None:
     assert await projection.attach_fields("websocket:chat-1") == {
         "model_preset": "Deep Research",
         "model_options": {"reasoning_effort": None, "codex_fast_mode": None},
+        "session_memory": {
+            "use_memory": True,
+            "generate_memory": True,
+            "started": False,
+            "contributed": False,
+        },
         "recovery_state": {
             "status": "recovered",
             "recovery_id": "recovery-1",
@@ -51,9 +58,44 @@ async def test_attach_fields_tolerate_missing_or_invalid_session_metadata() -> N
     assert await projection.attach_fields("websocket:invalid") == {
         "model_preset": None,
         "model_options": {"reasoning_effort": None, "codex_fast_mode": None},
+        "session_memory": {
+            "use_memory": True,
+            "generate_memory": True,
+            "started": False,
+            "contributed": False,
+        },
     }
     log.warning.assert_called_once()
     assert await WebUISessionProjection(None).attach_fields("websocket:missing") == {}
+
+
+async def test_attach_fields_infers_legacy_activity_and_summary_locks(tmp_path) -> None:
+    sessions = SessionManager(tmp_path)
+    session = sessions.get_or_create("websocket:legacy")
+    session.add_message("user", "hello")
+    sessions.save(session)
+    projection = WebUISessionProjection(sessions)
+
+    fields = await projection.attach_fields("websocket:legacy")
+    assert fields["session_memory"] == {
+        "use_memory": True,
+        "generate_memory": True,
+        "started": True,
+        "contributed": False,
+    }
+
+    await sessions.state.update_metadata(
+        "websocket:legacy",
+        {"_last_summary": {"text": "legacy checkpoint"}},
+    )
+    fields = await projection.attach_fields("websocket:legacy")
+    assert fields["session_memory"] == {
+        "use_memory": True,
+        "generate_memory": True,
+        "started": True,
+        "contributed": True,
+    }
+    await sessions.state.aclose()
 
 
 async def test_hydration_events_restore_goal_and_running_turn(

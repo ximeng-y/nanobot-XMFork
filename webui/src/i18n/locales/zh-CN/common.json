@@ -2271,6 +2271,16 @@
         "tooManyMentions": "每条消息最多提及 {{max}} 个会话"
       },
       "attachImage": "添加文件",
+      "memory": {
+        "open": "记忆设置",
+        "title": "记忆",
+        "use": "使用记忆",
+        "contribute": "允许生成记忆",
+        "useLocked": "发送首条消息后将锁定。",
+        "useSending": "首条消息被接受前暂时不可更改。",
+        "contributeLocked": "此会话首次写入记忆后将锁定。",
+        "saveFailed": "无法保存记忆设置，请刷新后重试。"
+      },
       "imageMode": {
         "label": "图片生成",
         "toggle": "图片模式",

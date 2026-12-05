@@ -1,0 +1,238 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from nanobot.agent.dream import run_dream
+from nanobot.agent.memory import MemoryStore
+from nanobot.agent.skill_metadata import BUILTIN_SKILLS_DIR
+from nanobot.bus.events import OutboundMessage
+
+
+def response(reason: str = "completed", content: str = "done") -> OutboundMessage:
+    return OutboundMessage(
+        channel="cli",
+        chat_id="dream",
+        content=content,
+        metadata={"_stop_reason": reason},
+    )
+
+
+def loop_for(store: MemoryStore, process):
+    return SimpleNamespace(
+        context=SimpleNamespace(memory=store),
+        sessions=SimpleNamespace(
+            state=SimpleNamespace(prune_dream_sessions=AsyncMock()),
+        ),
+        dream_runtime=MagicMock(return_value=None),
+        process_direct=process,
+    )
+
+
+def test_scoped_dream_prompts_use_layout_templates(tmp_path):
+    shared = tmp_path / "shared"
+    global_store = MemoryStore.for_bot_memory(shared)
+    bot_store = MemoryStore.for_bot_memory(shared / "bots" / "writer", local=True)
+
+    global_prompt = global_store.default_dream_prompt()
+    bot_prompt = bot_store.default_dream_prompt()
+
+    assert "SOUL.md" not in global_prompt
+    assert "SOUL.md" not in bot_prompt
+    assert "multiple Bots" in global_prompt
+    assert "cross-Bot" in global_prompt
+    assert "Do not read or modify global memory" in bot_prompt
+    assert str(global_store.memory_file.resolve()) in global_prompt
+    assert str(bot_store.persona_file.resolve()) in bot_prompt
+
+
+@pytest.mark.asyncio
+async def test_global_dream_tools_allow_only_global_memory_writes(tmp_path):
+    shared = tmp_path / "shared"
+    global_store = MemoryStore.for_bot_memory(shared)
+    other_bot = MemoryStore.for_bot_memory(shared / "bots" / "other", local=True)
+    global_store.memory_file.write_text("# Global memory\n", encoding="utf-8")
+    global_store.user_file.write_text("# Global user\n", encoding="utf-8")
+    (shared / "AGENTS.md").write_text("root persona\n", encoding="utf-8")
+    (shared / "skills" / "shared").mkdir(parents=True)
+    (shared / "skills" / "shared" / "SKILL.md").write_text(
+        "# Shared skill\n",
+        encoding="utf-8",
+    )
+    other_bot.memory_file.write_text("# Other Bot\n", encoding="utf-8")
+    other_bot.persona_file.write_text("other persona\n", encoding="utf-8")
+    tools = global_store.build_dream_tools()
+
+    assert "Global memory" in await tools.execute(
+        "read_file", {"path": ".agents/memory/MEMORY.md"},
+    )
+    assert "Shared skill" in await tools.execute(
+        "read_file", {"path": "skills/shared/SKILL.md"},
+    )
+    assert "Error" not in await tools.execute(
+        "read_file", {"path": str(BUILTIN_SKILLS_DIR / "skill-creator" / "SKILL.md")},
+    )
+    assert "Error" in await tools.execute("read_file", {"path": "AGENTS.md"})
+    assert "Error" in await tools.execute(
+        "read_file", {"path": str(other_bot.memory_file)},
+    )
+
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": ".agents/memory/MEMORY.md", "content": "# Updated global\n"},
+    )
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": ".agents/memory/USER.md", "content": "# Updated user\n"},
+    )
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": ".agents/memory/wiki/note.md", "content": "# Note\n"},
+    )
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": "skills/global/SKILL.md", "content": "# Global skill\n"},
+    )
+    assert global_store.memory_file.read_text(encoding="utf-8") == "# Updated global\n"
+    assert global_store.user_file.read_text(encoding="utf-8") == "# Updated user\n"
+    assert (shared / "skills" / "global" / "SKILL.md").read_text(encoding="utf-8") == "# Global skill\n"
+
+    root_persona = (shared / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Error" in await tools.execute(
+        "write_file", {"path": "AGENTS.md", "content": "changed\n"},
+    )
+    assert (shared / "AGENTS.md").read_text(encoding="utf-8") == root_persona
+    assert "Error" in await tools.execute(
+        "write_file", {"path": str(other_bot.memory_file), "content": "changed\n"},
+    )
+    assert other_bot.memory_file.read_text(encoding="utf-8") == "# Other Bot\n"
+
+
+@pytest.mark.asyncio
+async def test_bot_dream_tools_allow_only_own_memory_and_persona(tmp_path):
+    shared = tmp_path / "shared"
+    bot_store = MemoryStore.for_bot_memory(shared / "bots" / "writer", local=True)
+    global_store = MemoryStore.for_bot_memory(shared)
+    other_bot = MemoryStore.for_bot_memory(shared / "bots" / "other", local=True)
+    bot_store.memory_file.write_text("# Bot memory\n", encoding="utf-8")
+    bot_store.user_file.write_text("# Bot user\n", encoding="utf-8")
+    bot_store.persona_file.write_text("# Bot persona\n", encoding="utf-8")
+    bot_store.workspace.joinpath("skills", "writer").mkdir(parents=True)
+    bot_store.workspace.joinpath("skills", "writer", "SKILL.md").write_text(
+        "# Writer skill\n",
+        encoding="utf-8",
+    )
+    global_store.memory_file.write_text("# Global memory\n", encoding="utf-8")
+    other_bot.memory_file.write_text("# Other Bot\n", encoding="utf-8")
+    other_bot.persona_file.write_text("other persona\n", encoding="utf-8")
+    tools = bot_store.build_dream_tools()
+
+    assert "Bot memory" in await tools.execute(
+        "read_file", {"path": ".agents/memory/MEMORY.md"},
+    )
+    assert "Bot persona" in await tools.execute("read_file", {"path": "AGENTS.md"})
+    assert "Writer skill" in await tools.execute(
+        "read_file", {"path": "skills/writer/SKILL.md"},
+    )
+    assert "Error" in await tools.execute(
+        "read_file", {"path": str(global_store.memory_file)},
+    )
+    assert "Error" in await tools.execute(
+        "read_file", {"path": str(other_bot.persona_file)},
+    )
+
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": ".agents/memory/MEMORY.md", "content": "# Updated Bot memory\n"},
+    )
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": ".agents/memory/USER.md", "content": "# Updated Bot user\n"},
+    )
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": ".agents/memory/wiki/note.md", "content": "# Bot note\n"},
+    )
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": "skills/local/SKILL.md", "content": "# Local skill\n"},
+    )
+    assert "Successfully wrote" in await tools.execute(
+        "write_file", {"path": "AGENTS.md", "content": "# Updated Bot persona\n"},
+    )
+    assert bot_store.memory_file.read_text(encoding="utf-8") == "# Updated Bot memory\n"
+    assert bot_store.persona_file.read_text(encoding="utf-8") == "# Updated Bot persona\n"
+
+    assert "Error" in await tools.execute(
+        "write_file", {"path": str(global_store.memory_file), "content": "changed\n"},
+    )
+    assert "Error" in await tools.execute(
+        "write_file", {"path": str(other_bot.persona_file), "content": "changed\n"},
+    )
+    assert global_store.memory_file.read_text(encoding="utf-8") == "# Global memory\n"
+    assert other_bot.persona_file.read_text(encoding="utf-8") == "other persona\n"
+
+
+def test_scoped_dream_diff_uses_layout_tracking_paths(tmp_path):
+    shared = tmp_path / "shared"
+    global_store = MemoryStore.for_bot_memory(shared)
+    bot_store = MemoryStore.for_bot_memory(shared / "bots" / "writer", local=True)
+    global_store.memory_file.write_text("# Global\n", encoding="utf-8")
+    global_store.user_file.write_text("# User\n", encoding="utf-8")
+    bot_store.persona_file.write_text("# Persona\n", encoding="utf-8")
+    bot_store.memory_file.write_text("# Bot\n", encoding="utf-8")
+    bot_store.user_file.write_text("# Bot user\n", encoding="utf-8")
+    global_store.git.init()
+    global_store.git.auto_commit("initial global")
+    bot_store.git.init()
+    bot_store.git.auto_commit("initial bot")
+
+    (shared / "AGENTS.md").write_text("not global\n", encoding="utf-8")
+    global_store.memory_file.write_text("# Updated global\n", encoding="utf-8")
+    global_diff = global_store.dream_content_diff()
+    assert "AGENTS.md" not in global_diff
+    assert "MEMORY.md" in global_diff and "Updated global" in global_diff
+
+    bot_store.persona_file.write_text("# Updated persona\n", encoding="utf-8")
+    bot_store.memory_file.write_text("# Updated bot\n", encoding="utf-8")
+    bot_diff = bot_store.dream_content_diff()
+    assert "AGENTS.md" in bot_diff and "Updated persona" in bot_diff
+    assert ".agents/memory/MEMORY.md" in bot_diff and "Updated bot" in bot_diff
+
+
+@pytest.mark.asyncio
+async def test_run_dream_targets_store_and_skips_model_without_pending_work(tmp_path):
+    shared = tmp_path / "shared"
+    global_store = MemoryStore.for_bot_memory(shared)
+    bot_store = MemoryStore.for_bot_memory(shared / "bots" / "writer", local=True)
+    global_store.append_history("global pending record")
+    prompts: list[str] = []
+    session_keys: list[str] = []
+
+    async def process(prompt, **kwargs):
+        prompts.append(prompt)
+        session_keys.append(kwargs["session_key"])
+        return response()
+
+    loop = loop_for(global_store, process)
+
+    empty_result = await run_dream(
+        loop,
+        commit_prefix="dream: scoped",
+        store=bot_store,
+        session_key="dream:scoped-test",
+    )
+    assert empty_result.had_input is False
+    assert prompts == []
+    loop.dream_runtime.assert_not_called()
+    assert global_store.get_last_dream_cursor() == 0
+
+    bot_store.append_history("bot pending record")
+    result = await run_dream(
+        loop,
+        commit_prefix="dream: scoped",
+        store=bot_store,
+        session_key="dream:scoped-test",
+    )
+
+    assert result.error is None
+    assert result.had_input
+    assert len(prompts) == 1
+    assert str(bot_store.history_file.resolve()) in prompts[0]
+    assert session_keys == ["dream:scoped-test"]
+    assert bot_store.get_last_dream_cursor() == 1
+    assert global_store.get_last_dream_cursor() == 0
+    assert global_store.build_dream_prompt() is not None
+    loop.dream_runtime.assert_called_once()

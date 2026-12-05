@@ -29,7 +29,15 @@ from nanobot.runtime_context import public_history_messages
 from nanobot.session.manager import Session, SessionManager
 from nanobot.session.message_content import history_message_text
 from nanobot.session.summary import is_summary_checkpoint, session_summary_from_metadata
-from nanobot.utils.gitstore import MEMORY_CONTENT_PATHS, MEMORY_WIKI_PATH, GitStore
+from nanobot.utils.gitstore import (
+    GLOBAL_BOT_MEMORY_CONTENT_PATHS,
+    GLOBAL_BOT_MEMORY_WIKI_PATH,
+    LOCAL_BOT_MEMORY_CONTENT_PATHS,
+    LOCAL_BOT_MEMORY_WIKI_PATH,
+    MEMORY_CONTENT_PATHS,
+    MEMORY_WIKI_PATH,
+    GitStore,
+)
 from nanobot.utils.helpers import (
     atomic_write_lines,
     build_assistant_message,
@@ -64,6 +72,7 @@ class MemoryStore:
 
     def __init__(self, workspace: Path, max_history_entries: int = _DEFAULT_MAX_HISTORY):
         self.workspace = workspace
+        self.layout: Literal["legacy", "global", "bot"] = "legacy"
         self.max_history_entries = max_history_entries
         self.memory_dir = ensure_dir(workspace / "memory")
         self.memory_file = self.memory_dir / "MEMORY.md"
@@ -71,6 +80,7 @@ class MemoryStore:
         self.history_file = workspace / MEMORY_JOURNAL_PATH
         self.legacy_history_file = self.memory_dir / "HISTORY.md"
         self.soul_file = workspace / "SOUL.md"
+        self.persona_file: Path | None = None
         self.user_file = workspace / "USER.md"
         self._cursor_file = workspace / MEMORY_CURSOR_PATH
         self._dream_cursor_file = workspace / DREAM_CURSOR_PATH
@@ -92,7 +102,7 @@ class MemoryStore:
         store = cls.__new__(cls)
         store.workspace = workspace
         store.max_history_entries = cls._DEFAULT_MAX_HISTORY
-        store.layout: Literal["global", "bot"] = "bot" if local else "global"
+        store.layout = "bot" if local else "global"
         store.memory_dir = memory_dir
         store.memory_file = memory_dir / "MEMORY.md"
         store.wiki_dir = memory_dir / "wiki"
@@ -536,19 +546,55 @@ class MemoryStore:
 
     @property
     def dream_prompt_file(self) -> Path:
-        return workspace_prompt_file(self.workspace, "dream")
+        name = "dream" if self.layout == "legacy" else f"dream-{self.layout}"
+        return workspace_prompt_file(self.workspace, name)
 
     def has_dream_prompt_override(self) -> bool:
         return has_workspace_prompt_override(self.dream_prompt_file)
 
-    @staticmethod
-    def default_dream_prompt() -> str:
+    def default_dream_prompt(self: MemoryStore | None = None) -> str:
+        """Render the legacy or layout-specific built-in Dream prompt."""
         from nanobot.agent.skill_metadata import BUILTIN_SKILLS_DIR
 
+        layout: Literal["legacy", "global", "bot"] = (
+            self.layout if self is not None else "legacy"
+        )
+        template_name = {
+            "legacy": "agent/dream.md",
+            "global": "agent/dream_global.md",
+            "bot": "agent/dream_bot.md",
+        }[layout]
+        skill_creator_path = str(BUILTIN_SKILLS_DIR / "skill-creator" / "SKILL.md")
+        if layout == "legacy":
+            return render_template(
+                template_name,
+                strip=True,
+                skill_creator_path=skill_creator_path,
+            )
+        assert self is not None
+        memory_file_path = str(self.memory_file.resolve())
+        user_file_path = str(self.user_file.resolve())
+        wiki_dir_path = str(self.wiki_dir.resolve())
+        skills_dir_path = str((self.workspace / "skills").resolve())
+        if layout == "global":
+            return render_template(
+                template_name,
+                strip=True,
+                skill_creator_path=skill_creator_path,
+                memory_file_path=memory_file_path,
+                user_file_path=user_file_path,
+                wiki_dir_path=wiki_dir_path,
+                skills_dir_path=skills_dir_path,
+            )
         return render_template(
-            "agent/dream.md",
+            template_name,
             strip=True,
-            skill_creator_path=str(BUILTIN_SKILLS_DIR / "skill-creator" / "SKILL.md"),
+            skill_creator_path=skill_creator_path,
+            memory_file_path=memory_file_path,
+            user_file_path=user_file_path,
+            wiki_dir_path=wiki_dir_path,
+            skills_dir_path=skills_dir_path,
+            persona_file_path=str((self.workspace / "AGENTS.md").resolve()),
         )
 
     def _dream_template(self) -> str:
@@ -638,8 +684,19 @@ class MemoryStore:
         """
         if not self._git.is_initialized():
             return ""
+        paths: list[str]
+        directories: list[str]
+        if self.layout == "global":
+            paths = [str(path) for path in GLOBAL_BOT_MEMORY_CONTENT_PATHS]
+            directories = [str(GLOBAL_BOT_MEMORY_WIKI_PATH)]
+        elif self.layout == "bot":
+            paths = [str(path) for path in LOCAL_BOT_MEMORY_CONTENT_PATHS]
+            directories = [str(LOCAL_BOT_MEMORY_WIKI_PATH)]
+        else:
+            paths = [str(path) for path in MEMORY_CONTENT_PATHS]
+            directories = [str(MEMORY_WIKI_PATH)]
         return self._git.summarize_working_tree(
-            list(MEMORY_CONTENT_PATHS), directories=[MEMORY_WIKI_PATH],
+            paths, directories=directories,
         )
 
     def build_dream_tools(self) -> ToolRegistry:
@@ -657,12 +714,27 @@ class MemoryStore:
         skills_dir.mkdir(parents=True, exist_ok=True)
 
         extra_read = [BUILTIN_SKILLS_DIR] if BUILTIN_SKILLS_DIR.exists() else None
-        editable_files = [self.memory_file, self.soul_file, self.user_file]
+        scoped = self.layout != "legacy"
+        read_allowed_dir = self.memory_dir if scoped else workspace
+        extra_read_dirs = list(extra_read or ())
+        extra_read_files: list[Path] = []
+        editable_files = [self.memory_file, self.user_file]
+        persona_file: Path | None = (
+            workspace / "AGENTS.md" if self.layout == "bot" else None
+        )
+        if self.layout == "legacy":
+            editable_files.append(self.soul_file)
+        else:
+            extra_read_dirs.append(skills_dir)
+        if persona_file is not None:
+            extra_read_files.append(persona_file)
+            editable_files.append(persona_file)
 
         tools.register(ReadFileTool(
             workspace=workspace,
-            allowed_dir=workspace,
-            extra_read_allowed_dirs=extra_read,
+            allowed_dir=read_allowed_dir,
+            extra_read_allowed_dirs=extra_read_dirs or None,
+            extra_read_allowed_files=extra_read_files or None,
             file_states=file_states,
         ))
         tools.register(EditFileTool(

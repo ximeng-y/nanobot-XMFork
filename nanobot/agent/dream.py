@@ -23,12 +23,23 @@ class DreamResult:
     commit_sha: str | None = None
 
 
-async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
-    """Run one Dream over pending chat summaries and imported documents."""
-    store = loop.context.memory
+async def run_dream(
+    loop: AgentLoop,
+    *,
+    commit_prefix: str,
+    store: MemoryStore | None = None,
+    session_key: str | None = None,
+) -> DreamResult:
+    """Run one Dream over one memory target's pending inputs."""
+    target_store = store if store is not None else loop.context.memory
+    if target_store is None:
+        raise RuntimeError("Dream requires an enabled memory store")
     result = DreamResult()
     confirmed_imports: list[str] = []
     import_failures = 0
+
+    def next_session_key() -> str:
+        return session_key if session_key is not None else MemoryStore.dream_session_key()
 
     async def silent(*_args: Any, **_kwargs: Any) -> None:
         pass
@@ -41,11 +52,11 @@ async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
         import_failures += 1
         logger.warning("Dream import {} failed: {}", import_id, message)
         try:
-            store.imports.mark_failed(import_id, message)
+            target_store.imports.mark_failed(import_id, message)
         except Exception:
             logger.exception("Could not save Dream import failure status for {}", import_id)
 
-    async with store.dream_lock:
+    async with target_store.dream_lock:
         runtime = None
         runtime_resolved = False
 
@@ -57,22 +68,22 @@ async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
             return runtime
 
         try:
-            import_ids = store.imports.retryable_ids()
+            import_ids = target_store.imports.retryable_ids()
             try:
-                history = store.build_dream_prompt()
+                history = target_store.build_dream_prompt()
                 if history is not None:
                     result.had_input = True
                     prompt, last_cursor = history
                     response = await loop.process_direct(
                         prompt,
-                        session_key=MemoryStore.dream_session_key(),
+                        session_key=next_session_key(),
                         ephemeral=True,
-                        tools=store.build_dream_tools(),
+                        tools=target_store.build_dream_tools(),
                         on_progress=silent,
                         runtime=get_runtime(),
                     )
                     if MemoryStore.dream_run_completed(response):
-                        store.set_last_dream_cursor(last_cursor)
+                        target_store.set_last_dream_cursor(last_cursor)
                     else:
                         result.error = MemoryStore.dream_incompletion_reason(response)
             except Exception as exc:
@@ -83,16 +94,16 @@ async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
                 result.had_input = True
                 message = "Dream did not confirm the complete imported file"
                 try:
-                    entry, content = store.imports.read_pending(import_id)
+                    entry, content = target_store.imports.read_pending(import_id)
                     response = await loop.process_direct(
-                        store.build_import_prompt(
+                        target_store.build_import_prompt(
                             import_id=import_id,
                             name=str(entry["name"]),
                             content=content,
                         ),
-                        session_key=MemoryStore.dream_session_key(),
+                        session_key=next_session_key(),
                         ephemeral=True,
-                        tools=store.build_dream_tools(),
+                        tools=target_store.build_dream_tools(),
                         on_progress=silent,
                         runtime=get_runtime(),
                         _session_policy=SessionPolicy(
@@ -123,13 +134,13 @@ async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
 
         finalization_failed = False
         try:
-            diff = store.dream_content_diff()
+            diff = target_store.dream_content_diff()
             result.changed = bool(diff)
-            if diff and store.git.is_initialized():
-                result.commit_sha = store.git.auto_commit(
+            if diff and target_store.git.is_initialized():
+                result.commit_sha = target_store.git.auto_commit(
                     MemoryStore.build_dream_commit_message(commit_prefix, diff),
                 )
-            store.compact_history()
+            target_store.compact_history()
         except Exception as exc:
             finalization_failed = True
             failure = f"Memory finalization failed: {exc}"
@@ -143,7 +154,7 @@ async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
         else:
             for import_id in confirmed_imports:
                 try:
-                    store.imports.archive(import_id)
+                    target_store.imports.archive(import_id)
                 except Exception:
                     logger.exception("Could not archive Dream import {}", import_id)
                     record_import_failure(import_id, "Imported file could not be archived")

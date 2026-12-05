@@ -193,7 +193,7 @@ def test_startup_is_visible_and_protected_before_workspace_writes(startup_profil
     profile, config = startup_profile
     seen = []
 
-    def fail_initialization(workspace):
+    def fail_initialization(workspace, **_kwargs):
         observed = inspect_profiles(sys.prefix)
         assert len(observed) == 1 and observed[0].state == "running"
         assert observed[0].receipt.workspace == str(workspace)
@@ -207,7 +207,7 @@ def test_startup_is_visible_and_protected_before_workspace_writes(startup_profil
         seen.append(observed[0].receipt.run_id)
         raise RuntimeError("workspace initialization failed")
 
-    monkeypatch.setattr(gateway_runtime, "sync_workspace_templates", fail_initialization)
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace", fail_initialization)
     for _ in range(2):
         with pytest.raises(RuntimeError, match="workspace initialization failed"):
             gateway_runtime._run_gateway(config, health_server_enabled=False,
@@ -227,8 +227,8 @@ def test_duplicate_gateway_cannot_initialize_workspace_before_claim(startup_prof
     from nanobot.gateway.runtime import GatewayAlreadyRunningError
 
     profile, config = startup_profile
-    monkeypatch.setattr(gateway_runtime, "sync_workspace_templates",
-                        lambda _path: pytest.fail("Duplicate startup touched the workspace"))
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace",
+                        lambda _path, **_kwargs: pytest.fail("Duplicate startup touched the workspace"))
     with gateway(profile, sys.prefix):
         original = inspect_profiles(sys.prefix)
         with pytest.raises(GatewayAlreadyRunningError):
@@ -242,8 +242,8 @@ def test_gateway_entrypoint_refuses_installation_before_initialization(startup_p
     from nanobot.cli import gateway_runtime
 
     profile, config = startup_profile
-    monkeypatch.setattr(gateway_runtime, "sync_workspace_templates",
-                        lambda _path: pytest.fail("Blocked startup touched the workspace"))
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace",
+                        lambda _path, **_kwargs: pytest.fail("Blocked startup touched the workspace"))
     if interrupted:
         pending = pending_update_path()
         pending.parent.mkdir(parents=True, exist_ok=True)
@@ -260,8 +260,8 @@ def test_gateway_refuses_shared_data_maintenance_before_initializing_writers(sta
     from nanobot.cli import gateway_runtime
 
     profile, config = startup_profile
-    monkeypatch.setattr(gateway_runtime, "sync_workspace_templates",
-                        lambda _path: pytest.fail("Startup wrote to a store under maintenance"))
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace",
+                        lambda _path, **_kwargs: pytest.fail("Startup wrote to a store under maintenance"))
     with data_access([config.workspace_path / "sessions"], updating=True):
         with pytest.raises(InstallationBusyError, match="data is in use"):
             gateway_runtime._run_gateway(config, health_server_enabled=False, webui_static_dist=False)

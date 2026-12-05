@@ -7,7 +7,7 @@ import json
 import socket
 import ssl
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -385,6 +385,7 @@ class WebSocketChannel(BaseChannel):
         self._connection_outbound: dict[ServerConnection, _ConnectionOutbound] = {}
         self._outbound_retire_tasks: set[asyncio.Task[None]] = set()
         self._retired_connections: WeakSet[ServerConnection] = WeakSet()
+        self._unbind_external_session_updates: Callable[[], None] | None = None
 
         self.gateway = gateway
         self._uploads = gateway.uploads
@@ -655,6 +656,13 @@ class WebSocketChannel(BaseChannel):
 
     async def start(self) -> None:
         await self._outbound.initialize()
+        if self.gateway.bots is not None and self._unbind_external_session_updates is None:
+            self._unbind_external_session_updates = (
+                self._outbound.bind_external_session_updates(
+                    self.bus,
+                    bots=self.gateway.bots,
+                )
+            )
         await asyncio.to_thread(self.gateway.attachments.reconcile)
         self.gateway.http.remote_instances.resume()
         from nanobot.utils.logging_bridge import redirect_lib_logging
@@ -905,6 +913,9 @@ class WebSocketChannel(BaseChannel):
 
 
     async def stop(self) -> None:
+        if self._unbind_external_session_updates is not None:
+            self._unbind_external_session_updates()
+            self._unbind_external_session_updates = None
         await self.gateway.http.remote_instances.close()
         server_task = self._server_task
         if (

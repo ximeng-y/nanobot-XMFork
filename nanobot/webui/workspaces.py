@@ -492,21 +492,36 @@ class WebUIWorkspaceController:
         scope: WorkspaceScope,
         *,
         expected_generation: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> tuple[str | None, bool]:
         async with self._scope_lock(chat_id):
             return await self._persist_scope(
-                webui_session_key(chat_id), scope, expected_generation,
+                webui_session_key(chat_id),
+                scope,
+                expected_generation,
+                metadata=metadata,
             )
 
     async def _persist_scope(
-        self, session_key: str, scope: WorkspaceScope, expected_generation: str | None = None,
+        self,
+        session_key: str,
+        scope: WorkspaceScope,
+        expected_generation: str | None = None,
+        *,
+        metadata: Mapping[str, Any] | None = None,
     ) -> tuple[str | None, bool]:
         generation = expected_generation
         created = False
         if self._sessions is not None:
+            updates = {
+                "webui": True,
+                WORKSPACE_SCOPE_METADATA_KEY: scope.metadata(),
+            }
+            if metadata:
+                updates.update(metadata)
             generation, created = await self._sessions.state.open_with_metadata(
                 session_key,
-                {"webui": True, WORKSPACE_SCOPE_METADATA_KEY: scope.metadata()},
+                updates,
                 expected_generation=generation,
                 validate_existing=lambda metadata: self._validate_existing_project(metadata, scope),
             )

@@ -6,7 +6,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,6 +57,7 @@ from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.helpers import detect_image_mime, safe_filename
 from nanobot.utils.prompt_templates import render_template
 from nanobot.webui.attachments import inspect_local_attachment
+from nanobot.webui.bots_api import BotsAPIError, WebUIChatBotIdentity
 from nanobot.webui.cli_apps_api import normalize_cli_app_mentions
 from nanobot.webui.conversation import (
     ConversationNodeView,
@@ -107,6 +108,7 @@ class WebUIRequestResult:
     result: Any = None
     status: int | None = None
     message: str | None = None
+    kind: str | None = None
 
 
 @dataclass
@@ -188,6 +190,7 @@ class WebUICommandRouter:
         self._transcripts = gateway.transcripts
         self._workspaces = gateway.workspaces
         self._temporary_chats = gateway.temporary_chats
+        self._bots = gateway.bots
         self._session_projection = gateway.session_projection
         self._webui_connections = gateway.endpoint.webui_connections
         self._conversation = WebUIConversationService(
@@ -211,7 +214,92 @@ class WebUICommandRouter:
         self._message_locks: dict[tuple[str, str], tuple[asyncio.Lock, int]] = {}
 
     def workspace_project_selection_available(self, connection: ServerConnection) -> bool:
-        return connection in self._webui_connections
+        return self._bots is None and connection in self._webui_connections
+
+    @staticmethod
+    def _bot_identity_fields(identity: WebUIChatBotIdentity) -> dict[str, Any]:
+        return identity.public_fields()
+
+    def _is_external_session_reference(self, value: object) -> bool:
+        """Treat a raw channel session key as foreign to WebUI command scope."""
+        return (
+            self._bots is not None
+            and isinstance(value, str)
+            and self._bots.is_external_session_key(value)
+        )
+
+    def _external_session_field(self, payload: Mapping[str, Any]) -> str | None:
+        for field in ("session_key", "key", "chat_id", "source_chat_id"):
+            if self._is_external_session_reference(payload.get(field)):
+                return field
+        return None
+
+    async def _send_bot_error(
+        self,
+        connection: ServerConnection,
+        error: BotsAPIError,
+        *,
+        chat_id: str | None = None,
+        request_id: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {
+            "detail": detail or error.kind or "bot_request_rejected",
+            "reason": error.message,
+            "status": error.status,
+        }
+        if error.kind is not None:
+            fields["kind"] = error.kind
+        if chat_id is not None:
+            fields["chat_id"] = chat_id
+        if request_id is not None:
+            fields["request_id"] = request_id
+        await self._transport.webui_send_event(connection, "error", **fields)
+
+    async def _identity_for_chat(self, chat_id: str) -> WebUIChatBotIdentity | None:
+        if self._bots is None:
+            return None
+        identity = await self._bots.identity_for_chat(chat_id)
+        if identity is None:
+            identity = await self._bots.stage_new_chat(chat_id)
+        return identity
+
+    @staticmethod
+    def _validate_bot_scope_request(
+        identity: WebUIChatBotIdentity,
+        envelope: Mapping[str, Any],
+    ) -> None:
+        raw_scope = envelope.get(WORKSPACE_SCOPE_METADATA_KEY)
+        if raw_scope is None:
+            return
+        if not isinstance(raw_scope, Mapping):
+            raise WorkspaceScopeError("invalid workspace scope", status=400)
+        raw_path = raw_scope.get("project_path") or raw_scope.get("path")
+        if raw_path is not None:
+            if not isinstance(raw_path, str) or not raw_path:
+                raise WorkspaceScopeError("invalid project path", status=400)
+            requested_path = Path(raw_path).expanduser().resolve(strict=False)
+            if requested_path != identity.workspace_scope.project_path:
+                raise WorkspaceScopeError("project_locked", status=409)
+        raw_mode = raw_scope.get("access_mode")
+        if raw_mode not in (None, "", "default") and raw_mode != identity.access_mode:
+            raise WorkspaceScopeError("bot_access_mode_mismatch", status=409)
+
+    @staticmethod
+    def _bot_scope_update_mode(envelope: Mapping[str, Any]) -> str:
+        raw_scope = envelope.get(WORKSPACE_SCOPE_METADATA_KEY)
+        if not isinstance(raw_scope, Mapping):
+            raise WorkspaceScopeError("workspace_scope is required", status=400)
+        extra = set(raw_scope) - {"access_mode"}
+        if extra:
+            raise WorkspaceScopeError("project_locked", status=409)
+        access_mode = raw_scope.get("access_mode")
+        if access_mode not in {"restricted", "full"}:
+            raise WorkspaceScopeError(
+                "access_mode must be 'restricted' or 'full'",
+                status=400,
+            )
+        return cast(str, access_mode)
 
     async def send_webui_protocol_error(
         self,
@@ -234,20 +322,33 @@ class WebUICommandRouter:
         request_id: str | None = None,
     ) -> None:
         scope = await self._workspaces.async_scope_for_session_key(fork_key)
+        identity = await self._identity_for_chat(fork_id) if self._bots is not None else None
+        bot_fields = self._bot_identity_fields(identity) if identity is not None else {}
+        attached_fields = await self._session_projection.attach_fields(fork_key)
+        if identity is not None:
+            attached_fields["model_preset_explicit"] = (
+                attached_fields.get("model_preset") is not None
+            )
         self._transport.webui_attach(connection, fork_id)
         await self._transport.webui_send_event(
             connection,
             "attached",
             chat_id=fork_id,
             **({"request_id": request_id} if request_id is not None else {}),
-            **(await self._session_projection.attach_fields(fork_key)),
+            **bot_fields,
+            **attached_fields,
         )
         await self._transport.webui_send_event(
             connection,
             "session_updated",
             chat_id=fork_id,
             scope="metadata",
-            workspace_scope=scope.payload(),
+            **(
+                {"workspace_scope": scope.payload()}
+                if identity is None
+                else {}
+            ),
+            **bot_fields,
         )
         await self._outbound.hydrate(fork_id)
 
@@ -257,6 +358,8 @@ class WebUICommandRouter:
         chat_id: str,
     ) -> None:
         await self._temporary_chats.discard(connection, chat_id)
+        if self._bots is not None:
+            self._bots.discard_draft(chat_id)
         self._transport.webui_detach(connection, chat_id)
         clear_websocket_turns(chat_id)
         self._outbound.discard(chat_id)
@@ -271,6 +374,8 @@ class WebUICommandRouter:
                 self._transport.webui_detach(connection, chat_id)
         for chat_id in self._temporary_chats.chat_ids_for_owner(connection):
             await self.discard_owned_chat(connection, chat_id)
+        if self._bots is not None:
+            self._bots.clear_drafts(chat_ids)
         self._transport.webui_clear_connection_default(connection)
         self.gateway.endpoint.discard_connection(connection)
         self.discard_request_lock_if_idle(connection)
@@ -351,23 +456,63 @@ class WebUICommandRouter:
         content: str,
     ) -> None:
         """Authorize legacy text frames through the same workspace boundary."""
-        scope = await self.workspace_scope_or_error(
-            connection,
-            lambda: self._workspaces.scope_for_message(
-                {}, chat_id=chat_id, chat_running=False,
-                can_change_project=self.workspace_project_selection_available(connection),
-            ),
-            chat_id=chat_id,
-        )
+        if self._is_external_session_reference(chat_id):
+            await self._transport.webui_send_event(
+                connection,
+                "error",
+                detail="session_read_only",
+                kind="session_read_only",
+                status=409,
+                chat_id=chat_id,
+            )
+            return
+        identity: WebUIChatBotIdentity | None = None
+        if self._bots is not None:
+            try:
+                identity = await self._identity_for_chat(chat_id)
+            except BotsAPIError as exc:
+                await self._send_bot_error(connection, exc, chat_id=chat_id)
+                return
+            if identity is None:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="bot_binding_unavailable",
+                    chat_id=chat_id,
+                )
+                return
+            if identity.deleted:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="session_read_only",
+                    kind="session_read_only",
+                    status=409,
+                    chat_id=chat_id,
+                )
+                return
+            scope = identity.workspace_scope
+        else:
+            scope = await self.workspace_scope_or_error(
+                connection,
+                lambda: self._workspaces.scope_for_message(
+                    {}, chat_id=chat_id, chat_running=False,
+                    can_change_project=self.workspace_project_selection_available(connection),
+                ),
+                chat_id=chat_id,
+            )
         if scope is None:
             return
+        metadata: dict[str, Any] = {
+            "remote": getattr(connection, "remote_address", None),
+            WORKSPACE_SCOPE_METADATA_KEY: scope.metadata(),
+        }
+        if identity is not None:
+            metadata.update(identity.metadata())
         await self._transport.webui_dispatch_message(
             sender_id=client_id, chat_id=chat_id, content=content,
             media=None,
-            metadata={
-                "remote": getattr(connection, "remote_address", None),
-                WORKSPACE_SCOPE_METADATA_KEY: scope.metadata(),
-            },
+            metadata=metadata,
             is_dm=False,
             require_existing_session=False,
             session_generation=None,
@@ -394,43 +539,114 @@ class WebUICommandRouter:
         request_fields = {"request_id": request_id} if request_id is not None else {}
         if command_type == "new_chat":
             new_id = str(uuid.uuid4())
-            scope = await self.workspace_scope_or_error(
-                connection,
-                lambda: self._workspaces.scope_for_new_chat(
-                    envelope,
-                    can_change_project=self.workspace_project_selection_available(connection),
-                ),
-                request_id=request_id,
-            )
+            identity: WebUIChatBotIdentity | None = None
+            if self._bots is not None:
+                if (
+                    connection not in self._webui_connections
+                    and ("bot_id" in envelope or "access_mode" in envelope)
+                ):
+                    await self._transport.webui_send_event(
+                        connection,
+                        "error",
+                        detail="access_denied",
+                        **request_fields,
+                    )
+                    return
+                try:
+                    identity = await self._bots.stage_new_chat(
+                        new_id,
+                        bot_id=envelope.get("bot_id", "default"),
+                        access_mode=envelope.get("access_mode"),
+                    )
+                except BotsAPIError as exc:
+                    await self._send_bot_error(
+                        connection,
+                        exc,
+                        request_id=request_id,
+                    )
+                    return
+                scope = identity.workspace_scope
+            else:
+                scope = await self.workspace_scope_or_error(
+                    connection,
+                    lambda: self._workspaces.scope_for_new_chat(
+                        envelope,
+                        can_change_project=self.workspace_project_selection_available(connection),
+                    ),
+                    request_id=request_id,
+                )
             if scope is None:
                 return
-            await self._workspaces.stage_scope(new_id, scope)
+            if await self.workspace_scope_or_error(
+                connection,
+                lambda: self._workspaces.stage_scope(new_id, scope),
+                request_id=request_id,
+            ) is None:
+                if self._bots is not None:
+                    self._bots.discard_draft(new_id)
+                return
             self._transport.webui_attach(connection, new_id)
             await self._transport.webui_send_event(
                 connection,
                 "attached",
                 chat_id=new_id,
                 **request_fields,
+                **(self._bot_identity_fields(identity) if identity is not None else {}),
                 **(await self._session_projection.attach_fields(webui_session_key(new_id))),
+                **(
+                    {"model_preset_explicit": False}
+                    if identity is not None
+                    else {}
+                ),
             )
             await self._transport.webui_send_event(
                 connection,
                 "session_updated",
                 chat_id=new_id,
                 scope="metadata",
-                workspace_scope=scope.payload(),
+                **(
+                    {"workspace_scope": scope.payload()}
+                    if identity is None
+                    else {}
+                ),
+                **(self._bot_identity_fields(identity) if identity is not None else {}),
             )
             await self._outbound.hydrate(new_id)
             return
         if command_type == "new_temporary_chat":
+            new_id = str(uuid.uuid4())
+            identity: WebUIChatBotIdentity | None = None
             try:
+                if self._bots is not None:
+                    identity = await self._bots.stage_new_chat(
+                        new_id,
+                        bot_id=envelope.get("bot_id", "default"),
+                        access_mode=envelope.get("access_mode"),
+                    )
                 new_id = await self._temporary_chats.create(
                     connection,
                     trusted_webui=connection in self._webui_connections,
+                    chat_id=new_id,
+                    workspace_scope=(
+                        identity.workspace_scope if identity is not None else None
+                    ),
+                    bot_id=identity.bot_id if identity is not None else None,
+                    bot_name=identity.bot_name if identity is not None else None,
                 )
             except TemporaryChatError as exc:
+                if self._bots is not None:
+                    self._bots.discard_draft(new_id)
                 await self._transport.webui_send_event(
                     connection, "error", detail=exc.detail, **request_fields,
+                )
+                return
+            except BotsAPIError as exc:
+                if self._bots is not None:
+                    self._bots.discard_draft(new_id)
+                await self._send_bot_error(
+                    connection,
+                    exc,
+                    request_id=request_id,
                 )
                 return
             self._transport.webui_attach(connection, new_id)
@@ -440,9 +656,50 @@ class WebUICommandRouter:
                 chat_id=new_id,
                 temporary=True,
                 **request_fields,
+                **(self._bot_identity_fields(identity) if identity is not None else {}),
+                **(
+                    {"model_preset_explicit": False}
+                    if identity is not None
+                    else {}
+                ),
             )
             return
         if command_type == "fork_chat":
+            if self._bots is not None:
+                source_chat_id = envelope.get("source_chat_id")
+                if self._is_external_session_reference(source_chat_id):
+                    await self._transport.webui_send_event(
+                        connection,
+                        "error",
+                        detail="session_read_only",
+                        kind="session_read_only",
+                        status=409,
+                        chat_id=source_chat_id,
+                        **request_fields,
+                    )
+                    return
+                if is_valid_webui_chat_id(source_chat_id):
+                    try:
+                        identity = await self._identity_for_chat(source_chat_id)
+                    except BotsAPIError as exc:
+                        await self._send_bot_error(
+                            connection,
+                            exc,
+                            chat_id=source_chat_id,
+                            request_id=request_id,
+                        )
+                        return
+                    if identity is not None and identity.deleted:
+                        await self._transport.webui_send_event(
+                            connection,
+                            "error",
+                            detail="session_read_only",
+                            kind="session_read_only",
+                            status=409,
+                            chat_id=source_chat_id,
+                            **request_fields,
+                        )
+                        return
             await handle_webui_fork_chat(self, connection, envelope, **request_fields)
             return
         if command_type == "discard_temporary_chat":
@@ -473,6 +730,16 @@ class WebUICommandRouter:
                     detail="invalid chat_id",
                 )
                 return
+            if self._is_external_session_reference(chat_id):
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="session_read_only",
+                    kind="session_read_only",
+                    status=409,
+                    chat_id=chat_id,
+                )
+                return
             try:
                 self._temporary_chats.validate_attach(chat_id)
             except TemporaryChatError as exc:
@@ -485,6 +752,15 @@ class WebUICommandRouter:
                 return
             self._transport.webui_attach(connection, chat_id)
             fields = await self._session_projection.attach_fields(webui_session_key(chat_id))
+            if self._bots is not None:
+                try:
+                    identity = await self._identity_for_chat(chat_id)
+                except BotsAPIError as exc:
+                    await self._send_bot_error(connection, exc, chat_id=chat_id)
+                    return
+                if identity is not None:
+                    fields.update(self._bot_identity_fields(identity))
+                    fields["model_preset_explicit"] = fields.get("model_preset") is not None
             if connection in self._webui_connections:
                 # Sample after the metadata read and enqueue without another yield.
                 fields["live_turn_ids"] = [
@@ -516,6 +792,84 @@ class WebUICommandRouter:
                 return
             await self.broadcast_webui_event("sidebar_state_updated", state=saved_state)
             return
+        if command_type == "set_bot":
+            if self._bots is None:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="bot_binding_unavailable",
+                )
+                return
+            if connection not in self._webui_connections:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="access_denied",
+                )
+                return
+            chat_id = envelope.get("chat_id")
+            if not is_valid_webui_chat_id(chat_id):
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="invalid chat_id",
+                )
+                return
+            if self._is_external_session_reference(chat_id):
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="session_read_only",
+                    kind="session_read_only",
+                    status=409,
+                    chat_id=chat_id,
+                )
+                return
+            try:
+                identity = await self._bots.set_chat_bot(
+                    chat_id,
+                    envelope.get("bot_id"),
+                    envelope.get("access_mode"),
+                )
+            except BotsAPIError as exc:
+                await self._send_bot_error(connection, exc, chat_id=chat_id)
+                return
+            try:
+                if self._temporary_chats.owns(connection, chat_id):
+                    self._temporary_chats.set_identity(
+                        connection,
+                        chat_id,
+                        workspace_scope=identity.workspace_scope,
+                        bot_id=identity.bot_id,
+                        bot_name=identity.bot_name,
+                    )
+                elif await self.workspace_scope_or_error(
+                    connection,
+                    lambda: self._workspaces.stage_scope(
+                        chat_id,
+                        identity.workspace_scope,
+                    ),
+                    chat_id=chat_id,
+                ) is None:
+                    return
+            except TemporaryChatError as exc:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail=exc.detail,
+                    chat_id=chat_id,
+                )
+                return
+            fields = self._bot_identity_fields(identity)
+            await self._outbound.session_updated(chat_id, scope="metadata")
+            await self._transport.webui_send_event(
+                connection,
+                "session_updated",
+                chat_id=chat_id,
+                scope="metadata",
+                **fields,
+            )
+            return
         if command_type == "set_workspace_scope":
             chat_id = envelope.get("chat_id")
             if not is_valid_webui_chat_id(chat_id):
@@ -523,6 +877,97 @@ class WebUICommandRouter:
                     connection,
                     "error",
                     detail="invalid chat_id",
+                )
+                return
+            if self._is_external_session_reference(chat_id):
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="session_read_only",
+                    kind="session_read_only",
+                    status=409,
+                    chat_id=chat_id,
+                )
+                return
+            if self._bots is not None:
+                try:
+                    identity = await self._identity_for_chat(chat_id)
+                except BotsAPIError as exc:
+                    await self._send_bot_error(connection, exc, chat_id=chat_id)
+                    return
+                if identity is None:
+                    await self._transport.webui_send_event(
+                        connection,
+                        "error",
+                        detail="workspace_scope_rejected",
+                        reason="Bot is unavailable for this chat",
+                        chat_id=chat_id,
+                    )
+                    return
+                if identity.deleted:
+                    await self._transport.webui_send_event(
+                        connection,
+                        "error",
+                        detail="session_read_only",
+                        kind="session_read_only",
+                        status=409,
+                        chat_id=chat_id,
+                    )
+                    return
+                try:
+                    access_mode = self._bot_scope_update_mode(envelope)
+                except WorkspaceScopeError as exc:
+                    await self._transport.webui_send_event(
+                        connection,
+                        "error",
+                        detail="workspace_scope_rejected",
+                        reason=exc.message,
+                        chat_id=chat_id,
+                    )
+                    return
+                try:
+                    identity = await self._bots.set_chat_bot(
+                        chat_id,
+                        identity.bot_id,
+                        access_mode,
+                    )
+                except BotsAPIError as exc:
+                    await self._send_bot_error(connection, exc, chat_id=chat_id)
+                    return
+                try:
+                    if self._temporary_chats.owns(connection, chat_id):
+                        self._temporary_chats.set_identity(
+                            connection,
+                            chat_id,
+                            workspace_scope=identity.workspace_scope,
+                            bot_id=identity.bot_id,
+                            bot_name=identity.bot_name,
+                        )
+                    elif await self.workspace_scope_or_error(
+                        connection,
+                        lambda: self._workspaces.stage_scope(
+                            chat_id,
+                            identity.workspace_scope,
+                        ),
+                        chat_id=chat_id,
+                    ) is None:
+                        return
+                except TemporaryChatError as exc:
+                    await self._transport.webui_send_event(
+                        connection,
+                        "error",
+                        detail=exc.detail,
+                        chat_id=chat_id,
+                    )
+                    return
+                fields = self._bot_identity_fields(identity)
+                await self._outbound.session_updated(chat_id, scope="metadata")
+                await self._transport.webui_send_event(
+                    connection,
+                    "session_updated",
+                    chat_id=chat_id,
+                    scope="metadata",
+                    **fields,
                 )
                 return
             try:
@@ -684,6 +1129,16 @@ class WebUICommandRouter:
         if not is_valid_webui_chat_id(chat_id):
             await self._transport.webui_send_event(connection, "error", detail="invalid chat_id")
             return False
+        if self._is_external_session_reference(chat_id):
+            await self._transport.webui_send_event(
+                connection,
+                "error",
+                detail="session_read_only",
+                kind="session_read_only",
+                status=409,
+                chat_id=chat_id,
+            )
+            return False
         raw_turn_id = envelope.get("turn_id")
         turn_id = raw_turn_id if isinstance(raw_turn_id, str) and raw_turn_id else None
         rejection_fields = {
@@ -745,6 +1200,57 @@ class WebUICommandRouter:
             )
             return False
 
+        identity: WebUIChatBotIdentity | None = None
+        if self._bots is not None:
+            try:
+                identity = await self._identity_for_chat(chat_id)
+            except BotsAPIError as exc:
+                await self._send_bot_error(connection, exc, chat_id=chat_id)
+                return False
+            if identity is None:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="bot_binding_unavailable",
+                    **rejection_fields,
+                )
+                return False
+            if identity.deleted:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="session_read_only",
+                    kind="session_read_only",
+                    status=409,
+                    **rejection_fields,
+                )
+                return False
+            if (
+                temporary_policy is not None
+                and temporary_policy.bot_id is not None
+                and temporary_policy.bot_id != identity.bot_id
+            ):
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="bot_locked",
+                    kind="bot_locked",
+                    status=409,
+                    **rejection_fields,
+                )
+                return False
+            requested_bot_id = envelope.get("bot_id")
+            if requested_bot_id is not None and requested_bot_id != identity.bot_id:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="bot_locked",
+                    kind="bot_locked",
+                    status=409,
+                    **rejection_fields,
+                )
+                return False
+
         raw_media = envelope.get("media", [])
         media_paths: list[str] = []
         upload_owner = self._uploads.owner(connection) if raw_media else ""
@@ -775,8 +1281,21 @@ class WebUICommandRouter:
         if temporary_policy is None:
             await self._outbound.hydrate(chat_id)
 
-        scope = temporary_policy.workspace_scope if temporary_policy is not None else (
-            await self.workspace_scope_or_error(
+        if identity is not None:
+            async def resolve_bot_scope() -> Any:
+                self._validate_bot_scope_request(identity, envelope)
+                return identity.workspace_scope
+
+            scope = await self.workspace_scope_or_error(
+                connection,
+                resolve_bot_scope,
+                chat_id=chat_id,
+                turn_id=turn_id,
+            )
+        elif temporary_policy is not None:
+            scope = temporary_policy.workspace_scope
+        else:
+            scope = await self.workspace_scope_or_error(
                 connection,
                 lambda: self._workspaces.scope_for_message(
                     envelope,
@@ -787,7 +1306,6 @@ class WebUICommandRouter:
                 chat_id=chat_id,
                 turn_id=turn_id,
             )
-        )
         if scope is None:
             return False
 
@@ -804,6 +1322,8 @@ class WebUICommandRouter:
         metadata: dict[str, Any] = {
             "remote": getattr(connection, "remote_address", None)
         }
+        if identity is not None:
+            metadata.update(identity.metadata())
         request_descriptor: dict[str, Any] = {}
         if envelope.get("webui") is True:
             metadata["webui"] = True
@@ -1037,6 +1557,11 @@ class WebUICommandRouter:
                             if temporary_policy is not None
                             else None
                         ),
+                        metadata=(
+                            identity.metadata()
+                            if identity is not None and temporary_policy is None
+                            else None
+                        ),
                     ),
                     chat_id=chat_id,
                     turn_id=turn_id,
@@ -1092,6 +1617,8 @@ class WebUICommandRouter:
                 session_generation=session_generation,
             )
             accepted = True
+            if self._bots is not None and temporary_policy is None:
+                self._bots.confirm_persisted(chat_id)
             if turn_id:
                 self._accepted_messages[(chat_id, turn_id)] = time.monotonic() + 600
                 if len(self._accepted_messages) > 1024:
@@ -1185,18 +1712,22 @@ class WebUICommandRouter:
                 str(exc),
             ) from exc
         if temporary_policy is None:
-            try:
-                scope = await self._workspaces.scope_for_message(
-                    {},
-                    chat_id=chat_id,
-                    chat_running=False,
-                    can_change_project=self.workspace_project_selection_available(connection),
-                )
-            except WorkspaceScopeError as exc:
-                raise WebUIConversationError(
-                    getattr(exc, "status", 403),
-                    str(exc),
-                ) from exc
+            identity = await self._identity_for_chat(chat_id) if self._bots is not None else None
+            if identity is not None:
+                scope = identity.workspace_scope
+            else:
+                try:
+                    scope = await self._workspaces.scope_for_message(
+                        {},
+                        chat_id=chat_id,
+                        chat_running=False,
+                        can_change_project=self.workspace_project_selection_available(connection),
+                    )
+                except WorkspaceScopeError as exc:
+                    raise WebUIConversationError(
+                        getattr(exc, "status", 403),
+                        str(exc),
+                    ) from exc
         else:
             scope = temporary_policy.workspace_scope
 
@@ -1468,10 +1999,31 @@ class WebUICommandRouter:
         node_id = payload.get("node_id")
         if not is_valid_webui_chat_id(chat_id):
             return WebUIRequestResult(status=400, message="invalid chat_id")
+        if self._is_external_session_reference(chat_id):
+            return WebUIRequestResult(
+                status=409,
+                message="session_read_only",
+                kind="session_read_only",
+            )
         if not isinstance(node_id, str) or not node_id:
             return WebUIRequestResult(status=400, message="invalid node_id")
         if chat_id not in self._transport.webui_connection_chats(connection):
             return WebUIRequestResult(status=403, message="chat is not attached")
+        if self._bots is not None:
+            try:
+                identity = await self._identity_for_chat(chat_id)
+            except BotsAPIError as exc:
+                return WebUIRequestResult(
+                    status=exc.status,
+                    message=exc.message,
+                    kind=exc.kind,
+                )
+            if identity is not None and identity.deleted:
+                return WebUIRequestResult(
+                    status=409,
+                    message="session_read_only",
+                    kind="session_read_only",
+                )
         if latest_live_websocket_turn(chat_id) is not None:
             return WebUIRequestResult(
                 status=409,
@@ -1652,6 +2204,18 @@ class WebUICommandRouter:
             return
 
         payload = cast(dict[str, Any], payload)
+        if (
+            action != "session.delete"
+            and self._external_session_field(payload) is not None
+        ):
+            await self.send_webui_response(
+                connection,
+                request_id,
+                status=409,
+                message="session_read_only",
+                kind="session_read_only",
+            )
+            return
         if action == "attachment.inspect":
             # Read-only and connection-scoped: never retain filesystem results in
             # the mutation replay cache. Send admission always checks again.
@@ -1843,6 +2407,7 @@ class WebUICommandRouter:
                         result=result.result,
                         status=result.status,
                         message=result.message,
+                        kind=result.kind,
                     )
                 return
             result = await asyncio.shield(operation_task)
@@ -1852,6 +2417,7 @@ class WebUICommandRouter:
                 result=result.result,
                 status=result.status,
                 message=result.message,
+                kind=result.kind,
             )
         finally:
             self.request_tasks.pop((connection, request_id), None)
@@ -1933,8 +2499,29 @@ class WebUICommandRouter:
                 if 200 <= response.status_code < 300:
                     if action == "sidebar.update":
                         await self.broadcast_webui_event("sidebar_state_updated", state=response.result)
+                    if (
+                        action in {
+                            "bots.create",
+                            "bots.update",
+                            "bots.duplicate",
+                            "bots.delete",
+                            "bots.avatar.update",
+                            "settings.channel.configure",
+                            "settings.feature.enable",
+                        }
+                        or (
+                            action.startswith("settings.channel.connect.")
+                            and isinstance(response.result, Mapping)
+                            and response.result.get("status") == "succeeded"
+                        )
+                    ):
+                        await self.broadcast_webui_event("bots_updated")
                     return WebUIRequestResult(result=response.result)
-                return WebUIRequestResult(status=response.status_code, message=response.message)
+                return WebUIRequestResult(
+                    status=response.status_code,
+                    message=response.message,
+                    kind=response.kind,
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1952,6 +2539,7 @@ class WebUICommandRouter:
         result: Any = None,
         status: int | None = None,
         message: str | None = None,
+        kind: str | None = None,
     ) -> None:
         if status is None:
             await self._transport.webui_send_event(
@@ -1962,15 +2550,18 @@ class WebUICommandRouter:
                 result=result,
             )
             return
+        error: dict[str, Any] = {
+            "status": status,
+            "message": message or "WebUI mutation failed",
+        }
+        if kind is not None:
+            error["kind"] = kind
         await self._transport.webui_send_event(
             connection,
             "webui_response",
             request_id=request_id,
             ok=False,
-            error={
-                "status": status,
-                "message": message or "WebUI mutation failed",
-            },
+            error=error,
         )
 
     async def close(self) -> None:

@@ -99,6 +99,24 @@ def test_channel_secret_is_cleared_only_by_explicit_null() -> None:
     assert config.channels.matrix["password"] == ""
 
 
+def test_channel_rebind_without_values_preserves_credentials() -> None:
+    config = Config.model_validate({
+        "channels": {"matrix": {"password": "saved-password", "bot_id": "old-bot"}},
+    })
+
+    saved = save_channel_config_values(
+        config,
+        "matrix",
+        {},
+        load_channel_plugin=load_channel_plugin,
+        bot_id="new-bot",
+    )
+
+    assert saved == ["bot_id"]
+    assert config.channels.matrix["password"] == "saved-password"
+    assert config.channels.matrix["bot_id"] == "new-bot"
+
+
 @pytest.mark.parametrize("existing_key", ["showCompactionNotices", "show_compaction_notices"])
 def test_compaction_notice_webui_contract_and_config_round_trip(existing_key, tmp_path):
     name = "qq"

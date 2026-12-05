@@ -11,11 +11,18 @@ class MutationResult:
     status_code: int
     result: dict[str, Any] | None = None
     message: str | None = None
+    kind: str | None = None
 
     @classmethod
     def success(cls, result: dict[str, Any], *, status: int = 200) -> MutationResult:
         return cls(status_code=status, result=result)
 
     @classmethod
-    def failure(cls, status: int, message: str | None) -> MutationResult:
-        return cls(status_code=status, message=message)
+    def failure(
+        cls,
+        status: int,
+        message: str | None,
+        *,
+        kind: str | None = None,
+    ) -> MutationResult:
+        return cls(status_code=status, message=message, kind=kind)

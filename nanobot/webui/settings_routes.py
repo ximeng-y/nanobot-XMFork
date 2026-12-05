@@ -188,6 +188,9 @@ class WebUISettingsRouter:
         runtime_capabilities: dict[str, Any],
         channel_feature_action: Callable[..., Any] | None = None,
         channel_runtime_status: Callable[[], dict[str, Any]] | None = None,
+        channel_bot_id: Callable[[str, str], str | None] | None = None,
+        resolve_channel_bot: Callable[[str, str, str | None, bool], str | None] | None = None,
+        channel_bot_changed: Callable[[str, str, str | None], None] | None = None,
         mcp_runtime_status: Callable[[], Mapping[str, str]] | None = None,
         mcp_reload: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         image_generation_reload: Callable[[], Awaitable[dict[str, Any]]] | None = None,
@@ -204,6 +207,9 @@ class WebUISettingsRouter:
         self._runtime_capabilities = runtime_capabilities
         self._channel_feature_action = channel_feature_action
         self._channel_runtime_status = channel_runtime_status
+        self._channel_bot_id = channel_bot_id
+        self._resolve_channel_bot = resolve_channel_bot
+        self._channel_bot_changed = channel_bot_changed
         self._mcp_runtime_status = mcp_runtime_status
         self._mcp_reload = mcp_reload
         self._image_generation_reload = image_generation_reload
@@ -491,6 +497,9 @@ class WebUISettingsRouter:
             check_for_update=check_for_update,
             channel_feature_action=self._channel_feature_action,
             channel_runtime_status=self._channel_runtime_status,
+            channel_bot_id=self._channel_bot_id,
+            resolve_channel_bot=self._resolve_channel_bot,
+            channel_bot_changed=self._channel_bot_changed,
         )
 
     async def _apply_image_generation_runtime_change_result(

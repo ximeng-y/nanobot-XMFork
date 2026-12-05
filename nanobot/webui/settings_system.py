@@ -92,6 +92,9 @@ class SystemSettingsOperations:
     check_for_update: Callable[[], Awaitable[dict[str, Any]]]
     channel_feature_action: SettingsOperation | None = None
     channel_runtime_status: Callable[[], dict[str, Any]] | None = None
+    channel_bot_id: Callable[[str, str], str | None] | None = None
+    resolve_channel_bot: Callable[[str, str, str | None, bool], str | None] | None = None
+    channel_bot_changed: Callable[[str, str, str | None], None] | None = None
 
 
 class GatewayEnvironmentPayload(TypedDict):
@@ -114,6 +117,7 @@ class SystemSettingsPayload(TypedDict):
 _DOCS_STABLE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:\.post\d+)?$")
 _DOCS_LATEST_URL = "https://nanobot.wiki/docs/latest"
 _SKIP_FIELD = object()
+_UNSET = object()
 
 
 def docs_version(version: str) -> str:
@@ -248,6 +252,7 @@ def save_channel_config_values(
     instance_id: str = "default",
     *,
     load_channel_plugin: LoadChannelPlugin,
+    bot_id: str | None | object = _UNSET,
 ) -> list[str]:
     if not name:
         raise WebUISettingsError("missing channel name")
@@ -262,7 +267,7 @@ def save_channel_config_values(
             status=404,
         )
     field_types = setup_spec.route_field_types
-    if not raw_values:
+    if not raw_values and bot_id is _UNSET:
         return []
 
     section = getattr(config.channels, name, None)
@@ -292,6 +297,11 @@ def save_channel_config_values(
             channel_config, field, value, inheritable=setup_spec.fields[field].inheritable,
         )
         saved.append(raw_key)
+
+    if bot_id is not _UNSET:
+        normalized_bot_id = bot_id.strip() if isinstance(bot_id, str) else None
+        channel_config["bot_id"] = normalized_bot_id or None
+        saved.append("bot_id")
 
     try:
         updated_section = channel_update_instance_config(
@@ -848,6 +858,17 @@ class SystemSettingsHandler:
                 payload,
                 operations,
             )
+            if action == "enable":
+                try:
+                    await self._ensure_feature_channel_bot(
+                        request,
+                        operations,
+                    )
+                except WebUISettingsError as exc:
+                    return SettingsRouteResult.failure(
+                        exc.status,
+                        f"Channel enabled, but Bot binding failed: {exc.message}",
+                    )
         payload = self._with_channel_runtime_status(payload, operations)
         return SettingsRouteResult.success(
             payload,
@@ -868,13 +889,35 @@ class SystemSettingsHandler:
                 )
             except Exception:
                 self.logger.exception("failed to load channel runtime status")
+        features = [
+            {**feature, "restart_pending": feature["name"] in self._pending_channel_restarts}
+            if feature["type"] == "channel" else feature
+            for feature in payload["features"]
+        ]
+        if operations.channel_bot_id is not None:
+            decorated: list[dict[str, Any]] = []
+            for feature in features:
+                if feature.get("type") != "channel":
+                    decorated.append(feature)
+                    continue
+                name = feature.get("name")
+                instance_id = feature.get("instance_id") or "default"
+                if not isinstance(name, str) or not isinstance(instance_id, str):
+                    decorated.append(feature)
+                    continue
+                try:
+                    bot_id = operations.channel_bot_id(name, instance_id)
+                except Exception:
+                    self.logger.exception(
+                        "failed to read Bot binding for channel '{}'",
+                        name,
+                    )
+                    bot_id = None
+                decorated.append({**feature, "bot_id": bot_id})
+            features = decorated
         return {
             **payload,
-            "features": [
-                {**feature, "restart_pending": feature["name"] in self._pending_channel_restarts}
-                if feature["type"] == "channel" else feature
-                for feature in payload["features"]
-            ],
+            "features": features,
         }
 
     async def _apply_feature_runtime_change(
@@ -960,12 +1003,22 @@ class SystemSettingsHandler:
             "yes",
         }
         try:
+            raw_values = self.parse_channel_values(request)
+            bot_update, bot_id = await asyncio.to_thread(
+                self._resolve_channel_bot_update,
+                request,
+                name,
+                instance_id,
+                enabled=enable,
+                operations=operations,
+            )
             saved = await asyncio.to_thread(
                 self._save_channel_config_values,
                 name,
-                self.parse_channel_values(request),
+                raw_values,
                 instance_id,
                 operations,
+                bot_id=bot_update,
             )
         except WebUISettingsError as exc:
             return SettingsRouteResult.failure(exc.status, exc.message)
@@ -978,6 +1031,9 @@ class SystemSettingsHandler:
             "saved": True,
             "saved_keys": saved,
         }
+        if bot_update is not _UNSET:
+            self._notify_channel_bot_changed(name, instance_id, bot_id, operations)
+            payload["bot_id"] = bot_id
         if not enable:
             features = await asyncio.to_thread(
                 self._nanobot_features_payload,
@@ -1080,6 +1136,8 @@ class SystemSettingsHandler:
         raw_values: dict[str, Any],
         instance_id: str,
         operations: SystemSettingsOperations,
+        *,
+        bot_id: str | None | object = _UNSET,
     ) -> list[str]:
         return self.settings.config.update(
             lambda config: save_channel_config_values(
@@ -1088,8 +1146,109 @@ class SystemSettingsHandler:
                 raw_values,
                 instance_id,
                 load_channel_plugin=operations.load_channel_plugin,
+                bot_id=bot_id,
             )
         )
+
+    @staticmethod
+    def _channel_bot_request(
+        request: SettingsRequest,
+    ) -> tuple[bool, str | None]:
+        payload = request.payload
+        if payload is None or "bot_id" not in payload:
+            return False, None
+        raw_bot_id = payload.get("bot_id")
+        if raw_bot_id is None:
+            return True, None
+        if not isinstance(raw_bot_id, str):
+            raise WebUISettingsError("bot_id must be a string or null")
+        return True, raw_bot_id.strip() or None
+
+    def _resolve_channel_bot_update(
+        self,
+        request: SettingsRequest,
+        name: str,
+        instance_id: str,
+        *,
+        enabled: bool,
+        operations: SystemSettingsOperations,
+    ) -> tuple[str | None | object, str | None]:
+        requested, requested_bot_id = self._channel_bot_request(request)
+        if not requested and not enabled:
+            return _UNSET, None
+        if operations.resolve_channel_bot is None:
+            if requested:
+                raise WebUISettingsError(
+                    "Bot binding is unavailable",
+                    status=503,
+                )
+            return _UNSET, None
+        try:
+            bot_id = operations.resolve_channel_bot(
+                name,
+                instance_id,
+                requested_bot_id,
+                enabled,
+            )
+        except Exception as exc:
+            status = getattr(exc, "status", 400)
+            message = getattr(exc, "message", str(exc) or "invalid Bot binding")
+            raise WebUISettingsError(message, status=status) from exc
+        return bot_id, bot_id
+
+    def _notify_channel_bot_changed(
+        self,
+        name: str,
+        instance_id: str,
+        bot_id: str | None,
+        operations: SystemSettingsOperations,
+    ) -> None:
+        if operations.channel_bot_changed is None:
+            return
+        try:
+            operations.channel_bot_changed(name, instance_id, bot_id)
+        except Exception:
+            self.logger.exception(
+                "failed to update runtime Bot binding for channel '{}'",
+                name,
+            )
+
+    async def _ensure_feature_channel_bot(
+        self,
+        request: SettingsRequest,
+        operations: SystemSettingsOperations,
+    ) -> None:
+        name = (query_first(request.query, "name") or "").strip()
+        if not name:
+            return
+        instance_id = (
+            query_first(request.query, "instance_id") or "default"
+        ).strip()
+        try:
+            plugin = await asyncio.to_thread(operations.load_channel_plugin, name)
+        except ImportError:
+            return
+        if plugin.name == "websocket":
+            return
+        bot_update, bot_id = await asyncio.to_thread(
+            self._resolve_channel_bot_update,
+            request,
+            name,
+            instance_id,
+            enabled=True,
+            operations=operations,
+        )
+        if bot_update is _UNSET:
+            return
+        await asyncio.to_thread(
+            self._save_channel_config_values,
+            name,
+            {},
+            instance_id,
+            operations,
+            bot_id=bot_update,
+        )
+        self._notify_channel_bot_changed(name, instance_id, bot_id, operations)
 
     async def _channel_connect(
         self,
@@ -1141,12 +1300,15 @@ class SystemSettingsHandler:
 
         if payload.get("status") != "succeeded":
             return SettingsRouteResult.success(payload)
-        payload = await self._with_channel_connect_success(
-            request,
-            channel_name,
-            payload,
-            operations,
-        )
+        try:
+            payload = await self._with_channel_connect_success(
+                request,
+                channel_name,
+                payload,
+                operations,
+            )
+        except WebUISettingsError as exc:
+            return SettingsRouteResult.failure(exc.status, exc.message)
         return SettingsRouteResult.success(
             payload,
             decorate_restart=True,
@@ -1161,6 +1323,30 @@ class SystemSettingsHandler:
         payload: dict[str, Any],
         operations: SystemSettingsOperations,
     ) -> dict[str, Any]:
+        instance_id = str(payload.get("instance_id") or "default")
+        bot_update, bot_id = await asyncio.to_thread(
+            self._resolve_channel_bot_update,
+            request,
+            channel_name,
+            instance_id,
+            enabled=True,
+            operations=operations,
+        )
+        if bot_update is not _UNSET:
+            await asyncio.to_thread(
+                self._save_channel_config_values,
+                channel_name,
+                {},
+                instance_id,
+                operations,
+                bot_id=bot_update,
+            )
+            self._notify_channel_bot_changed(
+                channel_name,
+                instance_id,
+                bot_id,
+                operations,
+            )
         target = {"name": [channel_name]}
         if payload.get("instance_id"):
             target["instance_id"] = [str(payload["instance_id"])]
@@ -1188,6 +1374,8 @@ class SystemSettingsHandler:
                 operations,
             )
         updated = dict(payload)
+        if bot_update is not _UNSET:
+            updated["bot_id"] = bot_id
         updated["nanobot_features"] = self._with_channel_runtime_status(
             features,
             operations,

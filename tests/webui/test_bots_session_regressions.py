@@ -333,6 +333,59 @@ async def test_custom_temporary_chat_uses_owned_draft_on_first_and_followup_mess
     assert gateway.events()[-1]["event"] == "message_accepted"
 
 
+@pytest.mark.parametrize(
+    ("change", "expected_mode"),
+    [
+        ({"type": "set_bot", "bot_id": "default"}, "restricted"),
+        ({"type": "set_workspace_scope", "workspace_scope": {"access_mode": "full"}}, "full"),
+    ],
+    ids=["bot", "workspace-scope"],
+)
+async def test_temporary_chat_changes_require_owning_connection(gateway, change, expected_mode):
+    await gateway.envelope(
+        type="new_temporary_chat", bot_id=gateway.custom_id, access_mode="restricted",
+    )
+    chat_id = next(event["chat_id"] for event in gateway.events() if event["event"] == "attached")
+    before_draft = await gateway.bots.identity_for_chat(chat_id)
+    temporary = gateway.services.temporary_chats
+    before_policy = temporary.message_policy(gateway.connection, chat_id, "")
+    owner_event_count = len(gateway.events())
+
+    other = MagicMock()
+    other.remote_address = ("127.0.0.1", 12346)
+    other.send = AsyncMock()
+    other.request = Request("/", Headers())
+    assert gateway.channel._authorize_websocket_handshake(
+        other, {"token": [gateway.services.tokens.issue_token(60, audience="webui")]},
+    ) is None
+    await gateway.channel._dispatch_envelope(other, "webui", {"type": "new_temporary_chat"})
+    other_chat_id = json.loads(other.send.await_args.args[0])["chat_id"]
+    assert temporary.owns(other, other_chat_id)
+
+    await gateway.channel._dispatch_envelope(other, "webui", {**change, "chat_id": chat_id})
+    rejected = json.loads(other.send.await_args.args[0])
+    assert rejected["event"] == "error"
+    assert rejected["detail"] == "temporary_chat_unavailable"
+    assert len(gateway.events()) == owner_event_count
+    assert await gateway.bots.identity_for_chat(chat_id) == before_draft
+    assert temporary.message_policy(gateway.connection, chat_id, "") == before_policy
+
+    await gateway.envelope(
+        type="message", chat_id=chat_id, webui=True, content="continue", turn_id="owner-turn",
+    )
+    assert gateway.events()[-1]["event"] == "message_accepted"
+
+    await gateway.envelope(chat_id=chat_id, **change)
+    updated = gateway.events()[-1]
+    assert updated["event"] == "session_updated"
+    assert updated["bot_id"] == change.get("bot_id", gateway.custom_id)
+    assert updated["workspace_scope"]["access_mode"] == expected_mode
+    draft = await gateway.bots.identity_for_chat(chat_id)
+    policy = temporary.message_policy(gateway.connection, chat_id, "")
+    assert draft.bot_id == policy.bot_id == updated["bot_id"]
+    assert draft.workspace_scope == policy.workspace_scope
+
+
 async def test_authenticated_avatar_query_keeps_version_cache_and_security_headers(gateway):
     avatar = gateway.bots.avatar_payload(gateway.custom_id)
     route = f"/api/bots/{gateway.custom_id}/avatar?v={quote(avatar.version, safe='')}"

@@ -830,16 +830,13 @@ class WebUICommandRouter:
                 )
                 return
             try:
+                temporary_policy = self._temporary_chats.message_policy(connection, chat_id, "")
                 identity = await self._bots.set_chat_bot(
                     chat_id,
                     envelope.get("bot_id"),
                     envelope.get("access_mode"),
                 )
-            except BotsAPIError as exc:
-                await self._send_bot_error(connection, exc, chat_id=chat_id)
-                return
-            try:
-                if self._temporary_chats.owns(connection, chat_id):
+                if temporary_policy is not None:
                     self._temporary_chats.set_identity(
                         connection,
                         chat_id,
@@ -856,6 +853,9 @@ class WebUICommandRouter:
                     chat_id=chat_id,
                 ) is None:
                     return
+            except BotsAPIError as exc:
+                await self._send_bot_error(connection, exc, chat_id=chat_id)
+                return
             except TemporaryChatError as exc:
                 await self._transport.webui_send_event(
                     connection,
@@ -895,7 +895,13 @@ class WebUICommandRouter:
                 return
             if self._bots is not None:
                 try:
+                    temporary_policy = self._temporary_chats.message_policy(connection, chat_id, "")
                     identity = await self._identity_for_chat(chat_id)
+                except TemporaryChatError as exc:
+                    await self._transport.webui_send_event(
+                        connection, "error", detail=exc.detail, chat_id=chat_id,
+                    )
+                    return
                 except BotsAPIError as exc:
                     await self._send_bot_error(connection, exc, chat_id=chat_id)
                     return
@@ -939,7 +945,7 @@ class WebUICommandRouter:
                     await self._send_bot_error(connection, exc, chat_id=chat_id)
                     return
                 try:
-                    if self._temporary_chats.owns(connection, chat_id):
+                    if temporary_policy is not None:
                         self._temporary_chats.set_identity(
                             connection,
                             chat_id,

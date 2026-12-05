@@ -961,7 +961,9 @@ def _run_claimed_gateway(
     else:
         console.print("[yellow]○[/yellow] Dream: disabled")
         # Cursor repair must not depend on a healthy cron store.
-        _advance_dream_cursor_if_behind(agent.context.memory)
+        _advance_dream_cursor_if_behind(
+            bot_runtime.global_store() or agent.context.memory
+        )
         cron.remove_system_job("dream")
 
     if hb_cfg.enabled:

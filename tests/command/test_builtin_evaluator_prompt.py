@@ -11,9 +11,18 @@ from nanobot.command.router import CommandContext
 from nanobot.utils.evaluator import default_evaluator_prompt
 
 
-def _make_ctx(tmp_path, raw: str = "/evaluator-prompt", args: str = "") -> CommandContext:
+def _make_ctx(
+    tmp_path,
+    raw: str = "/evaluator-prompt",
+    args: str = "",
+    *,
+    bot_runtime=None,
+) -> CommandContext:
     msg = InboundMessage(channel="cli", sender_id="u1", chat_id="direct", content=raw)
-    loop = SimpleNamespace(context=SimpleNamespace(memory=SimpleNamespace(workspace=tmp_path)))
+    loop = SimpleNamespace(
+        context=SimpleNamespace(memory=SimpleNamespace(workspace=tmp_path)),
+        bot_runtime=bot_runtime,
+    )
     return CommandContext(msg=msg, session=None, key=msg.session_key, raw=raw, args=args, loop=loop)
 
 
@@ -39,6 +48,26 @@ async def test_evaluator_prompt_init_copies_default_prompt(tmp_path) -> None:
     assert str(tmp_path) not in out.content
     assert "evaluate_notification" in out.content
     assert prompt_file.read_text(encoding="utf-8") == default_evaluator_prompt() + "\n"
+
+
+@pytest.mark.asyncio
+async def test_evaluator_prompt_is_owned_by_default_bot(tmp_path) -> None:
+    default_dir = tmp_path / "default"
+    runtime = SimpleNamespace(
+        bot_dir_for=lambda bot_id: default_dir if bot_id == "default" else tmp_path / bot_id,
+    )
+    ctx = _make_ctx(
+        tmp_path,
+        "/evaluator-prompt init",
+        "init",
+        bot_runtime=runtime,
+    )
+
+    out = await cmd_evaluator_prompt(ctx)
+
+    assert "Created heartbeat evaluator prompt" in out.content
+    assert (default_dir / "prompts" / "evaluator.md").is_file()
+    assert not (tmp_path / "prompts" / "evaluator.md").exists()
 
 
 @pytest.mark.asyncio

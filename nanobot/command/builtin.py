@@ -19,6 +19,7 @@ from nanobot.command.spec import BuiltinCommandSpec
 from nanobot.command.spec import CommandLifecycle as CommandLifecycle
 from nanobot.command.user_shell import cmd_user_shell
 from nanobot.providers.base import LLMUsage
+from nanobot.session.bot_identity import BOT_LOCKED_METADATA_KEY
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.gitstore import GitStoreDirtyError
 from nanobot.utils.helpers import build_status_content
@@ -252,10 +253,7 @@ async def cmd_new(ctx: CommandContext) -> OutboundMessage:
     bot_metadata = None
     if ctx.bot is not None and loop.bot_runtime is not None:
         bot_metadata = ctx.bot.identity_metadata(
-            locked=(
-                not loop.bot_runtime.session_is_external(ctx.msg.channel)
-                and not ctx.bot.temporary
-            ),
+            locked=False,
             channel=ctx.msg.channel,
         )
 
@@ -267,6 +265,7 @@ async def cmd_new(ctx: CommandContext) -> OutboundMessage:
             await loop.sessions.state.update_metadata(
                 session.key,
                 bot_metadata,
+                remove=(BOT_LOCKED_METADATA_KEY,),
                 create_if_missing=True,
             )
         if archive_snapshot is not None and runtime is not None:
@@ -553,7 +552,12 @@ async def cmd_evaluator_prompt(ctx: CommandContext) -> OutboundMessage:
         has_evaluator_prompt_override,
     )
 
-    workspace = ctx.loop.context.memory.workspace
+    bot_runtime = getattr(ctx.loop, "bot_runtime", None)
+    workspace = (
+        bot_runtime.bot_dir_for("default")
+        if bot_runtime is not None
+        else ctx.loop.context.memory.workspace
+    )
     path = evaluator_prompt_file(workspace)
     display_path = path.relative_to(workspace).as_posix()
     args = ctx.args.strip().lower()
@@ -825,14 +829,19 @@ async def cmd_pairing(ctx: CommandContext) -> OutboundMessage:
 
 async def cmd_skill(ctx: CommandContext) -> OutboundMessage:
     """List all enabled skills (name and description only)."""
-    loop = ctx.loop
-    skills = loop.context.skills.list_skills(filter_unavailable=False)
-    if not skills:
+    context_builder = getattr(ctx.bot, "context_builder", None)
+    skills = (
+        context_builder.skills
+        if context_builder is not None
+        else ctx.loop.context.skills
+    )
+    available = skills.list_skills(filter_unavailable=False)
+    if not available:
         content = "No skills available."
     else:
-        lines = [f"Available skills ({len(skills)}):", ""]
-        for entry in skills:
-            desc = loop.context.skills.get_skill_description(entry["name"])
+        lines = [f"Available skills ({len(available)}):", ""]
+        for entry in available:
+            desc = skills.get_skill_description(entry["name"])
             lines.append(f"- **{entry['name']}** — {desc}")
         content = "\n".join(lines)
     return OutboundMessage(

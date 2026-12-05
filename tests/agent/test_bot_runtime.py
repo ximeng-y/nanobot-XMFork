@@ -17,7 +17,10 @@ from nanobot.agent.bot_runtime import (
     run_dream_for_store,
 )
 from nanobot.agent.loop import AgentLoop
+from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
+from nanobot.command.builtin import cmd_new
+from nanobot.command.router import CommandContext
 from nanobot.config.schema import ModelPresetConfig
 from nanobot.providers.base import GenerationSettings, LLMResponse
 from nanobot.providers.factory import ProviderSnapshot
@@ -406,6 +409,92 @@ def test_bot_turn_context_exposes_immutable_binding(tmp_path: Path) -> None:
     with bot_turn_context(binding):
         assert current_bot_binding() is binding
     assert current_bot_binding() is None
+
+
+@pytest.mark.asyncio
+async def test_new_keeps_selected_bot_as_an_unlocked_draft(tmp_path: Path) -> None:
+    resolver = _resolver(tmp_path)
+    binding = resolver.resolve_for_turn(
+        {"bot_id": "writer", BOT_LOCKED_METADATA_KEY: True},
+        channel="websocket",
+        session_key="websocket:new",
+        messages=[{"role": "user", "content": "old turn"}],
+    )
+    session = Session(
+        key="websocket:new",
+        metadata={
+            "bot_id": "writer",
+            BOT_LOCKED_METADATA_KEY: True,
+        },
+    )
+    session.last_archived = len(session.messages)
+    updates: list[dict[str, Any]] = []
+
+    async def reset(_key: str) -> None:
+        session.messages.clear()
+
+    async def update_metadata(
+        _key: str,
+        metadata: dict[str, Any],
+        *,
+        remove: tuple[str, ...] = (),
+        create_if_missing: bool = False,
+    ) -> None:
+        assert create_if_missing is True
+        updates.append(dict(metadata))
+        for name in remove:
+            session.metadata.pop(name, None)
+        session.metadata.update(metadata)
+
+    async def cancel_active_tasks(_key: str) -> None:
+        return None
+
+    loop = SimpleNamespace(
+        bot_runtime=resolver,
+        sessions=SimpleNamespace(
+            state=SimpleNamespace(
+                reset=reset,
+                update_metadata=update_metadata,
+            ),
+        ),
+        _cancel_active_tasks=cancel_active_tasks,
+        discard_session_file_state=lambda _key: None,
+    )
+    msg = InboundMessage(
+        channel="websocket",
+        sender_id="user",
+        chat_id="new",
+        content="/new",
+    )
+    ctx = CommandContext(
+        msg=msg,
+        session=session,
+        key=session.key,
+        raw="/new",
+        loop=loop,
+        bot=binding,
+    )
+
+    reply = await cmd_new(ctx)
+
+    assert reply.content == "New session started."
+    assert updates[0]["bot_id"] == "writer"
+    assert BOT_LOCKED_METADATA_KEY not in updates[0]
+    assert resolver.profile_for_session(
+        session.metadata,
+        channel="websocket",
+        session_key=session.key,
+        message_metadata=_trusted("reviewer"),
+        messages=[],
+    ).bot_id == "reviewer"
+    with pytest.raises(BotLockedError):
+        resolver.profile_for_session(
+            session.metadata,
+            channel="websocket",
+            session_key=session.key,
+            message_metadata=_trusted("reviewer"),
+            messages=[{"role": "user", "content": "first persisted message"}],
+        )
 
 
 def test_bot_default_model_missing_is_introspectable(tmp_path: Path) -> None:

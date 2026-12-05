@@ -20,6 +20,7 @@ class _Runtime:
     def __init__(self) -> None:
         self.registry = object()
         self.bindings: dict[str, str] = {}
+        self.ensure_calls: list[str] = []
 
     def get_profile(self, bot_id: str) -> Any:
         if bot_id in {"writer", "reviewer"}:
@@ -27,10 +28,14 @@ class _Runtime:
         raise BotRuntimeError(f"invalid Bot: {bot_id}")
 
     def ensure_channel(self, channel: str, **_kwargs: Any) -> Any:
+        self.ensure_calls.append(channel)
         return SimpleNamespace(bot_id=f"channel_{channel}")
 
     def bind_channel(self, channel: str, bot_id: str) -> None:
         self.bindings[channel] = bot_id
+
+    def unbind_channel(self, channel: str) -> None:
+        self.bindings.pop(channel, None)
 
     def channel_binding(self, channel: str) -> str | None:
         return self.bindings.get(channel)
@@ -87,6 +92,18 @@ def test_disabled_channel_does_not_create_or_repair_a_bot(tmp_path: Path) -> Non
 
     assert result is None
     assert config.read_text(encoding="utf-8") == before
+    assert runtime.bindings == {}
+
+
+def test_websocket_never_creates_a_channel_bot(tmp_path: Path) -> None:
+    manager = object.__new__(ChannelManager)
+    manager._config_path = tmp_path / "config.json"
+    runtime = _Runtime()
+    manager.bot_runtime = runtime
+
+    assert manager._ensure_channel_bot("websocket") is None
+    assert manager.refresh_channel_bot_binding("websocket") is None
+    assert runtime.ensure_calls == []
     assert runtime.bindings == {}
 
 

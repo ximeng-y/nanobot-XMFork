@@ -276,6 +276,8 @@ class ChannelManager:
         # A channel runtime name can carry an instance suffix.  The persisted
         # binding is intentionally owned by the base channel, not that suffix.
         base = channel_base_name(name) or name
+        if base == "websocket":
+            return None
         bot_id = ensure_channel_bot_binding(
             self._config_path,
             base,
@@ -304,6 +306,9 @@ class ChannelManager:
         """Read the raw binding again so the next inbound turn sees a rebind."""
         base = channel_base_name(channel) or channel
         if self.bot_runtime is None:
+            return None
+        if base == "websocket":
+            self.bot_runtime.unbind_channel(base)
             return None
         bot_id = read_channel_bot_binding(self._config_path, base)
         if bot_id is None:
@@ -371,7 +376,6 @@ class ChannelManager:
             if name in dependency_errors:
                 continue
             try:
-                self._ensure_channel_bot(name)
                 cls = plugin.load_channel_class()
                 built = [
                     (
@@ -384,6 +388,8 @@ class ChannelManager:
                     )
                     for runtime_name, spec in runtime_specs
                 ]
+                # Only an actually loadable runtime may claim a channel Bot.
+                self._ensure_channel_bot(name)
                 for runtime_name, channel in built:
                     self.channels[runtime_name] = channel
                     self._channel_owners[runtime_name] = name
@@ -582,17 +588,6 @@ class ChannelManager:
                 "message": f"{name} channel config was not enabled.",
             }
 
-        try:
-            self._ensure_channel_bot(name)
-        except Exception as exc:
-            logger.warning("{} channel Bot binding could not be applied: {}", name, exc)
-            return {
-                "handled": True,
-                "ok": False,
-                "requires_restart": False,
-                "message": f"{name} channel Bot binding could not be applied.",
-            }
-
         runtime_specs = [
             (channel_runtime_name(plugin, spec.instance_id), spec)
             for spec in specs
@@ -655,6 +650,17 @@ class ChannelManager:
                 "ok": False,
                 "requires_restart": False,
                 "message": f"{name} channel could not be started. Check gateway logs.",
+            }
+
+        try:
+            self._ensure_channel_bot(name)
+        except Exception as exc:
+            logger.warning("{} channel Bot binding could not be applied: {}", name, exc)
+            return {
+                "handled": True,
+                "ok": False,
+                "requires_restart": False,
+                "message": f"{name} channel Bot binding could not be applied.",
             }
 
         runtime_names_to_replace = {runtime_name for runtime_name, _channel in built}

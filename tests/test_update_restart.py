@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -179,6 +180,13 @@ def _write_workspace_files(workspace, files):
 def _assert_workspace_files(workspace, files):
     for name, content in files.items():
         assert (workspace / name).read_bytes() == content
+
+
+def _backup_file_bytes(archive, source):
+    with zipfile.ZipFile(archive) as bundle:
+        manifest = json.loads(bundle.read("manifest.json"))
+        entry = next(item for item in manifest["entries"] if item["path"] == str(source))
+        return bundle.read(entry["member"])
 
 
 def _xm5_workspace_files(root_file=None):
@@ -347,7 +355,14 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
     monkeypatch.setattr("nanobot.config.loader._current_config_path", config_path)
     config = Config.model_validate({"agents": {"defaults": {"workspace": str(workspace)}}})
     legacy = _xm5_workspace_files("notes.txt")
+    legacy["memory/.dream_cursor"] = b"1"
+    legacy["memory/history.jsonl"] = (
+        b'{"cursor": 1, "content": "processed"}\n'
+        b'{"cursor": 2, "content": "pending"}\n'
+    )
     _write_workspace_files(workspace, legacy)
+    legacy_cursor = workspace / "memory/.dream_cursor"
+    staged_cursor = workspace / ".agents/memory/.dream_cursor"
 
     instance = GatewayInstance.resolve(config_path=config_path, workspace=str(workspace))
     runtime = GatewayRuntime(paths=instance.paths)
@@ -370,6 +385,7 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
     directory, spec = _job(previous, previous_version=previous.version, previous_paths=old_paths)
     request_digest = hashlib.sha256((directory / "request.json").read_bytes()).hexdigest()
     backup = ensure_backup(directory, spec.backup_sources, request_digest, mutated=False)
+    assert _backup_file_bytes(backup, legacy_cursor) == b"1"
     claimed = []
 
     def start(directory_arg, original, grant):
@@ -384,6 +400,7 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
         assert maintenance is True
         assert update_restart.read_record(maintenance_path)["job_id"] == spec_arg.plan_id
         _assert_workspace_files(workspace, legacy)
+        assert staged_cursor.read_bytes() == b"1"
         require_unchanged_user_data(directory, spec_arg)
         raise ValueError("fixture candidate exited before activation")
 
@@ -398,6 +415,8 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
     assert marker["job_id"] == directory.name
     assert marker["status"] == "prepared"
     assert not (directory / "activation.json").exists()
+    assert legacy_cursor.read_bytes() == b"1"
+    assert staged_cursor.read_bytes() == b"1"
     assert verify_backup(directory, spec.backup_sources, request_digest, unchanged=True) == backup
 
     # 用既有记录夹具表示旧程序确已恢复；不执行真实包替换或服务恢复。
@@ -420,17 +439,11 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
     JobStatus(directory.name, Phase.RESTORED, 2, True,
               "Fixture: original service restored", int(time.time())).save(directory)
 
-    from nanobot.data_access import legacy_handoff_previous_job_restored
-
-    # 候选版本写入的 activation 不能冒充旧服务的恢复记录。
-    write_record(directory / "activation.json", {
-        "plan_id": spec.plan_id,
-        restored.id: {**asdict(restored.health_identity), "version": spec.version},
-    })
-    assert not legacy_handoff_previous_job_restored(
-        workspace, job_id=spec.plan_id, participant=restored.id,
-    )
-    write_record(directory / "activation.json", activation)
+    # 恢复后的旧程序禁用 Dream 时会把旧游标推进到历史中的最新位置。
+    legacy_cursor.write_bytes(b"2")
+    legacy["memory/.dream_cursor"] = b"2"
+    assert legacy_cursor.read_bytes() == b"2"
+    assert staged_cursor.read_bytes() == b"1"
 
     with data_access((item.path for item in spec.backup_sources), job_id=spec.plan_id) as handoff:
         handoff.release_reservation()
@@ -444,6 +457,7 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
     retry_backup = ensure_backup(
         retry_directory, retry_spec.backup_sources, retry_digest, mutated=False,
     )
+    assert _backup_file_bytes(retry_backup, legacy_cursor) == b"2"
     retry_claimed = []
     verification_calls = 0
 
@@ -461,8 +475,10 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
         update_profile, finalize_workspace_migration = retry_claimed[0]
         assert update_profile is not None
         _assert_workspace_files(workspace, legacy)
+        assert legacy_cursor.read_bytes() == b"2"
+        assert staged_cursor.read_bytes() == b"2"
         require_unchanged_user_data(retry_directory, spec_arg)
-        assert verify_backup(directory, spec.backup_sources, request_digest, unchanged=True) == backup
+        assert verify_backup(directory, spec.backup_sources, request_digest) == backup
         marker_now = json.loads(
             (workspace / ".agents/handoff.json").read_text(encoding="utf-8")
         )
@@ -471,6 +487,8 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
         if verification_calls == 1:
             assert maintenance is True
             assert not (retry_directory / "activation.json").exists()
+            assert legacy_cursor.read_bytes() == b"2"
+            assert staged_cursor.read_bytes() == b"2"
             return [update_profile]
 
         assert verification_calls == 2
@@ -481,6 +499,8 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
         assert activation[restored.id] == asdict(update_profile.health_identity)
         assert callable(finalize_workspace_migration)
         finalize_workspace_migration()
+        assert not legacy_cursor.exists()
+        assert staged_cursor.read_bytes() == b"2"
         assert json.loads(
             (workspace / ".agents/state.json").read_text(encoding="utf-8")
         )["migration_summary"]["legacy_handoff_job_id"] == retry_directory.name
@@ -502,6 +522,25 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
     assert not (workspace / "notes.txt").exists()
     assert (workspace / "default/prompts/README.md").read_bytes() == XM5_PROMPT_README
     assert (workspace / "default/notes.txt").read_bytes() == legacy["notes.txt"]
+    assert not (workspace / "memory").exists()
+    assert staged_cursor.read_bytes() == b"2"
+    assert _backup_file_bytes(backup, legacy_cursor) == b"1"
+    assert _backup_file_bytes(retry_backup, legacy_cursor) == b"2"
+
+    from nanobot.update_restart import legacy_handoff_previous_job_restored
+
+    # 候选版本写入的 activation 不能冒充旧服务的恢复记录。
+    write_record(directory / "activation.json", {
+        "plan_id": spec.plan_id,
+        restored.id: {**asdict(restored.health_identity), "version": spec.version},
+    })
+    assert not legacy_handoff_previous_job_restored(
+        workspace, job_id=spec.plan_id, participant=restored.id,
+    )
+    write_record(directory / "activation.json", activation)
+    assert legacy_handoff_previous_job_restored(
+        workspace, job_id=spec.plan_id, participant=restored.id,
+    )
 
 
 @pytest.mark.parametrize("conflict", [".agents", "default", "after_grant"])

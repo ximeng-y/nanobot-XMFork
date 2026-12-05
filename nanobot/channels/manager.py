@@ -244,6 +244,12 @@ class ChannelManager:
                 subagent_manager=self._webui_subagent_manager,
                 discard_session=self._webui_discard_session,
                 bots=self._build_bots_gateway_service(),
+                global_store=(
+                    self.bot_runtime.global_store if self.bot_runtime is not None else None
+                ),
+                local_store=(
+                    self.bot_runtime.local_store if self.bot_runtime is not None else None
+                ),
                 logger=logger,
             )
             kwargs["gateway"] = gateway

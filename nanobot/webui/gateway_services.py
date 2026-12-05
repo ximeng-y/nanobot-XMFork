@@ -28,6 +28,7 @@ from nanobot.webui.workspaces import WebUIWorkspaceController
 from nanobot.webui.ws_http import GatewayHTTPHandler
 
 if TYPE_CHECKING:
+    from nanobot.agent.memory import MemoryStore
     from nanobot.agent.subagent import SubagentManager
     from nanobot.bus.queue import MessageBus
     from nanobot.channels.websocket.runtime import WebSocketConfig
@@ -80,6 +81,8 @@ def build_gateway_services(
     cron_pending_job_ids: Callable[[str], set[str]] | None = None,
     local_trigger_pending_ids: Callable[[str], set[str]] | None = None,
     bots: BotsGatewayService | None = None,
+    global_store: Callable[[], MemoryStore] | None = None,
+    local_store: Callable[[str], MemoryStore] | None = None,
     channel_feature_action: Callable[..., Any] | None = None,
     channel_runtime_status: Callable[[], dict[str, Any]] | None = None,
     mcp_runtime_status: Callable[[], Mapping[str, str]] | None = None,
@@ -136,6 +139,8 @@ def build_gateway_services(
     memory = WebUIMemoryService(
         workspace_path,
         bot_workspace=(bots.bot_workspace if bots is not None else None),
+        global_store=global_store,
+        local_store=local_store,
     )
     uploads = AttachmentHTTP(AttachmentStore(
         attachments.data_dir / "media" / "websocket",

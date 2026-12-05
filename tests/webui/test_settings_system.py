@@ -117,6 +117,37 @@ def test_channel_rebind_without_values_preserves_credentials() -> None:
     assert config.channels.matrix["bot_id"] == "new-bot"
 
 
+@pytest.mark.parametrize("bot_id", ["new-bot", None])
+def test_feishu_instance_binding_is_base_channel_state(bot_id: str | None) -> None:
+    config = Config.model_validate({
+        "channels": {"feishu": {
+            "bot_id": "old-bot",
+            "instances": [
+                {"id": "default", "appId": "fake-first", "appSecret": "fake-first-secret"},
+                {
+                    "id": "secondary", "appId": "fake-second", "appSecret": "fake-second-secret",
+                    "domain": "lark", "streaming": False, "allowFrom": ["fake-user"],
+                },
+            ],
+        }},
+    })
+    saved = save_channel_config_values(
+        config, "feishu", {}, "secondary",
+        load_channel_plugin=load_channel_plugin, bot_id=bot_id,
+    )
+    assert saved == ["bot_id"]
+    assert config.channels.feishu["bot_id"] == bot_id
+    assert all("bot_id" not in instance for instance in config.channels.feishu["instances"])
+    first, second = config.channels.feishu["instances"]
+    assert first["appId"] == "fake-first"
+    assert first["appSecret"] == "fake-first-secret"
+    assert second["appId"] == "fake-second"
+    assert second["appSecret"] == "fake-second-secret"
+    assert second["domain"] == "lark"
+    assert second["streaming"] is False
+    assert second["allowFrom"] == ["fake-user"]
+
+
 @pytest.mark.parametrize("existing_key", ["showCompactionNotices", "show_compaction_notices"])
 def test_compaction_notice_webui_contract_and_config_round_trip(existing_key, tmp_path):
     name = "qq"

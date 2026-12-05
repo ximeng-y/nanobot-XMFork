@@ -271,9 +271,14 @@ def save_channel_config_values(
         return []
 
     section = getattr(config.channels, name, None)
+    instance_section = (
+        {key: value for key, value in cast(dict[str, Any], section).items() if key != "bot_id"}
+        if isinstance(section, dict)
+        else section
+    )
     channel_config = channel_instance_config(
         plugin,
-        section,
+        instance_section,
         instance_id=instance_id,
     )
     saved: list[str] = []
@@ -298,15 +303,10 @@ def save_channel_config_values(
         )
         saved.append(raw_key)
 
-    if bot_id is not _UNSET:
-        normalized_bot_id = bot_id.strip() if isinstance(bot_id, str) else None
-        channel_config["bot_id"] = normalized_bot_id or None
-        saved.append("bot_id")
-
     try:
         updated_section = channel_update_instance_config(
             plugin,
-            section,
+            instance_section,
             channel_config,
             instance_id=instance_id,
         )
@@ -315,6 +315,13 @@ def save_channel_config_values(
             f"Invalid {name} configuration: {exc}",
             status=400,
         ) from exc
+    # Bot 绑定属于基础渠道；实例规范化后恢复顶层值，与实例字段一起保存。
+    if bot_id is not _UNSET:
+        normalized_bot_id = bot_id.strip() if isinstance(bot_id, str) else None
+        updated_section["bot_id"] = normalized_bot_id or None
+        saved.append("bot_id")
+    elif isinstance(section, dict) and "bot_id" in section:
+        updated_section["bot_id"] = section["bot_id"]
     setattr(config.channels, name, updated_section)
     return saved
 

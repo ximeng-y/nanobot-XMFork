@@ -7,9 +7,12 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nanobot.agent.memory_imports import MemoryImportError, MemoryImportStore, is_path_link
+
+if TYPE_CHECKING:
+    from nanobot.agent.memory import MemoryStore
 
 _GLOBAL_RESIDENT_PATHS = (
     "SOUL.md",
@@ -37,7 +40,8 @@ class MemoryAPIError(ValueError):
 class _MemorySurface:
     scope: str
     workspace: Path
-    resident_paths: tuple[str, ...]
+    resident_paths: dict[str, Path]
+    wiki_root: Path
     imports: MemoryImportStore
 
 
@@ -49,14 +53,19 @@ class WebUIMemoryService:
         workspace: Path,
         *,
         bot_workspace: Callable[[str], Path | None] | None = None,
+        global_store: Callable[[], MemoryStore] | None = None,
+        local_store: Callable[[str], MemoryStore] | None = None,
     ):
         self.workspace = Path(workspace).expanduser().resolve()
         self._bot_workspace = bot_workspace
+        self._local_store = local_store
         self._surfaces: dict[str, _MemorySurface] = {}
-        self._global = self._surface_for_workspace(
-            "global",
-            self.workspace,
-            _GLOBAL_RESIDENT_PATHS,
+        self._global = (
+            self._surface_for_store("global", global_store())
+            if global_store is not None
+            else self._surface_for_workspace(
+                "global", self.workspace, _GLOBAL_RESIDENT_PATHS,
+            )
         )
         self._surfaces["global"] = self._global
 
@@ -79,8 +88,25 @@ class WebUIMemoryService:
         return _MemorySurface(
             scope=scope,
             workspace=root,
-            resident_paths=resident_paths,
+            resident_paths={path: root / path for path in resident_paths},
+            wiki_root=root / "memory" / "wiki",
             imports=MemoryImportStore(root),
+        )
+
+    @staticmethod
+    def _surface_for_store(scope: str, store: MemoryStore) -> _MemorySurface:
+        paths = {"USER.md": store.user_file, "memory/MEMORY.md": store.memory_file}
+        if scope == "global":
+            if store.soul_file is not None:
+                paths["SOUL.md"] = store.soul_file
+        else:
+            paths["AGENTS.md"] = store.workspace / "AGENTS.md"
+        return _MemorySurface(
+            scope=scope,
+            workspace=store.workspace,
+            resident_paths=paths,
+            wiki_root=store.wiki_dir,
+            imports=store.imports,
         )
 
     @staticmethod
@@ -111,6 +137,8 @@ class WebUIMemoryService:
             raise MemoryAPIError(404, "Bot not found")
         # Bot workspaces are resolved from the live registry on every request so
         # a soft-deleted Bot cannot keep serving cached memory.
+        if self._local_store is not None:
+            return self._surface_for_store(name, self._local_store(bot_id))
         return self._surface_for_workspace(name, workspace, _BOT_RESIDENT_PATHS)
 
     @staticmethod
@@ -150,16 +178,17 @@ class WebUIMemoryService:
         normalized = "/".join(parts)
         if normalized in surface.resident_paths:
             root = surface.workspace
-            relative = parts
+            relative = surface.resident_paths[normalized].relative_to(root).parts
         elif (
             len(parts) >= 3
             and parts[0] == "memory"
             and parts[1] == "wiki"
             and parts[-1].lower().endswith(".md")
         ):
-            root = surface.workspace / "memory" / "wiki"
+            root = surface.wiki_root
             relative = parts[2:]
-            if self._path_has_links(surface.workspace, parts[:2]):
+            wiki_parts = root.relative_to(surface.workspace).parts
+            if self._path_has_links(surface.workspace, wiki_parts):
                 raise MemoryAPIError(404, "Memory document not found")
         else:
             raise MemoryAPIError(404, "Memory document not found")
@@ -180,17 +209,19 @@ class WebUIMemoryService:
     def _documents(self, surface: _MemorySurface) -> list[dict[str, str]]:
         paths: list[str] = []
         for relative in surface.resident_paths:
-            parts = relative.split("/")
-            if self._path_has_links(surface.workspace, parts):
+            try:
+                self._document_path(surface, relative)
+            except MemoryAPIError:
                 continue
-            path = surface.workspace.joinpath(*parts)
-            if path.is_file():
-                paths.append(relative)
+            paths.append(relative)
 
-        wiki_root = surface.workspace / "memory" / "wiki"
+        wiki_root = surface.wiki_root
         if (
             wiki_root.is_dir()
-            and not self._path_has_links(surface.workspace, ["memory", "wiki"])
+            and not is_path_link(surface.workspace)
+            and not self._path_has_links(
+                surface.workspace, wiki_root.relative_to(surface.workspace).parts,
+            )
         ):
             for directory, dirnames, filenames in os.walk(wiki_root, followlinks=False):
                 base = Path(directory)
@@ -207,7 +238,7 @@ class WebUIMemoryService:
                     path = base / filename
                     if is_path_link(path) or not path.is_file():
                         continue
-                    relative = path.relative_to(surface.workspace).as_posix()
+                    relative = f"memory/wiki/{path.relative_to(wiki_root).as_posix()}"
                     if self._parts(relative) is not None:
                         paths.append(relative)
         return [{"path": path} for path in sorted(set(paths))]

@@ -274,14 +274,15 @@ class WebUICommandRouter:
             return
         if not isinstance(raw_scope, Mapping):
             raise WorkspaceScopeError("invalid workspace scope", status=400)
-        raw_path = raw_scope.get("project_path") or raw_scope.get("path")
+        scope = cast(Mapping[str, object], raw_scope)
+        raw_path = scope.get("project_path") or scope.get("path")
         if raw_path is not None:
             if not isinstance(raw_path, str) or not raw_path:
                 raise WorkspaceScopeError("invalid project path", status=400)
             requested_path = Path(raw_path).expanduser().resolve(strict=False)
             if requested_path != identity.workspace_scope.project_path:
                 raise WorkspaceScopeError("project_locked", status=409)
-        raw_mode = raw_scope.get("access_mode")
+        raw_mode = scope.get("access_mode")
         if raw_mode not in (None, "", "default") and raw_mode != identity.access_mode:
             raise WorkspaceScopeError("bot_access_mode_mismatch", status=409)
 
@@ -290,10 +291,11 @@ class WebUICommandRouter:
         raw_scope = envelope.get(WORKSPACE_SCOPE_METADATA_KEY)
         if not isinstance(raw_scope, Mapping):
             raise WorkspaceScopeError("workspace_scope is required", status=400)
-        extra = set(raw_scope) - {"access_mode"}
+        scope = cast(Mapping[str, object], raw_scope)
+        extra = set(scope) - {"access_mode"}
         if extra:
             raise WorkspaceScopeError("project_locked", status=409)
-        access_mode = raw_scope.get("access_mode")
+        access_mode = scope.get("access_mode")
         if access_mode not in {"restricted", "full"}:
             raise WorkspaceScopeError(
                 "access_mode must be 'restricted' or 'full'",
@@ -615,7 +617,7 @@ class WebUICommandRouter:
             return
         if command_type == "new_temporary_chat":
             new_id = str(uuid.uuid4())
-            identity: WebUIChatBotIdentity | None = None
+            identity = None
             try:
                 if self._bots is not None:
                     identity = await self._bots.stage_new_chat(

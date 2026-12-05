@@ -581,16 +581,14 @@ async def test_channel_rebind_updates_runtime_binding_and_broadcasts_refresh(
     monkeypatch,
 ):
     monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path / "data")
-    bindings: dict[tuple[str, str], str | None] = {}
+    bindings: dict[str, str | None] = {}
     registry = FakeRegistry(tmp_path / "bots")
     services = build_services(
         tmp_path,
         registry,
-        channel_bot_id=lambda channel, instance_id: bindings.get(
-            (channel, instance_id)
-        ),
+        channel_bot_id=bindings.get,
         channel_bot_changed=lambda channel, instance_id, bot_id: bindings.__setitem__(
-            (channel, instance_id),
+            channel,
             bot_id,
         ),
     )
@@ -625,7 +623,7 @@ async def test_channel_rebind_updates_runtime_binding_and_broadcasts_refresh(
         assert response["ok"] is True
         assert response["result"]["bot_id"] == "default"
         assert any(event.get("event") == "bots_updated" for event in events)
-        assert bindings[("discord", "default")] == "default"
+        assert bindings["discord"] == "default"
         config = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
         assert config["channels"]["discord"]["bot_id"] == "default"
     finally:
@@ -689,16 +687,14 @@ async def test_enable_and_connect_create_missing_channel_bots(
         lambda self: connector,
     )
 
-    bindings: dict[tuple[str, str], str | None] = {}
+    bindings: dict[str, str | None] = {}
     registry = FakeRegistry(tmp_path / "bots")
     services = build_services(
         tmp_path,
         registry,
-        channel_bot_id=lambda channel, instance_id: bindings.get(
-            (channel, instance_id)
-        ),
+        channel_bot_id=bindings.get,
         channel_bot_changed=lambda channel, instance_id, bot_id: bindings.__setitem__(
-            (channel, instance_id),
+            channel,
             bot_id,
         ),
     )
@@ -747,9 +743,7 @@ async def test_external_sessions_are_listed_read_only_and_private_keys_hidden(tm
         registry,
         session_manager=manager,
         source_channel=lambda key: "qq" if key.startswith("qq:") else None,
-        channel_bot_id=lambda channel, instance_id: (
-            "custom-1" if channel == "qq" and instance_id == "default" else None
-        ),
+        channel_bot_id=lambda channel: "custom-1" if channel == "qq" else None,
     )
     connection = SimpleNamespace(remote_address=("127.0.0.1", 12345))
     channel = WebSocketChannel(

@@ -6,7 +6,7 @@ import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, ParamSpec, Protocol, TypeVar, cast
 
 from loguru import logger as default_logger
 
@@ -36,12 +36,8 @@ _EXTERNAL_KEY_DENYLIST = frozenset({
     "tui",
     "webui",
 })
-_RESERVED_BOT_FIELDS = frozenset({
-    "persona_summary",
-    "has_local_memory",
-    "bound_channels",
-    "default_model_missing",
-})
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
 
 class BotsAPIError(ValueError):
@@ -54,12 +50,24 @@ class BotsAPIError(ValueError):
         self.kind = kind
 
 
+class BotProfileLike(Protocol):
+    """网关使用的 Bot 档案字段，由核心档案和测试夹具共同提供。"""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def deleted_at(self) -> str | None: ...
+
+    def to_dict(self) -> dict[str, object]: ...
+
+
 class BotRegistryLike(Protocol):
     """The public surface supplied by ``nanobot.bots.registry.BotRegistry``."""
 
-    def get(self, bot_id: str, *, include_deleted: bool = False) -> Any | None: ...
+    def get(self, bot_id: str, *, include_deleted: bool = False) -> BotProfileLike | None: ...
 
-    def list(self, *, include_deleted: bool = False) -> list[Any]: ...
+    def list(self, *, include_deleted: bool = False) -> Sequence[BotProfileLike]: ...
 
     def bot_dir(self, bot_id: str) -> Path: ...
 
@@ -72,7 +80,7 @@ class BotRegistryLike(Protocol):
         default_model_preset: str | None = None,
         access_mode: str | None = None,
         memory: Mapping[str, object] | None = None,
-    ) -> Any: ...
+    ) -> BotProfileLike: ...
 
     def update(
         self,
@@ -84,9 +92,9 @@ class BotRegistryLike(Protocol):
         default_model_preset: str | None | object = ...,
         access_mode: str | None = None,
         memory: Mapping[str, object] | None = None,
-    ) -> Any: ...
+    ) -> BotProfileLike: ...
 
-    def duplicate(self, source_bot_id: str, *, name: str | None = None) -> Any: ...
+    def duplicate(self, source_bot_id: str, *, name: str | None = None) -> BotProfileLike: ...
 
     def delete(
         self,
@@ -94,7 +102,7 @@ class BotRegistryLike(Protocol):
         *,
         delete_workspace_dir: bool = False,
         active_channels: Collection[str] = (),
-    ) -> Any: ...
+    ) -> BotProfileLike: ...
 
     def read_avatar(self, bot_id: str) -> Any: ...
 
@@ -108,7 +116,7 @@ class BotRegistryLike(Protocol):
         default_model_preset: str | None = None,
         access_mode: str | None = None,
         memory: Mapping[str, object] | None = None,
-    ) -> Any: ...
+    ) -> BotProfileLike: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,8 +255,6 @@ class BotsGatewayService:
         result = self._sync_memory(bot_id, cast(str, mode))
         if inspect.isawaitable(result):
             result = await result
-        if not isinstance(result, Mapping):
-            raise BotsAPIError(500, "Bot memory sync returned an invalid result")
         payload = dict(result)
         payload.setdefault("status", "ok")
         return payload
@@ -295,10 +301,11 @@ class BotsGatewayService:
             return None
 
     def channel_bot_id(self, channel: str, instance_id: str = "default") -> str | None:
+        """实例参数供渠道设置调用，Bot 绑定始终按基础渠道查询。"""
         if self._channel_bot_id is None:
             return None
         try:
-            value = self._channel_bot_id(channel, instance_id)
+            value = self._channel_bot_id(channel)
         except Exception:
             self._logger.exception("failed to resolve Bot binding for channel '{}'", channel)
             return None
@@ -360,7 +367,9 @@ class BotsGatewayService:
             if not isinstance(session_key, str):
                 continue
             raw_metadata = row.get("metadata")
-            metadata = cast(Mapping[str, Any], raw_metadata) if isinstance(raw_metadata, Mapping) else {}
+            metadata: Mapping[str, object] = (
+                cast(Mapping[str, object], raw_metadata) if isinstance(raw_metadata, Mapping) else {}
+            )
             access = self._project_session(session_key, metadata, profiles)
             if access is not None:
                 projected[session_key] = access
@@ -369,7 +378,7 @@ class BotsGatewayService:
     async def project_session(
         self,
         session_key: str,
-        metadata: Mapping[str, Any],
+        metadata: Mapping[str, object],
     ) -> BotSessionAccess | None:
         profiles = {
             profile_id: profile
@@ -492,25 +501,25 @@ class BotsGatewayService:
         for chat_id in chat_ids:
             self.discard_draft(chat_id)
 
-    def _create_bot(self, payload: Mapping[str, Any]) -> Any:
+    def _create_bot(self, payload: Mapping[str, Any]) -> BotProfileLike:
         kwargs = self._mutation_kwargs(payload, create=True)
         return self.registry.create(cast(str, kwargs.pop("name")), **kwargs)
 
-    def _update_bot(self, payload: Mapping[str, Any]) -> Any:
+    def _update_bot(self, payload: Mapping[str, Any]) -> BotProfileLike:
         bot_id = _required_bot_id(payload.get("bot_id"))
         kwargs = self._mutation_kwargs(payload, create=False)
         if not kwargs:
             raise BotsAPIError(400, "no Bot fields to update")
         return self.registry.update(bot_id, **kwargs)
 
-    def _duplicate_bot(self, payload: Mapping[str, Any]) -> Any:
+    def _duplicate_bot(self, payload: Mapping[str, Any]) -> BotProfileLike:
         source_bot_id = _required_bot_id(payload.get("source_bot_id"))
         name = payload.get("name")
         if name is not None and not isinstance(name, str):
             raise BotsAPIError(400, "name must be a string")
         return self.registry.duplicate(source_bot_id, name=name)
 
-    def _delete_bot(self, payload: Mapping[str, Any]) -> Any:
+    def _delete_bot(self, payload: Mapping[str, Any]) -> BotProfileLike:
         bot_id = _required_bot_id(payload.get("bot_id"))
         delete_workspace_dir = payload.get("delete_workspace_dir", False)
         if not isinstance(delete_workspace_dir, bool):
@@ -524,7 +533,7 @@ class BotsGatewayService:
             active_channels=active_channels,
         )
 
-    def _update_avatar(self, payload: Mapping[str, Any]) -> Any:
+    def _update_avatar(self, payload: Mapping[str, Any]) -> BotProfileLike:
         bot_id = _required_bot_id(payload.get("bot_id"))
         avatar = payload.get("avatar")
         if not isinstance(avatar, Mapping):
@@ -582,7 +591,7 @@ class BotsGatewayService:
             kwargs["memory"] = cast(Mapping[str, object], memory)
         return kwargs
 
-    def _summary(self, profile: Any, *, deleted: bool = False) -> dict[str, Any]:
+    def _summary(self, profile: BotProfileLike, *, deleted: bool = False) -> dict[str, object]:
         data = self._profile_data(profile)
         bot_id = cast(str, data["id"])
         persona_summary = ""
@@ -599,20 +608,10 @@ class BotsGatewayService:
         })
         return data
 
-    def _profile_data(self, profile: Any) -> dict[str, Any]:
-        if hasattr(profile, "to_dict"):
-            raw = profile.to_dict()
-        elif isinstance(profile, Mapping):
-            raw = dict(profile)
-        else:
-            raise BotsAPIError(500, "Bot registry returned an invalid profile")
-        if not isinstance(raw, Mapping):
-            raise BotsAPIError(500, "Bot registry returned an invalid profile")
-        data = dict(raw)
-        data.update({key: data[key] for key in _RESERVED_BOT_FIELDS if key in data})
-        return data
+    def _profile_data(self, profile: BotProfileLike) -> dict[str, object]:
+        return profile.to_dict()
 
-    def _active_profile(self, bot_id: str) -> Any:
+    def _active_profile(self, bot_id: str) -> BotProfileLike:
         _validate_bot_id(bot_id)
         profile = self._registry_call(self.registry.get, bot_id)
         if profile is None or getattr(profile, "deleted_at", None) is not None:
@@ -636,7 +635,7 @@ class BotsGatewayService:
         except Exception:
             self._logger.exception("failed to list channel bindings for Bot '{}'", bot_id)
             return []
-        return sorted({item for item in channels if isinstance(item, str) and item})
+        return sorted({item for item in channels if item})
 
     def _model_missing(self, preset: object) -> bool:
         if preset is None:
@@ -654,8 +653,8 @@ class BotsGatewayService:
     def _project_session(
         self,
         session_key: str,
-        metadata: Mapping[str, Any],
-        profiles: Mapping[str, Any],
+        metadata: Mapping[str, object],
+        profiles: Mapping[str, BotProfileLike],
     ) -> BotSessionAccess | None:
         source_channel = self.source_channel_for_key(session_key)
         if source_channel is None:
@@ -702,8 +701,8 @@ class BotsGatewayService:
 
     def _scope_for_session_profile(
         self,
-        profile: Any | None,
-        metadata: Mapping[str, Any],
+        profile: BotProfileLike | None,
+        metadata: Mapping[str, object],
     ) -> WorkspaceScope | None:
         if profile is None:
             return None
@@ -715,7 +714,7 @@ class BotsGatewayService:
         except Exception:
             return None
 
-    def _session_profile_model(self, profile: Any | None) -> tuple[str | None, bool]:
+    def _session_profile_model(self, profile: BotProfileLike | None) -> tuple[str | None, bool]:
         if profile is None:
             return None, False
         data = self._profile_data(profile)
@@ -727,7 +726,7 @@ class BotsGatewayService:
 
     def _identity(
         self,
-        profile: Any,
+        profile: BotProfileLike,
         scope: WorkspaceScope,
         *,
         locked: bool,
@@ -745,7 +744,7 @@ class BotsGatewayService:
             default_model_missing=model_missing,
         )
 
-    def _scope_for_profile(self, profile: Any, access_mode: object) -> WorkspaceScope:
+    def _scope_for_profile(self, profile: BotProfileLike, access_mode: object) -> WorkspaceScope:
         data = self._profile_data(profile)
         bot_id = cast(str, data["id"])
         requested = data.get("access_mode", "restricted") if access_mode in (None, "", "default") else access_mode
@@ -767,59 +766,43 @@ class BotsGatewayService:
             raise BotsAPIError(503, "default Bot is unavailable")
         return Path(self.registry.bot_dir("default")).expanduser().resolve(strict=False)
 
-    async def _read_metadata(self, chat_id: str) -> Mapping[str, Any] | None:
+    async def _read_metadata(self, chat_id: str) -> Mapping[str, object] | None:
         if self._sessions is None:
             return None
         snapshot = await self._sessions.state.read_metadata(webui_session_key(chat_id))
         if snapshot is None:
             return None
         metadata = snapshot.get("metadata")
-        return cast(Mapping[str, Any], metadata) if isinstance(metadata, Mapping) else {}
+        return cast(Mapping[str, object], metadata) if isinstance(metadata, Mapping) else {}
 
     @staticmethod
-    def _metadata_bot_id(metadata: Mapping[str, Any]) -> str:
+    def _metadata_bot_id(metadata: Mapping[str, object]) -> str:
         value = metadata.get("bot_id")
         return value if isinstance(value, str) and _BOT_ID_RE.fullmatch(value) else "default"
 
     @staticmethod
-    def _metadata_bot_name(metadata: Mapping[str, Any], bot_id: str) -> str:
+    def _metadata_bot_name(metadata: Mapping[str, object], bot_id: str) -> str:
         value = metadata.get("bot_name_snapshot")
         return value if isinstance(value, str) and value else bot_id
 
     @staticmethod
-    def _metadata_access_mode(metadata: Mapping[str, Any], default: str) -> str:
+    def _metadata_access_mode(metadata: Mapping[str, object], default: str) -> str:
         raw_scope = metadata.get("workspace_scope")
         if isinstance(raw_scope, Mapping):
-            value = raw_scope.get("access_mode")
+            scope = cast(Mapping[str, object], raw_scope)
+            value = scope.get("access_mode")
             if value in {"restricted", "full"}:
                 return cast(str, value)
         return default
 
-    def _scope_from_metadata(self, metadata: Mapping[str, Any]) -> WorkspaceScope | None:
-        raw_scope = metadata.get("workspace_scope")
-        if not isinstance(raw_scope, Mapping):
-            return None
-        try:
-            return build_workspace_scope(
-                raw_scope.get("project_path") or raw_scope.get("path") or self._default_workspace(),
-                raw_scope.get("access_mode", "restricted"),
-                source_channel="websocket",
-            )
-        except Exception:
-            return None
-
     @staticmethod
-    def _profile_name(profile: Any | None, fallback: str) -> str:
+    def _profile_name(profile: BotProfileLike | None, fallback: str) -> str:
         if profile is None:
             return fallback
-        if isinstance(profile, Mapping):
-            name = profile.get("name")
-        else:
-            name = getattr(profile, "name", None)
-        return name if isinstance(name, str) and name else fallback
+        return profile.name or fallback
 
     @staticmethod
-    def _registry_call(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    def _registry_call(call: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
         try:
             return call(*args, **kwargs)
         except Exception as exc:

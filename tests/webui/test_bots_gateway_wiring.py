@@ -20,6 +20,7 @@ from nanobot.channels.plugin import ChannelPlugin, load_channel_package
 from nanobot.config.loader import save_config
 from nanobot.config.schema import Config
 from nanobot.session.manager import SessionManager
+from nanobot.webui.bots_api import BotsGatewayService
 from nanobot.webui.transcript import session_display_facts
 
 
@@ -192,6 +193,23 @@ async def test_websocket_manager_assembles_bot_gateway_from_shared_runtime(
     assert [call["mode"] for call in calls] == ["merge", "overwrite"]
     assert calls[0]["source"] is fixture.runtime.local_store(bot_id)
     assert calls[0]["destination"] is fixture.runtime.global_store()
+
+
+def test_bot_gateway_resolves_runtime_binding_by_base_channel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _build_manager(tmp_path, monkeypatch, qq_enabled=True)
+    bots = BotsGatewayService(
+        fixture.registry,
+        channel_bot_id=fixture.runtime.channel_binding,
+    )
+
+    assert bots.channel_bot_id("qq") == "channel_qq"
+    assert bots.channel_bot_id("qq", "secondary") == "channel_qq"
+    writer = fixture.registry.create("Writer")
+    fixture.runtime.bind_channel("qq", writer.id)
+    assert bots.resolve_channel_bot("qq", "secondary", None, True) == writer.id
 
 
 def test_channel_rebind_refreshes_runtime_without_writing_config_twice(

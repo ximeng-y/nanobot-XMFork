@@ -1013,7 +1013,9 @@ class GatewayHTTPHandler:
             return _http_error(503, "session manager unavailable")
         snapshot = await self.session_manager.state.read_metadata(decoded_key)
         metadata = snapshot.get("metadata") if snapshot is not None else None
-        if not isinstance(metadata, dict) or not self.session_manager.types.public_history(metadata):
+        if not isinstance(metadata, dict):
+            return _http_error(404, "session not found")
+        if not self.session_manager.types.public_history(cast(dict[str, object], metadata)):
             return _http_error(404, "session not found")
         return decoded_key
 
@@ -1447,12 +1449,8 @@ class GatewayHTTPHandler:
         if self.bots is not None and self.session_manager is not None:
             metadata = (
                 self.session_manager.get_cached_metadata(decoded_key)
-                if self.session_manager is not None
-                else None
             ) or (
                 self.session_manager.read_session_metadata(decoded_key)
-                if self.session_manager is not None
-                else {}
             ) or {}
             access = self.bots.project_sessions([
                 {"key": decoded_key, "metadata": metadata},
@@ -1628,10 +1626,9 @@ class GatewayHTTPHandler:
                 return MutationResult.failure(404, "session not found")
             snapshot = await self.session_manager.state.read_metadata(decoded_key)
             metadata = snapshot.get("metadata") if snapshot is not None else None
-            if (
-                not isinstance(metadata, dict)
-                or not self.session_manager.types.public_history(metadata)
-            ):
+            if not isinstance(metadata, dict):
+                return MutationResult.failure(404, "session not found")
+            if not self.session_manager.types.public_history(cast(dict[str, object], metadata)):
                 return MutationResult.failure(404, "session not found")
         delete_automations = (_mutation_text(params, "delete_automations") or "").lower()
         automation_jobs = self.automation_routes.session_jobs(decoded_key)

@@ -17,6 +17,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
@@ -32,6 +33,7 @@ from nanobot.command.application import builtin_command_palette
 from nanobot.context_graph import ContextGraph
 from nanobot.runtime_admission import RuntimeMaintenanceError
 from nanobot.security.workspace_access import WorkspaceScope, WorkspaceScopeError
+from nanobot.session.conversation import ConversationTree
 from nanobot.session.display_history import HistoryReader
 from nanobot.session.manager import SessionManager
 from nanobot.session.session_handles import (
@@ -133,6 +135,7 @@ from nanobot.webui.skills_marketplace import (
 from nanobot.webui.star_prompt import update_star_prompt
 from nanobot.webui.transcript import (
     TranscriptReplayStats,
+    build_conversation_thread_response,
     build_session_thread_response,
     build_webui_thread_response,
     build_webui_trace_detail_response,
@@ -511,7 +514,7 @@ class GatewayHTTPHandler:
                 return await self.settings_routes.dispatch_mutation(connection, headers, action, params)
             # The operation outlives its socket; hold admission until the write ends.
             with self.bus.admission.activity():
-                if self.bots is not None and action != "session.delete":
+                if self.bots is not None:
                     session_keys = (
                         payload.get("session_key"),
                         payload.get("key"),
@@ -544,7 +547,7 @@ class GatewayHTTPHandler:
                     except MemoryAPIError as exc:
                         return MutationResult.failure(exc.status, exc.message)
                     return MutationResult.success({"entry": entry})
-                if action == "memory.archive.delete":
+                if action in {"memory.archive.delete", "memory.delete_archived"}:
                     requested_ids = payload.get("ids")
                     if not isinstance(requested_ids, list):
                         return MutationResult.failure(400, "Invalid imported file IDs")
@@ -747,7 +750,7 @@ class GatewayHTTPHandler:
             if avatar_match is not None:
                 bot_id = unquote(avatar_match.group(1))
                 query = _parse_query(request.path)
-                if set(query) - {"v"}:
+                if set(query) - {"v", "token"}:
                     raise BotsAPIError(400, "Unexpected query parameters")
                 versions = query.get("v", [])
                 if len(versions) > 1:
@@ -1002,10 +1005,10 @@ class GatewayHTTPHandler:
     ) -> str | Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
-        decoded_key = _decode_api_key(raw_key)
-        if decoded_key is None:
-            return _http_error(400, "invalid session key")
+        decoded_key = unquote(raw_key)
         if _is_websocket_channel_session_key(decoded_key):
+            if _decode_api_key(raw_key) is None:
+                return _http_error(400, "invalid session key")
             return decoded_key
         if self.bots is None or not self.bots.is_external_session_key(decoded_key):
             return _http_error(404, "session not found")
@@ -1148,7 +1151,7 @@ class GatewayHTTPHandler:
         return _http_json_response(data, extra_headers=_NO_STORE_HEADERS)
 
     async def _handle_session_context_get(self, request: WsRequest, key: str) -> Response:
-        decoded_key = self._authorize_websocket_session(request, key)
+        decoded_key = await self._authorize_history_session(request, key)
         if isinstance(decoded_key, Response):
             return decoded_key
         if self.session_manager is None:
@@ -1158,6 +1161,8 @@ class GatewayHTTPHandler:
             decoded_key,
         )
         if session is None:
+            return _http_error(404, "session not found")
+        if not self.session_manager.types.public_history(session.metadata):
             return _http_error(404, "session not found")
         return _http_json_response(session_context_payload(session))
 
@@ -1317,9 +1322,18 @@ class GatewayHTTPHandler:
             return decoded
         if self.session_manager is None:
             return _http_error(503, "session manager unavailable")
-        return await self.session_manager.state.project_history(
-            decoded, lambda history: project(request, decoded, history=history),
-        )
+        sessions = self.session_manager
+        def project_authorized(history: HistoryReader) -> _ProjectionResult | Response:
+            if not is_webui_session_key(decoded):
+                snapshot = sessions.read_session_metadata(decoded)
+                metadata = snapshot.get("metadata") if snapshot is not None else None
+                if not isinstance(metadata, dict) or not sessions.types.public_history(
+                    cast(dict[str, object], metadata),
+                ):
+                    return _http_error(404, "session not found")
+            return project(request, decoded, history=history)
+
+        return await self.session_manager.state.project_history(decoded, project_authorized)
 
     def _handle_prompt_index_get(self, request: WsRequest, decoded_key: str, *, history: HistoryReader) -> Response:
         from nanobot.webui.transcript import prompt_index_response, prompt_index_revision
@@ -1447,11 +1461,9 @@ class GatewayHTTPHandler:
             diagnostics.session_hash = hashlib.sha256(decoded_key.encode("utf-8")).hexdigest()[:12]
         access: BotSessionAccess | None = None
         if self.bots is not None and self.session_manager is not None:
-            metadata = (
-                self.session_manager.get_cached_metadata(decoded_key)
-            ) or (
-                self.session_manager.read_session_metadata(decoded_key)
-            ) or {}
+            snapshot = self.session_manager.read_session_metadata(decoded_key)
+            raw_metadata = snapshot.get("metadata") if snapshot is not None else None
+            metadata = cast(dict[str, Any], raw_metadata) if isinstance(raw_metadata, dict) else {}
             access = self.bots.project_sessions([
                 {"key": decoded_key, "metadata": metadata},
             ]).get(decoded_key)
@@ -1485,11 +1497,11 @@ class GatewayHTTPHandler:
             websocket_turn_wall_started_at,
         )
 
-        chat_id = decoded_key.split(":", 1)[1]
-        active_turn_started_at = websocket_turn_wall_started_at(chat_id)
-        active_turn_id = websocket_turn_id(chat_id)
+        chat_id = webui_chat_id(decoded_key)
+        active_turn_started_at = websocket_turn_wall_started_at(chat_id) if chat_id else None
+        active_turn_id = websocket_turn_id(chat_id) if chat_id else None
         active_turn_transcript_persistence_failed = (
-            websocket_turn_transcript_persistence_failed(chat_id)
+            websocket_turn_transcript_persistence_failed(chat_id) if chat_id else False
         )
         include_model_requests = _query_first(query, "include_model_requests") == "1"
         revision_variant = {
@@ -1518,8 +1530,33 @@ class GatewayHTTPHandler:
         from .conversation import conversation_attachment_refs
 
         conversation = self._read_session_conversation(decoded_key)
-        data = build_webui_thread_response(
-            decoded_key, history=history, include_model_requests=include_model_requests,
+        if not is_webui_session_key(decoded_key) and history.turn_count == 0:
+            # 普通渠道只保存 canonical 消息时，复用会话树的公开投影和分页索引。
+            assert self.session_manager is not None
+            session = self.session_manager.read_session_snapshot(decoded_key)
+            if session is None:
+                return _http_error(404, "session not found")
+            conversation = conversation or ConversationTree.from_messages(session.messages)
+            project_thread = partial(
+                build_conversation_thread_response,
+                decoded_key,
+                conversation,
+                history=history,
+                path_revision=session.revision,
+                history_generation=session.generation,
+            )
+        else:
+            project_thread = partial(
+                build_webui_thread_response,
+                decoded_key,
+                history=history,
+                session_messages_loader=lambda: self._read_session_messages(decoded_key),
+                session_version_loader=lambda: self._read_session_version(decoded_key),
+                stats=replay_stats,
+                conversation=conversation,
+            )
+        data = project_thread(
+            include_model_requests=include_model_requests,
             augment_user_media=lambda paths, local: self.media.augment_transcript_user_media(paths, local, session_key=decoded_key),
             augment_assistant_media=lambda paths: self.media.augment_transcript_media(
                 paths, session_key=decoded_key,
@@ -1529,8 +1566,6 @@ class GatewayHTTPHandler:
                 workspace_path=scope.project_path,
                 session_key=decoded_key,
             ),
-            session_messages_loader=lambda: self._read_session_messages(decoded_key),
-            session_version_loader=lambda: self._read_session_version(decoded_key),
             active_turn_started_at=active_turn_started_at,
             active_turn_id=active_turn_id,
             active_turn_transcript_persistence_failed=(
@@ -1540,8 +1575,6 @@ class GatewayHTTPHandler:
             direction=direction,
             before=before,
             after=after,
-            stats=replay_stats,
-            conversation=conversation,
             attachment_refs_for_node=(
                 lambda tree, node: conversation_attachment_refs(
                     tree, node, self.attachments
@@ -1619,17 +1652,12 @@ class GatewayHTTPHandler:
         if self.session_manager is None:
             return MutationResult.failure(503, "session manager unavailable")
         decoded_key = key
-        if _API_KEY_RE.fullmatch(decoded_key) is None:
-            return MutationResult.failure(400, "invalid session key")
         if not _is_websocket_channel_session_key(decoded_key):
             if self.bots is None or not self.bots.is_external_session_key(decoded_key):
                 return MutationResult.failure(404, "session not found")
-            snapshot = await self.session_manager.state.read_metadata(decoded_key)
-            metadata = snapshot.get("metadata") if snapshot is not None else None
-            if not isinstance(metadata, dict):
-                return MutationResult.failure(404, "session not found")
-            if not self.session_manager.types.public_history(cast(dict[str, object], metadata)):
-                return MutationResult.failure(404, "session not found")
+            return MutationResult.failure(409, "session_read_only", kind="session_read_only")
+        if _API_KEY_RE.fullmatch(decoded_key) is None:
+            return MutationResult.failure(400, "invalid session key")
         delete_automations = (_mutation_text(params, "delete_automations") or "").lower()
         automation_jobs = self.automation_routes.session_jobs(decoded_key)
         if automation_jobs and delete_automations not in {"1", "true", "yes"}:

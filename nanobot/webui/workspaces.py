@@ -25,7 +25,7 @@ from nanobot.security.workspace_access import (
     validate_workspace_scope_payload,
 )
 from nanobot.session.webui_turns import latest_live_websocket_turn
-from nanobot.webui.session_identity import webui_session_key
+from nanobot.webui.session_identity import is_webui_session_key, webui_session_key
 
 if TYPE_CHECKING:
     from nanobot.session.manager import SessionManager
@@ -513,17 +513,28 @@ class WebUIWorkspaceController:
         generation = expected_generation
         created = False
         if self._sessions is not None:
-            updates = {
+            updates: dict[str, Any] = {
                 "webui": True,
                 WORKSPACE_SCOPE_METADATA_KEY: scope.metadata(),
             }
             if metadata:
                 updates.update(metadata)
+
+            def validate_existing(existing: Mapping[str, Any]) -> None:
+                # 旧 WebUI 行首次续聊时，将默认 Bot 和已验证的 scope 一起原子归位。
+                if (
+                    "bot_id" not in existing
+                    and updates.get("bot_id") == "default"
+                    and is_webui_session_key(session_key)
+                ):
+                    return
+                self._validate_existing_project(existing, scope)
+
             generation, created = await self._sessions.state.open_with_metadata(
                 session_key,
                 updates,
                 expected_generation=generation,
-                validate_existing=lambda metadata: self._validate_existing_project(metadata, scope),
+                validate_existing=validate_existing,
             )
         self._draft_scopes.pop(session_key, None)
         remember_webui_project(scope.project_path)

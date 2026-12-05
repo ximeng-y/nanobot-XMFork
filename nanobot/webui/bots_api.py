@@ -527,6 +527,9 @@ class BotsGatewayService:
         active_channels: Collection[str] = ()
         if self._active_channels is not None:
             active_channels = self._active_channels(bot_id)
+        occupied = sorted({channel for channel in active_channels if channel})
+        if occupied:
+            raise BotsAPIError(409, f"Bot is in use by enabled channels: {', '.join(occupied)}")
         return self.registry.delete(
             bot_id,
             delete_workspace_dir=delete_workspace_dir,
@@ -769,7 +772,12 @@ class BotsGatewayService:
     async def _read_metadata(self, chat_id: str) -> Mapping[str, object] | None:
         if self._sessions is None:
             return None
-        snapshot = await self._sessions.state.read_metadata(webui_session_key(chat_id))
+        key = webui_session_key(chat_id)
+        identity = self._sessions.state.peek_identity(key)
+        # 临时身份由连接草稿管理，owner 的瞬时 metadata 不构成持久 Bot 锁。
+        if identity is not None and not identity.policy.persist:
+            return None
+        snapshot = await self._sessions.state.read_metadata(key)
         if snapshot is None:
             return None
         metadata = snapshot.get("metadata")
@@ -862,7 +870,7 @@ def _persona_summary(persona: str) -> str:
 def _known_external_channel(session_key: str) -> str | None:
     if ":" not in session_key:
         return None
-    prefix = session_key.split(":", 1)[0]
+    prefix = session_key.split(":", 1)[0].split(".", 1)[0]
     if not prefix or prefix in _EXTERNAL_KEY_DENYLIST:
         return None
     try:

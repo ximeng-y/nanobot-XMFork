@@ -818,9 +818,9 @@ async def test_external_sessions_are_listed_read_only_and_private_keys_hidden(tm
         "session.delete",
         {"key": "qq:alice"},
     )
-    assert deleted.status_code == 200
-    assert deleted.result["deleted"] is True
-    assert manager.read_session_metadata("qq:alice") is None
+    assert deleted.status_code == 409
+    assert deleted.kind == "session_read_only"
+    assert manager.read_session_metadata("qq:alice") is not None
     await manager.state.aclose()
 
 

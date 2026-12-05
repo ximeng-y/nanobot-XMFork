@@ -256,11 +256,13 @@ class WebUICommandRouter:
             fields["request_id"] = request_id
         await self._transport.webui_send_event(connection, "error", **fields)
 
-    async def _identity_for_chat(self, chat_id: str) -> WebUIChatBotIdentity | None:
+    async def _identity_for_chat(
+        self, chat_id: str, *, temporary: bool = False,
+    ) -> WebUIChatBotIdentity | None:
         if self._bots is None:
             return None
         identity = await self._bots.identity_for_chat(chat_id)
-        if identity is None:
+        if identity is None and not temporary:
             identity = await self._bots.stage_new_chat(chat_id)
         return identity
 
@@ -1205,7 +1207,9 @@ class WebUICommandRouter:
         identity: WebUIChatBotIdentity | None = None
         if self._bots is not None:
             try:
-                identity = await self._identity_for_chat(chat_id)
+                identity = await self._identity_for_chat(
+                    chat_id, temporary=temporary_policy is not None,
+                )
             except BotsAPIError as exc:
                 await self._send_bot_error(connection, exc, chat_id=chat_id)
                 return False
@@ -1548,20 +1552,17 @@ class WebUICommandRouter:
         session_generation: str | None = None
         session_created = False
         try:
-            if not restart_control:
+            if temporary_policy is not None:
+                session_generation = temporary_policy.session_generation
+            elif not restart_control:
                 admission = await self.workspace_scope_or_error(
                     connection,
                     lambda: self._workspaces.persist_scope(
                         chat_id,
                         scope,
-                        expected_generation=(
-                            temporary_policy.session_generation
-                            if temporary_policy is not None
-                            else None
-                        ),
                         metadata=(
                             identity.metadata()
-                            if identity is not None and temporary_policy is None
+                            if identity is not None
                             else None
                         ),
                     ),
@@ -2206,10 +2207,7 @@ class WebUICommandRouter:
             return
 
         payload = cast(dict[str, Any], payload)
-        if (
-            action != "session.delete"
-            and self._external_session_field(payload) is not None
-        ):
+        if self._external_session_field(payload) is not None:
             await self.send_webui_response(
                 connection,
                 request_id,

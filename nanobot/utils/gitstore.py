@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import stat
 import time
 from dataclasses import dataclass
@@ -22,6 +23,27 @@ if TYPE_CHECKING:
 _WORKING_TREE_DIFF_MAX_CHARS = 6000
 MEMORY_CONTENT_PATHS = ("SOUL.md", "USER.md", "memory/MEMORY.md")
 MEMORY_WIKI_PATH = "memory/wiki"
+GLOBAL_BOT_MEMORY_CONTENT_PATHS = ("MEMORY.md", "USER.md")
+GLOBAL_BOT_MEMORY_WIKI_PATH = "wiki"
+LOCAL_BOT_MEMORY_CONTENT_PATHS = (
+    "AGENTS.md",
+    ".agents/memory/MEMORY.md",
+    ".agents/memory/USER.md",
+)
+LOCAL_BOT_MEMORY_WIKI_PATH = ".agents/memory/wiki"
+
+
+def _is_link_like(path: Path) -> bool:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    attributes = getattr(metadata, "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
 class GitStoreError(RuntimeError):
@@ -61,12 +83,14 @@ class GitStore:
         *,
         tracked_dirs: list[str] | None = None,
         tracked_state_files: tuple[str, ...] = (),
+        allow_nested_repo: bool = False,
     ):
         self._workspace = workspace
         self._content_files = tracked_files
         self._state_files = tracked_state_files
         self._tracked_files = [*tracked_files, *tracked_state_files]
         self._tracked_dirs = [Path(path).as_posix() for path in tracked_dirs or []]
+        self._allow_nested_repo = allow_nested_repo
 
     @classmethod
     def for_memory(cls, workspace: Path) -> GitStore:
@@ -77,9 +101,30 @@ class GitStore:
             tracked_state_files=(DREAM_CURSOR_PATH.as_posix(),),
         )
 
+    @classmethod
+    def for_bot_memory(cls, root: Path, *, local: bool = False) -> GitStore:
+        """Build the explicit global or local Bot memory store under *root*."""
+        root = Path(root).expanduser().resolve(strict=False)
+        if local:
+            return cls(
+                root,
+                tracked_files=list(LOCAL_BOT_MEMORY_CONTENT_PATHS),
+                tracked_dirs=[LOCAL_BOT_MEMORY_WIKI_PATH],
+                tracked_state_files=(".agents/memory/.dream_cursor",),
+                allow_nested_repo=True,
+            )
+        return cls(
+            root / ".agents" / "memory",
+            tracked_files=list(GLOBAL_BOT_MEMORY_CONTENT_PATHS),
+            tracked_dirs=[GLOBAL_BOT_MEMORY_WIKI_PATH],
+            tracked_state_files=(".dream_cursor",),
+            allow_nested_repo=True,
+        )
+
     def is_initialized(self) -> bool:
         """Check if the git repo has been initialized."""
-        return (self._workspace / ".git").is_dir()
+        git_dir = self._workspace / ".git"
+        return git_dir.is_dir() and not _is_link_like(git_dir)
 
 
     def init(self) -> bool:
@@ -91,19 +136,24 @@ class GitStore:
         if self.is_initialized():
             return False
 
-        if self._is_inside_git_repo():
+        if not self._allow_nested_repo and self._is_inside_git_repo():
             logger.warning(
                 "Workspace {} is already inside a git repo; "
                 "skipping nested repo initialization",
                 self._workspace,
             )
             return False
+        if self._allow_nested_repo and os.path.lexists(self._workspace / ".git"):
+            raise GitStoreError(
+                f"Git store root contains a non-directory .git entry: {self._workspace}"
+            )
 
         try:
             from dulwich import porcelain
 
             # Validate directory grants before creating any files through their ancestors.
             self._directory_files(self._tracked_dirs)
+            self._workspace.mkdir(parents=True, exist_ok=True)
             porcelain.init(str(self._workspace))
 
             gitignore = self._workspace / ".gitignore"

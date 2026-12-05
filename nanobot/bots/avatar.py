@@ -4,10 +4,12 @@ import base64
 import binascii
 import hashlib
 import random
+import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
+from xml.etree import ElementTree
 
 __all__ = ["Avatar", "PreparedAvatar", "avatar_placeholder", "prepare_avatar"]
 
@@ -22,6 +24,16 @@ _PLACEHOLDER_SEED = "nanobot-avatar-placeholder-v1"
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
+_SVG_NAMESPACE = "{http://www.w3.org/2000/svg}"
+_SVG_NUMBER = r"-?[0-9]+(?:\.[0-9]+)?"
+_SVG_PAINT = r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?|none"
+_SVG_GEOMETRY: dict[str, set[str]] = {
+    "svg": {"width", "height"},
+    "g": set(),
+    "rect": {"x", "y", "width", "height", "rx", "ry"},
+    "circle": {"cx", "cy", "r"},
+    "path": set(),
+}
 
 _PALETTES: tuple[tuple[str, str, str, str], ...] = (
     ("#F7E8D5", "#E9A178", "#263238", "#FFF9F2"),
@@ -72,6 +84,43 @@ def prepare_avatar(
 def avatar_placeholder() -> PreparedAvatar:
     """返回头像文件缺失或 Bot 已删除时使用的固定占位头像。"""
     return _prepare_svg(_PLACEHOLDER_SEED)
+
+
+def is_static_avatar_svg(content: bytes) -> bool:
+    """只接受头像使用的静态 SVG 子集，不接受脚本、样式或资源引用。"""
+    if not content.isascii() or b"\0" in content or b"<!" in content or b"<?" in content:
+        return False
+    try:
+        root = ElementTree.fromstring(content)
+    except (ValueError, ElementTree.ParseError):
+        return False
+    if root.tag != _SVG_NAMESPACE + "svg" or root.get("viewBox") != "0 0 64 64":
+        return False
+    if root.get("width") != root.get("height"):
+        return False
+    for element in root.iter():
+        if not element.tag.startswith(_SVG_NAMESPACE):
+            return False
+        tag = element.tag[len(_SVG_NAMESPACE):]
+        geometry = _SVG_GEOMETRY.get(tag)
+        if geometry is None or (tag == "svg" and element is not root):
+            return False
+        if (element.text or "").strip() or (element.tail or "").strip():
+            return False
+        for attr, value in element.attrib.items():
+            if attr in geometry or attr == "stroke-width":
+                if re.fullmatch(_SVG_NUMBER, value):
+                    continue
+            elif attr in {"fill", "stroke"}:
+                if re.fullmatch(_SVG_PAINT, value):
+                    continue
+            elif attr == "d" and tag == "path":
+                if re.fullmatch(r"[MmLlHhVvCcSsQqTtAaZz0-9.,+ \t\n-]+", value):
+                    continue
+            elif attr == "viewBox" and element is root:
+                continue
+            return False
+    return True
 
 
 def _prepare_svg(seed: str) -> PreparedAvatar:

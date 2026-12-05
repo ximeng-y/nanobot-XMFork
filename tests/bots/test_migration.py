@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from nanobot.bots import BotMigrationConflictError, migrate_workspace
 from nanobot.bots._templates import load_default_persona, load_legacy_template
-from nanobot.utils.gitstore import GitStore
+from nanobot.utils.gitstore import GitStore, GitStoreError
 
 
 def _write(path: Path, content: str | bytes) -> None:
@@ -211,3 +213,151 @@ def test_custom_workspace_git_repository_is_left_untouched(tmp_path: Path) -> No
     assert (workspace / ".git").is_dir()
     assert (workspace / ".gitignore").read_text(encoding="utf-8") == "custom-ignore\n"
     assert (workspace / ".agents" / "memory" / ".git").is_dir()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+@pytest.mark.parametrize("side", ["source", "destination"])
+def test_migration_rejects_linked_memory_subdirectory_without_moving_files(
+    tmp_path: Path, request: pytest.FixtureRequest, kind: str, side: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    _write(outside / "keep.md", "outside\n")
+    source = workspace / "memory" / "wiki"
+    destination = workspace / ".agents" / "memory" / "wiki"
+    link = source if side == "source" else destination
+    link.parent.mkdir(parents=True)
+    safe = destination if side == "source" else source
+    _write(safe / "page.md", "workspace\n")
+    if kind == "junction":
+        make_junction: Callable[[Path, Path], None] = request.getfixturevalue("make_junction")
+        make_junction(link, outside)
+    else:
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+    with pytest.raises(BotMigrationConflictError, match="linked path"):
+        migrate_workspace(workspace)
+
+    assert (safe / "page.md").read_bytes() == b"workspace" + os.linesep.encode()
+    assert {path.name for path in outside.iterdir()} == {"keep.md"}
+    assert not (workspace / ".agents" / "state.json").exists()
+
+
+def test_resume_uses_archived_persona_and_does_not_overwrite_edits(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _write(workspace / "SOUL.md", "Custom soul")
+    _write(workspace / "AGENTS.md", "Custom agents")
+    _write(workspace / "notes.txt", "source notes")
+    _write(workspace / "default" / "notes.txt", "conflicting notes")
+    persona_path = workspace / "default" / "AGENTS.md"
+
+    with pytest.raises(BotMigrationConflictError, match="notes.txt"):
+        migrate_workspace(workspace)
+    original = persona_path.read_bytes()
+    assert b"Custom soul" in original and b"Custom agents" in original
+    assert not (workspace / "SOUL.md").exists()
+    assert not (workspace / "AGENTS.md").exists()
+
+    (workspace / "default" / "notes.txt").unlink()
+    persona_path.write_bytes(b"Edited after first attempt")
+    with pytest.raises(BotMigrationConflictError, match="different Bot persona"):
+        migrate_workspace(workspace)
+    assert persona_path.read_bytes() == b"Edited after first attempt"
+    assert not (workspace / ".agents" / "state.json").exists()
+
+    persona_path.write_bytes(original)
+    registry = migrate_workspace(workspace)
+    assert (workspace / "default" / "notes.txt").read_bytes() == b"source notes"
+    assert registry.read_persona("default").encode() == original
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path name comparison")
+def test_windows_migration_preserves_mixed_case_reserved_directories(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace_id = b"1234567890abcdef1234567890abcdef\n"
+    _write(workspace / ".Nanobot" / "workspace-id", workspace_id)
+    _write(workspace / ".AGENTS" / "marker.txt", b"retain")
+    _write(workspace / "Skills" / "sample.md", b"shared")
+    _write(workspace / "Heartbeat.md", b"move")
+
+    registry = migrate_workspace(workspace)
+
+    assert (workspace / ".Nanobot" / "workspace-id").read_bytes() == workspace_id
+    assert (workspace / ".AGENTS" / "marker.txt").read_bytes() == b"retain"
+    assert (workspace / "Skills" / "sample.md").read_bytes() == b"shared"
+    assert (registry.bot_dir("default") / "HEARTBEAT.md").read_bytes() == b"move"
+
+
+@pytest.mark.parametrize("user_change", ["extra-ref", "staged", "user-commit"])
+def test_old_memory_repo_with_user_changes_is_not_archived(
+    tmp_path: Path, user_change: str,
+) -> None:
+    workspace, _, _, _ = _legacy_workspace(tmp_path)
+    git = ["git", "-C", str(workspace)]
+    if user_change == "extra-ref":
+        subprocess.run([*git, "branch", "personal"], check=True)
+        # 检查 packed refs，不只检查松散分支文件。
+        subprocess.run([*git, "pack-refs", "--all"], check=True)
+    else:
+        _write(workspace / "SOUL.md", "User's staged persona")
+        subprocess.run([*git, "add", "SOUL.md"], check=True)
+        if user_change == "user-commit":
+            subprocess.run(
+                [*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                 "commit", "-qm", "User commit"],
+                check=True,
+            )
+    refs = subprocess.check_output([*git, "show-ref"])
+    index = (workspace / ".git" / "index").read_bytes()
+
+    migrate_workspace(workspace)
+
+    assert subprocess.check_output([*git, "show-ref"]) == refs
+    assert (workspace / ".git" / "index").read_bytes() == index
+    assert not (workspace / ".agents" / "migration-backup" / "legacy-memory.git").exists()
+
+
+def test_legacy_repo_is_kept_until_global_baseline_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, _, _, _ = _legacy_workspace(tmp_path)
+    initialize = GitStore.init
+
+    def fail_global_init(store: GitStore) -> bool:
+        if store._workspace == workspace / ".agents" / "memory":
+            raise GitStoreError("fixture baseline failure")
+        return initialize(store)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GitStore, "init", fail_global_init)
+        with pytest.raises(GitStoreError, match="fixture baseline failure"):
+            migrate_workspace(workspace)
+    assert (workspace / ".git" / "HEAD").is_file()
+    assert (workspace / ".gitignore").is_file()
+    assert not (workspace / ".agents" / "state.json").exists()
+
+    migrate_workspace(workspace)
+    assert GitStore.for_bot_memory(workspace).log()
+    assert (workspace / ".agents" / "migration-backup" / "legacy-memory.git" / "HEAD").is_file()
+
+
+def test_migration_refuses_existing_user_repo_in_default_bot(tmp_path: Path) -> None:
+    workspace, _, _, _ = _legacy_workspace(tmp_path)
+    default = workspace / "default"
+    _write(default / "notes.txt", b"user file")
+    git = ["git", "-C", str(default)]
+    subprocess.run([*git, "init", "--quiet"], check=True)
+    subprocess.run([*git, "add", "notes.txt"], check=True)
+    index = (default / ".git" / "index").read_bytes()
+    head = (default / ".git" / "HEAD").read_bytes()
+
+    with pytest.raises(BotMigrationConflictError, match="unmanaged Bot memory repository"):
+        migrate_workspace(workspace)
+
+    assert (default / ".git" / "index").read_bytes() == index
+    assert (default / ".git" / "HEAD").read_bytes() == head
+    assert (workspace / "SOUL.md").is_file()
+    assert (workspace / ".git" / "HEAD").is_file()

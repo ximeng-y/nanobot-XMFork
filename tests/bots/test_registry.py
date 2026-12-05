@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,9 +11,11 @@ import pytest
 from nanobot.bots import (
     BotMemorySettings,
     BotNotFoundError,
+    BotProfile,
     BotProtectedError,
     BotRegistry,
     BotRegistryError,
+    avatar_placeholder,
     default_persona,
     prepare_avatar,
 )
@@ -151,6 +155,78 @@ def test_avatar_update_replaces_old_extension_and_missing_file_uses_placeholder(
 
     (registry.bot_dir(bot.id) / ".agents" / "avatar.png").unlink()
     assert registry.read_avatar(bot.id).avatar.seed == "nanobot-avatar-placeholder-v1"
+
+
+@pytest.mark.parametrize("same_extension", [False, True])
+def test_avatar_update_rolls_back_if_registry_save_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_extension: bool,
+) -> None:
+    registry = _registry(tmp_path)
+    original = prepare_avatar({"type": "svg", "seed": "old"})
+    bot = registry.create("Avatar Bot", avatar=original)
+    prepared = (
+        prepare_avatar({"type": "svg", "seed": "new"})
+        if same_extension
+        else prepare_avatar(
+            {"type": "image", "filename": "avatar.png",
+             "content_base64": base64.b64encode(_PNG).decode("ascii")}
+        )
+    )
+    avatar_dir = registry.bot_dir(bot.id) / ".agents"
+    registry_bytes = registry.registry_path.read_bytes()
+
+    def fail_save(_profiles: list[BotProfile]) -> None:
+        assert (avatar_dir / original.avatar.file).is_file()
+        assert (avatar_dir / prepared.avatar.file).read_bytes() == prepared.content
+        raise PermissionError("fixture: registry sharing violation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "_save_unlocked", fail_save)
+        with pytest.raises(PermissionError, match="sharing violation"):
+            registry.update(bot.id, avatar=prepared)
+
+    assert registry.registry_path.read_bytes() == registry_bytes
+    assert registry.read_avatar(bot.id) == original
+    assert not (avatar_dir / "avatar.png").exists()
+    updated = registry.update(bot.id, avatar=prepared)
+    assert registry.read_avatar(bot.id).avatar == updated.avatar
+    if not same_extension:
+        assert not (avatar_dir / original.avatar.file).exists()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<text>Not an avatar element</text>",
+        b'<rect width="5" height="5" style="fill:none"/>',
+        b'<rect width="5" height="5" fill="url(#color)"/>',
+    ],
+)
+def test_existing_svg_outside_allowlist_is_kept_but_never_adopted_or_served(
+    tmp_path: Path, body: bytes,
+) -> None:
+    registry = _registry(tmp_path)
+    avatar_dir = registry.bot_dir("default") / ".agents"
+    avatar_dir.mkdir(parents=True)
+    original = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' + body + b"</svg>"
+    svg = avatar_dir / "avatar.svg"
+    svg.write_bytes(original)
+
+    profile = registry.ensure_default()
+
+    assert profile.avatar == avatar_placeholder().avatar
+    assert registry.read_avatar(profile.id) == avatar_placeholder()
+    assert svg.read_bytes() == original
+
+    # 旧版注册表可能已经记录过不合规文件的哈希，读取时仍须重新检查。
+    forged = replace(profile, avatar=replace(
+        profile.avatar, version=hashlib.sha256(original).hexdigest()[:12],
+    ))
+    registry.registry_path.write_text(
+        json.dumps({"schema_version": 1, "bots": [forged.to_dict()]}), encoding="utf-8",
+    )
+    assert registry.read_avatar(profile.id) == avatar_placeholder()
+    assert svg.read_bytes() == original
 
 
 def test_delete_protects_default_and_active_channels_then_soft_deletes(

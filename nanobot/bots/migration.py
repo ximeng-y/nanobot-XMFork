@@ -17,7 +17,9 @@ from nanobot.utils.atomic_file import atomic_write_text
 from nanobot.utils.gitstore import GitStore
 
 if TYPE_CHECKING:
-    from dulwich.objects import Commit, ObjectID
+    from dulwich.objects import Blob
+    from dulwich.refs import Ref
+    from dulwich.repo import Repo
 
 _LAYOUT_VERSION = 2
 _MIGRATION_LOCK_TIMEOUT_SECONDS = 30
@@ -46,6 +48,10 @@ _LEGACY_TREE_PATHS = {
     "memory/.dream_cursor",
 }
 _LEGACY_TREE_PREFIXES = ("memory/wiki/",)
+_LEGACY_AUTHOR = b"nanobot <nanobot@dream>"
+_LEGACY_CORE_KEYS = {
+    b"repositoryformatversion", b"filemode", b"symlinks", b"bare", b"logallrefupdates",
+}
 
 
 class BotMigrationError(RuntimeError):
@@ -85,18 +91,29 @@ def migrate_workspace(
 
         moved: list[str] = []
         legacy_memory_repo = _is_legacy_memory_repository(workspace)
+        has_git_metadata = _entry_exists(workspace / ".git")
+        if has_git_metadata and not legacy_memory_repo:
+            logger.warning("Workspace Git repository at {} is not managed; leaving it in place", workspace)
         memory_root = agents_dir / "memory"
+        default_dir = workspace / "default"
+        global_store = GitStore.for_bot_memory(workspace)
+        default_store = GitStore.for_bot_memory(default_dir, local=True)
+        for worktree, store in ((memory_root, global_store), (default_dir, default_store)):
+            _check_workspace_path(workspace, worktree)
+            if _entry_exists(worktree / ".git") and not store.is_initialized():
+                raise BotMigrationConflictError(
+                    f"Refusing to migrate into unmanaged Bot memory repository: {worktree / '.git'}"
+                )
         _ensure_directory(memory_root)
 
         legacy_memory = workspace / "memory"
         if _entry_exists(legacy_memory):
-            _merge_move(legacy_memory, memory_root, moved)
+            _merge_move(workspace, legacy_memory, memory_root, moved)
 
         legacy_user = workspace / "USER.md"
         if _entry_exists(legacy_user):
-            _merge_move(legacy_user, memory_root / "USER.md", moved)
+            _merge_move(workspace, legacy_user, memory_root / "USER.md", moved)
 
-        default_dir = workspace / "default"
         _ensure_directory(default_dir)
         persona = _merged_default_persona(workspace)
         _write_or_require_match(default_dir / "AGENTS.md", persona)
@@ -105,30 +122,31 @@ def migrate_workspace(
         for name in ("HEARTBEAT.md", "prompts"):
             source = workspace / name
             if _entry_exists(source):
-                _merge_move(source, default_dir / name, moved)
+                _merge_move(workspace, source, default_dir / name, moved)
 
-        if legacy_memory_repo:
-            _backup_legacy_memory_repository(workspace, agents_dir, moved)
-
-        has_git_metadata = _entry_exists(workspace / ".git")
+        reserved_names = {
+            os.path.normcase(name) for name in _PRESERVED_ROOT_NAMES | _HANDLED_ROOT_NAMES
+        }
         for entry in sorted(workspace.iterdir(), key=lambda path: path.name):
-            if entry.name in _PRESERVED_ROOT_NAMES or entry.name in _HANDLED_ROOT_NAMES:
+            normalized_name = os.path.normcase(entry.name)
+            if normalized_name in reserved_names:
                 continue
-            if has_git_metadata and entry.name in {".git", ".gitignore"}:
+            if has_git_metadata and normalized_name in {".git", ".gitignore"}:
                 continue
-            _merge_move(entry, default_dir / entry.name, moved)
+            _merge_move(workspace, entry, default_dir / entry.name, moved)
 
         registry = BotRegistry(workspace, default_access_mode=access_mode)
         registry.ensure_default()
 
-        global_store = GitStore.for_bot_memory(workspace)
         if global_store.init():
             logger.info("Initialized global Bot memory store at {}", memory_root)
         global_store.auto_commit("migration: import legacy global memory")
 
-        default_store = GitStore.for_bot_memory(default_dir, local=True)
         default_store.init()
         default_store.auto_commit("migration: initialize default Bot memory")
+
+        if legacy_memory_repo:
+            _backup_legacy_memory_repository(workspace, agents_dir, moved)
 
         migrated_at = _utc_now()
         state.update(
@@ -150,8 +168,8 @@ def migrate_workspace(
 
 
 def _merged_default_persona(workspace: Path) -> str:
-    soul = _read_optional_text(workspace / "SOUL.md")
-    agents = _read_optional_text(workspace / "AGENTS.md")
+    soul = _read_persona_source(workspace, "SOUL.md")
+    agents = _read_persona_source(workspace, "AGENTS.md")
     soul_custom = soul is not None and not _is_known_soul_default(soul)
     agents_custom = agents is not None and not _is_known_agents_default(agents)
     default = load_default_persona()
@@ -166,6 +184,16 @@ def _merged_default_persona(workspace: Path) -> str:
         assert agents is not None
         return f"{default.rstrip()}\n\n## Legacy AGENTS.md Content\n\n{agents}"
     return default
+
+
+def _read_persona_source(workspace: Path, name: str) -> str | None:
+    backup = workspace / ".agents" / "migration-backup" / "persona" / name
+    _check_workspace_path(workspace, backup)
+    source = _read_optional_text(workspace / name)
+    archived = _read_optional_text(backup)
+    if source is not None and archived is not None and source != archived:
+        raise BotMigrationConflictError(f"legacy persona differs from its backup: {backup}")
+    return source if source is not None else archived
 
 
 def _is_known_soul_default(content: str) -> bool:
@@ -202,7 +230,7 @@ def _backup_persona_sources(workspace: Path, backup_dir: Path, moved: list[str])
     for name in ("SOUL.md", "AGENTS.md"):
         source = workspace / name
         if _entry_exists(source):
-            _merge_move(source, backup_dir / name, moved)
+            _merge_move(workspace, source, backup_dir / name, moved)
 
 
 def _backup_legacy_memory_repository(
@@ -211,78 +239,102 @@ def _backup_legacy_memory_repository(
     moved: list[str],
 ) -> None:
     backup_dir = agents_dir / "migration-backup"
-    _merge_move(workspace / ".git", backup_dir / "legacy-memory.git", moved)
+    git_backup = backup_dir / "legacy-memory.git"
+    _check_workspace_path(workspace, git_backup)
+    if _entry_exists(git_backup):
+        raise BotMigrationConflictError(f"Git backup already exists: {git_backup}")
     gitignore = workspace / ".gitignore"
     if _entry_exists(gitignore):
-        _merge_move(gitignore, backup_dir / "legacy-memory.gitignore", moved)
+        _merge_move(workspace, gitignore, backup_dir / "legacy-memory.gitignore", moved)
+    _merge_move(workspace, workspace / ".git", git_backup, moved)
 
 
 def _is_legacy_memory_repository(workspace: Path) -> bool:
     git_dir = workspace / ".git"
-    gitignore = workspace / ".gitignore"
-    if not _entry_exists(git_dir):
-        return False
-    if _is_link_like(git_dir) or not git_dir.is_dir():
-        logger.warning(
-            "Workspace Git metadata at {} is not a regular directory; leaving it untouched",
-            git_dir,
-        )
-        return False
-    if not _entry_exists(gitignore) or _is_link_like(gitignore) or not gitignore.is_file():
-        logger.warning(
-            "Workspace Git repository at {} is not the known nanobot memory store; leaving it untouched",
-            git_dir,
-        )
+    if not git_dir.is_dir() or _is_link_like(git_dir):
         return False
     try:
-        gitignore_lines = set(gitignore.read_text(encoding="utf-8").splitlines())
-        if "/*" not in gitignore_lines or not (
-            {"!SOUL.md", "!USER.md", "!memory/"} & gitignore_lines
-        ):
-            return False
-
-        from dulwich.object_store import iter_tree_contents
         from dulwich.repo import Repo
 
+        gitignore = workspace / ".gitignore"
+        if not _entry_exists(gitignore):
+            gitignore = workspace / ".agents" / "migration-backup" / "legacy-memory.gitignore"
+        _check_workspace_path(workspace, gitignore)
+        _assert_regular_unlinked(gitignore)
+        _assert_no_links_in_tree(git_dir)
         with Repo(str(workspace)) as repo:
-            head = repo.head()
-            commit_obj = repo[head]
-            if commit_obj.type_name != b"commit":
-                return False
-            commit = cast("Commit", commit_obj)
-            if b"nanobot@dream" not in commit.author:
-                return False
-            tree_id = cast("ObjectID", commit.tree)
-            tree_paths = [
-                entry.path.decode("utf-8")
-                for entry in iter_tree_contents(
-                    repo.object_store,
-                    tree_id,
-                )
-                if stat.S_ISREG(entry.mode)
-            ]
+            return _is_managed_legacy_history(repo, gitignore.read_bytes())
     except Exception:
-        logger.warning(
-            "Could not identify Workspace Git metadata at {}; leaving it untouched",
-            git_dir,
-        )
         return False
 
-    if not tree_paths:
+
+def _is_managed_legacy_history(repo: Repo, gitignore: bytes) -> bool:
+    from dulwich import porcelain
+    from dulwich.object_store import iter_tree_contents
+
+    head = cast("Ref", b"HEAD")
+    head_ref = repo.refs.get_symrefs().get(head)
+    if head_ref is None or not head_ref.startswith(b"refs/heads/"):
         return False
-    allowed = all(
-        path in _LEGACY_TREE_PATHS or path.startswith(_LEGACY_TREE_PREFIXES)
-        for path in tree_paths
-    )
-    has_memory_content = any(
-        path in {"SOUL.md", "USER.md", "memory/MEMORY.md"} for path in tree_paths
-    )
-    return allowed and has_memory_content
+    if set(repo.get_refs()) != {head, head_ref}:
+        return False
+    config = repo.get_config()
+    if any(
+        section != (b"core",) or any(key not in _LEGACY_CORE_KEYS for key, _ in config.items(section))
+        for section in config.sections()
+    ) or any(porcelain.get_tree_changes(repo).values()):
+        return False
+
+    for index, entry in enumerate(repo.get_walker(include=[repo.head()])):
+        commit = entry.commit
+        if commit.author != _LEGACY_AUTHOR or commit.committer != _LEGACY_AUTHOR:
+            return False
+        if len(commit.parents) > 1:
+            return False
+        paths: set[str] = set()
+        for item in iter_tree_contents(repo.object_store, commit.tree):
+            path = item.path.decode("utf-8")
+            if not stat.S_ISREG(item.mode) or not (
+                path in _LEGACY_TREE_PATHS or path.startswith(_LEGACY_TREE_PREFIXES)
+            ):
+                return False
+            paths.add(path)
+            if index == 0 and path == ".gitignore":
+                blob = cast("Blob", repo[item.sha])
+                if blob.data.splitlines() != gitignore.splitlines():
+                    return False
+        if index == 0 and ".gitignore" not in paths:
+            return False
+        if not commit.parents:
+            return (
+                commit.message.strip() == b"init: nanobot memory store"
+                and "memory/MEMORY.md" in paths
+                and {b"/*", b"!SOUL.md", b"!USER.md", b"!memory/MEMORY.md"}
+                <= set(gitignore.splitlines())
+            )
+    return False
 
 
-def _merge_move(source: Path, destination: Path, moved: list[str]) -> None:
-    _assert_no_links_in_tree(source)
+def _check_workspace_path(workspace: Path, path: Path) -> None:
+    if not path.is_relative_to(workspace):
+        raise BotMigrationConflictError(f"migration path is not inside the workspace: {path}")
+    relative = path.relative_to(workspace)
+    if not relative.parts or ".." in relative.parts:
+        raise BotMigrationConflictError(f"migration path is not inside the workspace: {path}")
+    current = workspace
+    for part in relative.parts:
+        current /= part
+        if _is_link_like(current):
+            raise BotMigrationConflictError(f"migration refuses linked path: {current}")
+    if not path.resolve(strict=False).is_relative_to(workspace):
+        raise BotMigrationConflictError(f"migration path escapes the workspace: {path}")
+
+
+def _merge_move(workspace: Path, source: Path, destination: Path, moved: list[str]) -> None:
+    _check_workspace_path(workspace, source)
+    _check_workspace_path(workspace, destination)
     if not _entry_exists(destination):
+        _assert_no_links_in_tree(source)
         _ensure_parent_directory(destination.parent)
         os.replace(source, destination)
         moved.append(source.name)
@@ -292,7 +344,7 @@ def _merge_move(source: Path, destination: Path, moved: list[str]) -> None:
     source_metadata = source.lstat()
     if stat.S_ISDIR(source_metadata.st_mode) and stat.S_ISDIR(destination_metadata.st_mode):
         for child in sorted(source.iterdir(), key=lambda path: path.name):
-            _merge_move(child, destination / child.name, moved)
+            _merge_move(workspace, child, destination / child.name, moved)
         source.rmdir()
         return
     if stat.S_ISREG(source_metadata.st_mode) and stat.S_ISREG(destination_metadata.st_mode):

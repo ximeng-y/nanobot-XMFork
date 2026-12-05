@@ -20,6 +20,7 @@ from nanobot.bots.avatar import (
     Avatar,
     PreparedAvatar,
     avatar_placeholder,
+    is_static_avatar_svg,
     prepare_avatar,
 )
 from nanobot.bots.models import (
@@ -291,9 +292,11 @@ class BotRegistry:
                 self._write_persona(bot_path, agents_md)
             if prepared is not None:
                 updated = replace(updated, avatar=prepared.avatar)
-                self._write_avatar(bot_path, prepared)
             profiles[profiles.index(existing)] = updated
-            self._save_unlocked(profiles)
+            if prepared is None:
+                self._save_unlocked(profiles)
+            else:
+                self._save_avatar_update(bot_path, existing, prepared, profiles)
             return updated
 
     def duplicate(self, source_bot_id: str, *, name: str | None = None) -> BotProfile:
@@ -502,19 +505,20 @@ class BotRegistry:
         if _is_link_like(path) or not path.is_file():
             raise BotRegistryError(f"Bot avatar path is unsafe: {path}")
         content = read_atomic_bytes(path, max_bytes=_AVATAR_MAX_BYTES + 1)
-        if len(content) > _AVATAR_MAX_BYTES:
-            raise BotConflictError(f"existing Bot avatar exceeds the size limit: {path}")
+        version = _short_version(content)
         avatar = Avatar(
             type="svg" if path.name == "avatar.svg" else "image",
             file=path.name,
             seed=(
                 prepared.avatar.seed
-                if path.name == "avatar.svg" and path.name == prepared.avatar.file
+                if path.name == "avatar.svg" and content == prepared.content
                 else None
             ),
-            version=_short_version(content),
+            version=version,
         )
-        if not _matches_avatar_type(content, avatar):
+        if len(content) > _AVATAR_MAX_BYTES or not _matches_avatar_type(content, avatar):
+            if avatar.type == "svg":
+                return avatar_placeholder().avatar
             raise BotConflictError(f"existing Bot avatar content is invalid: {path}")
         return avatar
 
@@ -539,8 +543,8 @@ class BotRegistry:
             prepared = prepare_avatar({"type": "svg", "seed": profile.avatar.seed})
         else:
             prepared = prepare_avatar()
-        self._write_avatar(bot_path, prepared)
-        return replace(profile, avatar=prepared.avatar, updated_at=_utc_now())
+        avatar = self._adopt_or_write_avatar(bot_path, prepared)
+        return replace(profile, avatar=avatar, updated_at=_utc_now())
 
     def _write_persona(self, bot_path: Path, content: str) -> None:
         if not isinstance(cast(object, content), str):
@@ -553,18 +557,51 @@ class BotRegistry:
     def _write_avatar(self, bot_path: Path, prepared: PreparedAvatar) -> None:
         avatar_dir = bot_path / ".agents"
         self._ensure_safe_directory(avatar_dir)
-        target = avatar_dir / prepared.avatar.file
-        if prepared.avatar.file not in _AVATAR_FILES:
-            raise BotRegistryError("prepared avatar uses an unsupported file name")
-        if _entry_exists(target) and _is_link_like(target):
-            raise BotRegistryError(f"Bot avatar path is unsafe: {target}")
+        target = _safe_avatar_target(avatar_dir, prepared.avatar.file)
         _atomic_write_bytes(target, prepared.content)
-        for filename in _AVATAR_FILES:
-            if filename == prepared.avatar.file:
-                continue
-            old_path = avatar_dir / filename
-            if _entry_exists(old_path):
-                old_path.unlink()
+
+    def _save_avatar_update(
+        self,
+        bot_path: Path,
+        existing: BotProfile,
+        prepared: PreparedAvatar,
+        profiles: list[BotProfile],
+    ) -> None:
+        avatar_dir = bot_path / ".agents"
+        self._ensure_safe_directory(avatar_dir)
+        target = _safe_avatar_target(avatar_dir, prepared.avatar.file)
+        previous = (
+            read_atomic_bytes(target, max_bytes=_AVATAR_MAX_BYTES + 1)
+            if _entry_exists(target)
+            else None
+        )
+        if previous is not None and len(previous) > _AVATAR_MAX_BYTES:
+            raise BotConflictError(f"Existing avatar is too large to replace safely: {target}")
+        _atomic_write_bytes(target, prepared.content)
+        try:
+            self._save_unlocked(profiles)
+        except Exception:
+            # 原子替换已发布、但后续同步报错时，以实际可读的注册表为准。
+            try:
+                published = _find_profile(self._load_unlocked(), existing.id)
+            except BotRegistryError:
+                published = None
+            if published != _find_profile(profiles, existing.id):
+                if previous is None:
+                    target.unlink()
+                else:
+                    _atomic_write_bytes(target, previous)
+            raise
+
+        if existing.avatar.file != prepared.avatar.file:
+            old_path = avatar_dir / existing.avatar.file
+            if _entry_exists(old_path) and not _is_link_like(old_path) and old_path.is_file():
+                content = read_atomic_bytes(old_path, max_bytes=_AVATAR_MAX_BYTES + 1)
+                if len(content) <= _AVATAR_MAX_BYTES and (
+                    _short_version(content) == existing.avatar.version
+                    and _matches_avatar_type(content, existing.avatar)
+                ):
+                    old_path.unlink()
 
     def _ensure_agents_dir(self) -> None:
         self._ensure_safe_directory(self.root)
@@ -627,8 +664,23 @@ def _prepare_avatar_input(
     value: PreparedAvatar | Mapping[str, object] | None,
 ) -> PreparedAvatar:
     if isinstance(value, PreparedAvatar):
+        if (
+            len(value.content) > _AVATAR_MAX_BYTES
+            or _short_version(value.content) != value.avatar.version
+            or not _matches_avatar_type(value.content, value.avatar)
+        ):
+            raise ValueError("prepared avatar content is invalid")
         return value
     return prepare_avatar(value)
+
+
+def _safe_avatar_target(directory: Path, filename: str) -> Path:
+    if filename not in _AVATAR_FILES:
+        raise BotRegistryError("prepared avatar uses an unsupported file name")
+    path = directory / filename
+    if _entry_exists(path) and (_is_link_like(path) or not path.is_file()):
+        raise BotRegistryError(f"Bot avatar path is unsafe: {path}")
+    return path
 
 
 def _duplicate_name(source_name: str) -> str:
@@ -691,7 +743,7 @@ def _avatar_content_type(avatar: Avatar) -> str | None:
 
 def _matches_avatar_type(content: bytes, avatar: Avatar) -> bool:
     if avatar.file == "avatar.svg":
-        return content.lstrip().startswith(b"<svg")
+        return is_static_avatar_svg(content)
     if avatar.file == "avatar.png":
         return content.startswith(b"\x89PNG\r\n\x1a\n")
     if avatar.file == "avatar.jpg":

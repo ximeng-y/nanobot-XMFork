@@ -1000,6 +1000,7 @@ def test_manager_loads_websocket_from_default_config():
     assert "websocket" in mgr.channels
     assert mgr.channels["websocket"].config["enabled"] is True
     assert mgr.channels["websocket"].config["host"] == "127.0.0.1"
+    assert mgr.channels["websocket"].gateway.bots is None
 
 
 def test_manager_respects_explicitly_disabled_websocket_config():

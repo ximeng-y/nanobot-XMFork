@@ -52,6 +52,7 @@ from nanobot.utils.restart import (
 )
 
 if TYPE_CHECKING:
+    from nanobot.agent.loop import AgentLoop
     from nanobot.agent.subagent import SubagentManager
     from nanobot.cron.service import CronService
     from nanobot.session.manager import SessionManager
@@ -127,6 +128,7 @@ class ChannelManager:
         webui_discard_session: Callable[[str], Awaitable[None]] | None = None,
         config_path: Path | None = None,
         bot_runtime: Any | None = None,
+        agent_loop: AgentLoop | None = None,
     ):
         if config_path is None:
             from nanobot.config.loader import get_config_path
@@ -135,6 +137,7 @@ class ChannelManager:
         self.config = config
         self._config_path = config_path.expanduser().resolve(strict=False)
         self.bot_runtime = bot_runtime
+        self._agent_loop = agent_loop
         self.bus = bus
         self._session_manager = session_manager
         self._cron_service = cron_service
@@ -240,6 +243,7 @@ class ChannelManager:
                 recovery_action=self._webui_recovery_action,
                 subagent_manager=self._webui_subagent_manager,
                 discard_session=self._webui_discard_session,
+                bots=self._build_bots_gateway_service(),
                 logger=logger,
             )
             kwargs["gateway"] = gateway
@@ -269,6 +273,101 @@ class ChannelManager:
         )
         return channel
 
+    def _channel_uses_bot_scope(self, name: str) -> bool:
+        base = channel_base_name(name) or name
+        if base == "websocket":
+            return False
+        runtime = self.bot_runtime
+        checker = getattr(runtime, "session_is_external", None) if runtime is not None else None
+        return bool(checker(base)) if callable(checker) else True
+
+    def _enabled_external_channels(self) -> set[str]:
+        return {
+            self._channel_owners.get(runtime_name, runtime_name)
+            for runtime_name in self.channels
+            if self._channel_uses_bot_scope(
+                self._channel_owners.get(runtime_name, runtime_name)
+            )
+        }
+
+    def _channel_bot_id(self, channel: str, instance_id: str = "default") -> str | None:
+        del instance_id
+        if self.bot_runtime is None:
+            return None
+        return self.bot_runtime.channel_binding(channel)
+
+    def _bound_channels_for_bot(self, bot_id: str) -> tuple[str, ...]:
+        if self.bot_runtime is None:
+            return ()
+        bound = self.bot_runtime.deletion_snapshot(bot_id).bound_channels
+        enabled = self._enabled_external_channels()
+        return tuple(channel for channel in bound if channel in enabled)
+
+    def _channel_bot_changed(
+        self,
+        channel: str,
+        instance_id: str,
+        bot_id: str | None,
+    ) -> None:
+        del instance_id, bot_id
+        base = channel_base_name(channel) or channel
+        if self.bot_runtime is None:
+            return
+        if base not in self._enabled_external_channels():
+            self.bot_runtime.unbind_channel(base)
+            return
+        self.refresh_channel_bot_binding(base)
+
+    def _build_bots_gateway_service(self) -> Any | None:
+        runtime = self.bot_runtime
+        if runtime is None:
+            return None
+        registry = getattr(runtime, "registry", None)
+        if registry is None:
+            return None
+
+        from nanobot.agent.memory_sync import has_bot_memory
+        from nanobot.webui.bots_api import BotsGatewayService
+
+        agent = self._agent_loop
+
+        def _has_local_memory(bot_id: str) -> bool:
+            return has_bot_memory(runtime.local_store(bot_id))
+
+        def _model_preset_exists(name: str) -> bool:
+            return agent is not None and name in agent.model_presets
+
+        async def _sync_memory(bot_id: str, mode: str) -> Mapping[str, Any]:
+            if agent is None:
+                raise RuntimeError("Agent loop is not configured")
+            profile = runtime.get_profile(bot_id)
+            if profile is None:
+                raise BotRuntimeError(f"Bot is not available: {bot_id}")
+            from nanobot.agent.memory_sync import sync_memory_to_global
+
+            return await sync_memory_to_global(
+                agent,
+                source=runtime.local_store(bot_id),
+                destination=runtime.global_store(),
+                bot_name=profile.name,
+                mode=cast(Any, mode),
+            )
+
+        return BotsGatewayService(
+            registry,
+            session_manager=self._session_manager,
+            channel_bot_id=self._channel_bot_id,
+            channel_bot_changed=self._channel_bot_changed,
+            bound_channels=self._bound_channels_for_bot,
+            active_channels=self._bound_channels_for_bot,
+            has_local_memory=_has_local_memory,
+            model_preset_exists=(
+                _model_preset_exists if agent is not None else None
+            ),
+            sync_memory=_sync_memory if agent is not None else None,
+            logger=logger,
+        )
+
     def _ensure_channel_bot(self, name: str) -> str | None:
         """Bind an actually enabled channel to a live Bot without rebuilding it."""
         if self.bot_runtime is None:
@@ -276,7 +375,7 @@ class ChannelManager:
         # A channel runtime name can carry an instance suffix.  The persisted
         # binding is intentionally owned by the base channel, not that suffix.
         base = channel_base_name(name) or name
-        if base == "websocket":
+        if not self._channel_uses_bot_scope(base):
             return None
         bot_id = ensure_channel_bot_binding(
             self._config_path,

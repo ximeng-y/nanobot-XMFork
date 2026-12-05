@@ -11,6 +11,7 @@ from nanobot.agent.bot_runtime import BotLockedError, migrate_bot_workspace
 from nanobot.bots import BotRegistry
 from nanobot.cli import agent as cli_agent
 from nanobot.cli import gateway_runtime
+from nanobot.cli import webui as cli_webui
 from nanobot.cli.commands import app
 from nanobot.config.schema import Config
 from nanobot.data_access import data_access, profile_data_access, profile_data_paths
@@ -202,6 +203,85 @@ def test_gateway_rejects_incomplete_handoff_before_migration(startup_scope, monk
         ) == "Legacy test persona.\n"
         assert not (config.workspace_path / "default").exists()
         handoff.release_reservation()
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_webui_leaves_migration_to_the_gateway(startup_scope, monkeypatch, ready):
+    from nanobot import gateway
+
+    config, selectors, _provider = startup_scope
+    config_path = selectors["config"]
+    config_path.parent.mkdir()
+    config_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cli_webui, "_load_webui_setup_config", lambda *_args: config)
+    monkeypatch.setattr(cli_webui, "_provider_setup_error", lambda *_args: None)
+    monkeypatch.setattr(cli_webui, "_ensure_local_webui_channel", lambda *_a, **_kw: False)
+    monkeypatch.setattr(cli_webui, "_prepare_webui_bundle_for_gateway", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_webui, "_gateway_health_ready", lambda *_args: ready)
+    monkeypatch.setattr(cli_webui, "_tcp_endpoint_reachable", lambda *_args: False)
+    monkeypatch.setattr(cli_webui, "_webui_endpoint_reachable", lambda *_args: ready)
+    monkeypatch.setattr(cli_webui, "_print_webui_ready", MagicMock())
+    migrate = MagicMock(wraps=migrate_bot_workspace)
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace", migrate)
+    client = MagicMock()
+    monkeypatch.setattr(gateway, "GatewayClientLease", lambda *_a, **_kw: client)
+    monkeypatch.setattr(gateway, "GatewayRuntime", lambda **kw: SimpleNamespace(
+        paths=kw["paths"], status=lambda: SimpleNamespace(running=False),
+    ))
+    started = MagicMock(side_effect=lambda _options: gateway_runtime._run_gateway(config))
+    client.ensure_on_demand_gateway = started
+    monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway",
+                        lambda *_a, **_kw: pytest.fail("维护期间不应进入运行时"))
+
+    with data_access([config.workspace_path / "SOUL.md"], updating=True):
+        result = CliRunner().invoke(app, ["webui", "--config", str(config_path), "--yes", "--no-open"])
+    if ready:
+        assert result.exit_code == 0, repr(result.exception)
+        started.assert_not_called()
+    else:
+        assert isinstance(result.exception, InstallationBusyError)
+        started.assert_called_once()
+    migrate.assert_not_called()
+    assert (config.workspace_path / "SOUL.md").read_text(encoding="utf-8") == "Legacy test persona.\n"
+    assert not (config.workspace_path / ".agents").exists()
+    assert not (config.workspace_path / "default").exists()
+
+
+def test_new_inventory_leases_and_moves_ordinary_root_file(startup_scope, monkeypatch):
+    config, selectors, _provider = startup_scope
+    workspace = config.workspace_path
+    source = workspace / "notes.txt"
+    source.write_bytes(b"original user bytes\r\n")
+    paths = profile_data_paths(**selectors)
+    assert source in paths
+    with data_access([source], updating=True):
+        with pytest.raises(InstallationBusyError):
+            gateway_runtime._run_gateway(config)
+    assert source.read_bytes() == b"original user bytes\r\n"
+    assert not (workspace / ".agents").exists()
+
+    job_id = str(uuid4())
+    instance = GatewayInstance.resolve(config_path=selectors["config"])
+    participant = _profile_id(str(instance.paths.state_path.resolve()))
+    with data_access(paths, updating=True, job_id=job_id) as owner:
+        owner.reserve()
+    with data_access(paths, job_id=job_id) as handoff:
+        grant = handoff.grant_profile_startup(participant, **selectors)
+        startup = SimpleNamespace(
+            grant=grant, validate_installation=lambda: None, validate_profile=lambda _profile: None,
+        )
+        claimed = MagicMock()
+        monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed)
+        gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
+        claimed.assert_called_once()
+        assert not source.exists()
+        assert (workspace / "default" / source.name).read_bytes() == b"original user bytes\r\n"
+        assert source not in profile_data_paths(**selectors)
+        handoff.release_reservation()
+    source.write_bytes(b"new v2 root file")
+    current = profile_data_paths(**selectors)
+    assert source not in current
+    assert workspace / "default" in current
 
 
 def test_cli_implicit_sessions_do_not_collide_with_existing_default(startup_scope):

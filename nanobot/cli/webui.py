@@ -35,7 +35,6 @@ from nanobot.cli.webui_support import (
     _webui_build_mode_for_interactive,
     _webui_endpoint_reachable,
 )
-from nanobot.config.paths import get_workspace_path
 from nanobot.webui.dev import (
     WebUIDevError,
     WebUIDevServer,
@@ -177,17 +176,7 @@ def webui(
     if created_config or provider_error or changed_webui or workspace:
         save_config(setup_config, config_path)
 
-    workspace_path = get_workspace_path(setup_config.workspace_path)
-    workspace_path.mkdir(parents=True, exist_ok=True)
-    from nanobot.agent.bot_runtime import migrate_bot_workspace
-
-    migrate_bot_workspace(
-        workspace_path,
-        default_access_mode=(
-            "restricted" if setup_config.tools.restrict_to_workspace else "full"
-        ),
-    )
-
+    # 工作区迁移只由实际启动的网关在租约内执行。
     runtime_config = resolved_webui_config
     effective_gateway_port = gateway_port if gateway_port is not None else runtime_config.gateway.port
 

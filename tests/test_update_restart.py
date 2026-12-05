@@ -16,15 +16,21 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 
 import nanobot
 from nanobot.config.home import get_selected_home_path, set_home_path
-from nanobot.data_access import DataStartupGrant, data_access, profile_data_paths
+from nanobot.data_access import (
+    DataStartupGrant,
+    data_access,
+    profile_data_access,
+    profile_data_paths,
+)
 from nanobot.gateway.runtime import GatewayInstance, GatewayRuntime
 from nanobot.installation_lock import (
     InstallationBusyError,
@@ -34,10 +40,15 @@ from nanobot.installation_lock import (
 )
 from nanobot.release_feed import ReleaseTarget
 from nanobot.releases import ReleaseArtifact
-from nanobot.update_backup import BackupSource, unique_sources
+from nanobot.update_backup import BackupSource, ensure_backup, unique_sources, verify_backup
 from nanobot.update_jobs import _worker_archive
 from nanobot.update_plan import InstallationSnapshot, UpdatePlan
-from nanobot.update_profiles import inspect_profiles, verify_restarted_profile
+from nanobot.update_profiles import (
+    _save,
+    inspect_profiles,
+    record_gateway_profile,
+    verify_restarted_profile,
+)
 from nanobot.update_restart import GatewayStartup, run_restarts
 from nanobot.update_worker import (
     EnvironmentSnapshot,
@@ -94,7 +105,7 @@ def official_version(monkeypatch):
     return OFFICIAL_TEST_VERSION
 
 
-def _job(previous, *, legacy_scope=False):
+def _job(previous, *, legacy_scope=False, previous_version=None, previous_paths=None):
     """Materialize the immutable record supplied by verified package installation."""
     identifier = str(uuid4())
     directory = installation_state_dir() / "jobs" / identifier
@@ -103,7 +114,8 @@ def _job(previous, *, legacy_scope=False):
     filename = f"nanobot_ai-{version}-py3-none-win_amd64.whl"
     snapshot = InstallationSnapshot(
         environment=str(Path(sys.prefix).resolve()), python=sys.executable,
-        installed_version=version, running_version=version, package_path=nanobot.__file__,
+        installed_version=previous_version or version, running_version=previous_version or version,
+        package_path=nanobot.__file__,
         running_package=nanobot.__file__, owner="venv", records={},
     )
     profiles = inspect_profiles(sys.prefix)
@@ -114,7 +126,7 @@ def _job(previous, *, legacy_scope=False):
                              artifact=ReleaseArtifact(filename=filename, size=1, sha256="0" * 64)),
     )
     write_record(directory / "plan.json", plan.model_dump(mode="json"))
-    paths = profile_data_paths(
+    paths = previous_paths if previous_paths is not None else profile_data_paths(
         home=Path(previous.home), data_dir=Path(previous.data_dir),
         config=Path(previous.config), workspace=Path(previous.workspace))
     if legacy_scope:
@@ -124,7 +136,7 @@ def _job(previous, *, legacy_scope=False):
         identifier, hashlib.sha256((directory / "plan.json").read_bytes()).hexdigest(),
         _worker_archive(directory / "worker.pyz"),
         EnvironmentSnapshot(snapshot.environment, sys.executable, sys.executable,
-                            "0" * 64, {}, {}, version, {}), version,
+                            "0" * 64, {}, {}, previous_version or version, {}), version,
         (StagedWheel(filename, "nanobot-ai", version, 1, "0" * 64),), sources, (previous.id,),
     )
     spec.save(directory)
@@ -134,6 +146,128 @@ def _job(previous, *, legacy_scope=False):
     pending_update_path().parent.mkdir(parents=True, exist_ok=True)
     write_record(pending_update_path(), {"schema_version": 2, "job_id": identifier, "version": version})
     return directory, spec
+
+
+def _xm5_backup_paths(home, workspace):
+    # 清单来自 v0.4.2-xm.5: nanobot/data_access.py；不从新版清单倒减。
+    return (
+        home / "config.json", home / "history/cli_history", home / "sessions",
+        *(home / name for name in (
+            "sessions", "webui", "media", "auth", "pairing.json", "cron", "delivery",
+            "llm_usage.sqlite3", "llm_usage.sqlite3-wal", "llm_usage.sqlite3-shm",
+            "whatsapp-auth", "weixin", "matrix-store", "linear", "mochat", "cli-apps/installed.json",
+        )),
+        *(workspace / name for name in (
+            ".nanobot", "memory", "skills", "sessions", "cron", "triggers",
+            "AGENTS.md", "TOOLS.md", "SOUL.md", "USER.md", "HEARTBEAT.md",
+        )),
+    )
+
+
+def test_xm5_grant_cannot_omit_targets_reserved_by_a_newer_job(private_home, tmp_path):
+    home, workspace = tmp_path / "profile", tmp_path / "workspace"
+    selectors = dict(home=home, data_dir=home, config=home / "config.json", workspace=workspace)
+    paths = profile_data_paths(**selectors)
+    job_id = str(uuid4())
+    with data_access(paths, updating=True, job_id=job_id) as owner:
+        owner.reserve()
+    with data_access(paths, job_id=job_id) as handoff:
+        grant = handoff.grant_startup("a" * 64, _xm5_backup_paths(home, workspace))
+        with pytest.raises(InstallationBusyError, match="does not match"):
+            with profile_data_access(**selectors, grant=grant):
+                pytest.fail("新版清单漏发的授权不应当成旧版交接")
+        handoff.release_reservation()
+
+
+@pytest.mark.parametrize("unbacked", [None, "notes.txt", "prompts", ".agents", "default", "after_grant"])
+def test_xm5_backup_handoff_migrates_only_within_reviewed_scope(
+    private_home, tmp_path, monkeypatch, official_version, unbacked,
+):
+    from nanobot import update_restart
+    from nanobot.agent.bot_runtime import migrate_bot_workspace
+    from nanobot.cli import gateway_runtime
+    from nanobot.config.schema import Config
+
+    home, workspace = tmp_path / "profile", tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    config_path = home / "config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("nanobot.config.home._home_path", home)
+    monkeypatch.setattr("nanobot.config.loader._current_config_path", config_path)
+    config = Config.model_validate({"agents": {"defaults": {"workspace": str(workspace)}}})
+    legacy = {"SOUL.md": b"original persona", "USER.md": b"original user",
+              "memory/MEMORY.md": b"original memory"}
+    if unbacked and unbacked != "after_grant":
+        legacy[unbacked if unbacked == "notes.txt" else f"{unbacked}/keep.txt"] = b"not backed up"
+    for name, content in legacy.items():
+        path = workspace / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(content)
+
+    instance = GatewayInstance.resolve(config_path=config_path, workspace=str(workspace))
+    runtime = GatewayRuntime(paths=instance.paths)
+    status = GatewayRuntime.status
+    monkeypatch.setattr(GatewayRuntime, "status", lambda self, **kw: replace(
+        status(self, **kw), launch_mode="background",
+    ))
+    monkeypatch.setattr(nanobot, "__version__", "0.4.2+xm.5")
+    with runtime.foreground_instance(instance.start_options(port=config.gateway.port)):
+        with record_gateway_profile(instance, runtime, data_dir=home, workspace=workspace,
+                                    port=config.gateway.port) as receipt:
+            previous_id = receipt.id
+    previous = inspect_profiles(sys.prefix)[0].receipt.model_copy(
+        update={"process_identity": "fixture stopped process", "pid": 2**31 - 1},
+    )
+    _save(installation_state_dir() / "profiles", previous)
+    monkeypatch.setattr(nanobot, "__version__", official_version)
+
+    # 旧 worker 的冻结路径不随新版迁移而修改；没有安装或启动真实服务。
+    old_paths = _xm5_backup_paths(home, workspace)
+    directory, spec = _job(previous, previous_version=previous.version, previous_paths=old_paths)
+    request_digest = hashlib.sha256((directory / "request.json").read_bytes()).hexdigest()
+    backup = ensure_backup(directory, spec.backup_sources, request_digest, mutated=False)
+    migrate = MagicMock(wraps=migrate_bot_workspace)
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace", migrate)
+    initialized = []
+
+    def start(job, original, grant):
+        if unbacked == "after_grant":
+            path = workspace / "default" / "keep.txt"
+            path.parent.mkdir()
+            legacy["default/keep.txt"] = b"appeared after grant"
+            path.write_bytes(legacy["default/keep.txt"])
+        startup = GatewayStartup(job, original, grant)
+        gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
+
+    def claimed(_config, *, update_profile, **_kwargs):
+        initialized.append(update_profile)
+        assert legacy["SOUL.md"] in (workspace / "default/AGENTS.md").read_bytes()
+        assert (workspace / ".agents/memory/USER.md").read_bytes() == legacy["USER.md"]
+        assert (workspace / ".agents/memory/MEMORY.md").read_bytes() == legacy["memory/MEMORY.md"]
+        reservation = update_restart.read_record(Path.home() / ".nanobot/updates/data-locks/maintenance.json")
+        roots = sorted({str(path.resolve()).casefold() for path in old_paths})
+        assert reservation["roots"] == roots
+        assert reservation["grants"][previous_id]["roots"] == roots
+
+    monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed)
+    monkeypatch.setattr(update_restart, "_start_gateway", start)
+    monkeypatch.setattr(update_restart, "_wait_verified", lambda *_a, **_kw: initialized)
+    if unbacked:
+        with pytest.raises(InstallationBusyError, match="did not back up"):
+            run_restarts(directory)
+        assert not initialized
+        migrate.assert_not_called()
+        assert all((workspace / name).read_bytes() == content for name, content in legacy.items())
+        assert not (workspace / ".agents/state.json").exists()
+        assert verify_backup(directory, spec.backup_sources, request_digest, unchanged=True) == backup
+    else:
+        run_restarts(directory)
+        migrate.assert_called_once()
+        assert len(initialized) == 1
+        assert JobStatus.read(directory).phase == Phase.SUCCEEDED
+        assert not pending_update_path().exists()
+        assert verify_backup(directory, spec.backup_sources, request_digest) == backup
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Native Windows lifecycle execution requires a Windows runner")

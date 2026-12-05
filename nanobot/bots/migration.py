@@ -62,6 +62,35 @@ class BotMigrationConflictError(BotMigrationError):
     pass
 
 
+def _other_root_entries(workspace: Path, *, has_git_metadata: bool) -> tuple[Path, ...]:
+    reserved = {os.path.normcase(name) for name in _PRESERVED_ROOT_NAMES | _HANDLED_ROOT_NAMES}
+    if has_git_metadata:
+        reserved.update({".git", ".gitignore"})
+    return tuple(
+        path for path in sorted(workspace.iterdir(), key=lambda entry: entry.name)
+        if os.path.normcase(path.name) not in reserved
+    )
+
+
+def workspace_migration_sources(workspace: Path) -> tuple[Path, ...]:
+    """列出尚须归位的额外根条目，供启动租约和更新备份共用。"""
+    workspace = workspace.absolute()
+    if not workspace.is_dir():
+        return ()
+    resolved = workspace.resolve()
+    state_path = resolved / ".agents" / "state.json"
+    _check_workspace_path(resolved, state_path)
+    if _read_state(state_path).get("layout_version") is not None:
+        return ()
+    if Path.home().resolve().is_relative_to(resolved):
+        raise BotMigrationError("Choose a dedicated workspace before migrating the Bot layout")
+    git_dir = workspace / ".git"
+    entries = _other_root_entries(workspace, has_git_metadata=_entry_exists(git_dir))
+    if _is_legacy_memory_repository(resolved):
+        entries += (git_dir, workspace / ".gitignore")
+    return entries
+
+
 def migrate_workspace(
     root: Path,
     *,
@@ -124,15 +153,7 @@ def migrate_workspace(
             if _entry_exists(source):
                 _merge_move(workspace, source, default_dir / name, moved)
 
-        reserved_names = {
-            os.path.normcase(name) for name in _PRESERVED_ROOT_NAMES | _HANDLED_ROOT_NAMES
-        }
-        for entry in sorted(workspace.iterdir(), key=lambda path: path.name):
-            normalized_name = os.path.normcase(entry.name)
-            if normalized_name in reserved_names:
-                continue
-            if has_git_metadata and normalized_name in {".git", ".gitignore"}:
-                continue
+        for entry in _other_root_entries(workspace, has_git_metadata=has_git_metadata):
             _merge_move(workspace, entry, default_dir / entry.name, moved)
 
         registry = BotRegistry(workspace, default_access_mode=access_mode)

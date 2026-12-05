@@ -214,6 +214,7 @@ def run_restarts(directory: Path) -> None:
                 grant = data.grant_profile_startup(
                     previous.id, home=Path(previous.home), data_dir=Path(previous.data_dir),
                     config=Path(previous.config), workspace=Path(previous.workspace),
+                    previous_version=spec.baseline.app_version,
                 )
                 _start_gateway(directory, previous, grant)
 

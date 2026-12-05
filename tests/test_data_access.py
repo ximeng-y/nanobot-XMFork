@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -187,9 +187,7 @@ def test_profile_paths_include_registered_bot_directories(
         def bot_dir(self, bot_id: str):
             return self.root / bot_id
 
-    module = ModuleType("nanobot.bots")
-    module.BotRegistry = Registry
-    monkeypatch.setitem(sys.modules, "nanobot.bots", module)
+    monkeypatch.setattr("nanobot.bots.BotRegistry", Registry)
 
     paths = profile_data_paths(
         home=private_home,

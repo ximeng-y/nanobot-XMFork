@@ -1,6 +1,7 @@
 """Private, scoped pre-update snapshots for the standalone update worker.
 
-Only named nanobot stores are included, never the whole home or user project.
+Only named stores and workspace migration sources are included, not the entire
+home or project directory.
 The caller must stop writers first; checking a stable inventory detects concurrent
 changes but is not a substitute for that ownership handoff. This module deliberately
 does not implement automatic restore or claim to snapshot external services.
@@ -190,8 +191,8 @@ def ensure_backup(directory: Path, sources: tuple[BackupSource, ...], request_sh
             if _inventory(sources) != entries:
                 raise ValueError("Data changed during backup; stop writers and retry")
             bundle.writestr("manifest.json", json.dumps({
-                "schema_version": 1, "scope": "named nanobot stores from recorded gateway profiles",
-                "excluded": ["arbitrary project files", "installed integration binaries and caches", "external services and custom stores"],
+                "schema_version": 1, "scope": "named stores and migration sources from recorded gateway profiles",
+                "excluded": ["project files outside those paths", "installed integration binaries and caches", "external services and custom stores"],
                 "sources": [asdict(s) for s in sources], "entries": records,
             }, separators=(",", ":")))
         output.flush()

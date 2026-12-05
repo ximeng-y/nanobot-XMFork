@@ -10,6 +10,7 @@ import pytest
 
 from nanobot.bots import BotMigrationConflictError, migrate_workspace
 from nanobot.bots._templates import load_default_persona, load_legacy_template
+from nanobot.bots.migration import workspace_migration_sources
 from nanobot.utils.gitstore import GitStore, GitStoreError
 
 
@@ -64,8 +65,11 @@ def test_migrates_real_legacy_workspace_losslessly_and_idempotently(
 ) -> None:
     workspace, soul, agents, user = _legacy_workspace(tmp_path)
     workspace_id_before = (workspace / ".nanobot" / "workspace-id").read_bytes()
+    sources = workspace_migration_sources(workspace)
+    assert {workspace / name for name in (".git", ".gitignore", "notes.txt", "assets")} <= set(sources)
 
     registry = migrate_workspace(workspace, default_access_mode="full")
+    assert workspace_migration_sources(workspace) == ()
 
     memory_root = workspace / ".agents" / "memory"
     assert (memory_root / "MEMORY.md").read_text(encoding="utf-8") == (
@@ -206,6 +210,7 @@ def test_custom_workspace_git_repository_is_left_untouched(tmp_path: Path) -> No
     _write(workspace / "USER.md", "# User\n")
     _write(workspace / "memory" / "MEMORY.md", "legacy\n")
     git_dir_before = (workspace / ".git").resolve()
+    assert workspace_migration_sources(workspace) == ()
 
     migrate_workspace(workspace)
 

@@ -104,6 +104,43 @@ def test_scoped_init_restores_index_and_can_retry_after_ref_lock(
     assert store.log()
 
 
+def test_scoped_auto_commit_restores_index_and_can_retry_after_ref_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dulwich import porcelain
+
+    store = GitStore.for_bot_memory(tmp_path, local=True)
+    assert store.init()
+    persona = tmp_path / "AGENTS.md"
+    persona.write_text("updated persona", encoding="utf-8")
+    index_path = tmp_path / ".git" / "index"
+    index = index_path.read_bytes()
+    commit = porcelain.commit
+
+    def ref_lock_path(repo: Path) -> Path:
+        head = (repo / ".git" / "HEAD").read_text(encoding="ascii").strip()
+        return repo / ".git" / f"{head.removeprefix('ref: ')}.lock"
+
+    def commit_with_locked_ref(repo: str, *args: object, **kwargs: object) -> bytes:
+        lock = ref_lock_path(Path(repo))
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("fixture: held ref lock", encoding="ascii")
+        return commit(repo, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(porcelain, "commit", commit_with_locked_ref)
+        with pytest.raises(GitStoreError):
+            store.auto_commit("fixture: locked ref")
+    assert index_path.read_bytes() == index
+    assert len(store.log()) == 1
+    ref_lock_path(tmp_path).unlink()
+
+    committed = store.auto_commit("fixture: retry after lock")
+    assert committed
+    assert len(store.log()) == 2
+    assert persona.read_text(encoding="utf-8") == "updated persona"
+
+
 @pytest.mark.parametrize("local", [False, True])
 def test_scoped_store_refuses_unowned_repository_on_all_write_paths(
     tmp_path: Path, local: bool,

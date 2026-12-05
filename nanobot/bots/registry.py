@@ -569,27 +569,36 @@ class BotRegistry:
     ) -> None:
         avatar_dir = bot_path / ".agents"
         self._ensure_safe_directory(avatar_dir)
-        self._finish_avatar_cleanup(avatar_dir, existing.avatar.file)
         target = _safe_avatar_target(avatar_dir, prepared.avatar.file)
-        previous = (
-            read_atomic_bytes(target, max_bytes=_AVATAR_MAX_BYTES + 1)
-            if _entry_exists(target)
+        old_path = _safe_avatar_target(avatar_dir, existing.avatar.file)
+        old_content = (
+            read_atomic_bytes(old_path, max_bytes=_AVATAR_MAX_BYTES + 1)
+            if _entry_exists(old_path)
             else None
+        )
+        old_is_managed = old_content is not None and (
+            len(old_content) <= _AVATAR_MAX_BYTES
+            and _short_version(old_content) == existing.avatar.version
+            and _matches_avatar_type(old_content, existing.avatar)
+        )
+        previous = (
+            old_content
+            if target == old_path
+            else (
+                read_atomic_bytes(target, max_bytes=_AVATAR_MAX_BYTES + 1)
+                if _entry_exists(target)
+                else None
+            )
         )
         if previous is not None and len(previous) > _AVATAR_MAX_BYTES:
             raise BotConflictError(f"Existing avatar is too large to replace safely: {target}")
 
-        cleanup_path: Path | None = None
-        if existing.avatar.file != prepared.avatar.file:
-            old_path = avatar_dir / existing.avatar.file
-            if _entry_exists(old_path) and not _is_link_like(old_path) and old_path.is_file():
-                content = read_atomic_bytes(old_path, max_bytes=_AVATAR_MAX_BYTES + 1)
-                if len(content) <= _AVATAR_MAX_BYTES and (
-                    _short_version(content) == existing.avatar.version
-                    and _matches_avatar_type(content, existing.avatar)
-                ):
-                    cleanup_path = _avatar_cleanup_path(avatar_dir, existing.avatar.file)
-                    _atomic_write_bytes(cleanup_path, content)
+        backup_path: Path | None = None
+        if old_is_managed:
+            backup_path = avatar_dir / (
+                f".{existing.avatar.file}.{uuid.uuid4().hex}.backup"
+            )
+            os.replace(old_path, backup_path)
 
         try:
             _atomic_write_bytes(target, prepared.content)
@@ -601,63 +610,30 @@ class BotRegistry:
             except BotRegistryError:
                 published = None
             if published != _find_profile(profiles, existing.id):
-                if previous is None:
-                    target.unlink()
-                else:
-                    _atomic_write_bytes(target, previous)
-                if cleanup_path is not None:
-                    _discard_avatar_cleanup(cleanup_path)
+                rollback_error: OSError | None = None
+                if backup_path is None or target != old_path:
+                    try:
+                        if previous is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            _atomic_write_bytes(target, previous)
+                    except OSError as exc:
+                        rollback_error = exc
+                if backup_path is not None:
+                    try:
+                        os.replace(backup_path, old_path)
+                    except OSError as exc:
+                        rollback_error = rollback_error or exc
+                if rollback_error is not None:
+                    raise BotRegistryError(
+                        f"Bot avatar update failed and could not restore: {bot_path}"
+                    ) from rollback_error
+            elif backup_path is not None:
+                _discard_avatar_backup(backup_path)
             raise
 
-        if cleanup_path is not None:
-            self._finish_avatar_cleanup(avatar_dir, prepared.avatar.file)
-
-    def _finish_avatar_cleanup(self, avatar_dir: Path, current_file: str) -> None:
-        """Retry cleanup only for old avatars staged from verified managed content."""
-        for filename in _AVATAR_FILES:
-            cleanup_path = _avatar_cleanup_path(avatar_dir, filename)
-            if not _entry_exists(cleanup_path):
-                continue
-            if _is_link_like(cleanup_path) or not cleanup_path.is_file():
-                continue
-            try:
-                staged = read_atomic_bytes(cleanup_path, max_bytes=_AVATAR_MAX_BYTES + 1)
-            except OSError:
-                continue
-            if len(staged) > _AVATAR_MAX_BYTES or not _matches_avatar_type(
-                staged,
-                Avatar(
-                    type="svg" if filename == "avatar.svg" else "image",
-                    file=filename,
-                    seed=None,
-                    version=_short_version(staged),
-                ),
-            ):
-                _discard_avatar_cleanup(cleanup_path)
-                continue
-
-            old_path = avatar_dir / filename
-            if not _entry_exists(old_path):
-                _discard_avatar_cleanup(cleanup_path)
-                continue
-            if _is_link_like(old_path) or not old_path.is_file():
-                _discard_avatar_cleanup(cleanup_path)
-                continue
-            try:
-                current = read_atomic_bytes(old_path, max_bytes=_AVATAR_MAX_BYTES + 1)
-            except OSError:
-                continue
-            if current != staged:
-                _discard_avatar_cleanup(cleanup_path)
-                continue
-            if filename == current_file:
-                _discard_avatar_cleanup(cleanup_path)
-                continue
-            try:
-                old_path.unlink()
-            except OSError:
-                continue
-            _discard_avatar_cleanup(cleanup_path)
+        if backup_path is not None:
+            _discard_avatar_backup(backup_path)
 
     def _ensure_agents_dir(self) -> None:
         self._ensure_safe_directory(self.root)
@@ -739,11 +715,7 @@ def _safe_avatar_target(directory: Path, filename: str) -> Path:
     return path
 
 
-def _avatar_cleanup_path(directory: Path, filename: str) -> Path:
-    return directory / f".{filename}.cleanup"
-
-
-def _discard_avatar_cleanup(path: Path) -> None:
+def _discard_avatar_backup(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except OSError:

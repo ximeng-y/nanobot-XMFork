@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import sys
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -175,9 +175,17 @@ def test_avatar_update_rolls_back_if_registry_save_fails(
     )
     avatar_dir = registry.bot_dir(bot.id) / ".agents"
     registry_bytes = registry.registry_path.read_bytes()
+    target = avatar_dir / prepared.avatar.file
+    target_original = b"fixture: pre-existing target"
+    if not same_extension:
+        target.write_bytes(target_original)
 
     def fail_save(_profiles: list[BotProfile]) -> None:
-        assert (avatar_dir / original.avatar.file).is_file()
+        backups = list(avatar_dir.glob(".*.backup"))
+        assert len(backups) == 1
+        assert backups[0].read_bytes() == original.content
+        if original.avatar.file != prepared.avatar.file:
+            assert not (avatar_dir / original.avatar.file).exists()
         assert (avatar_dir / prepared.avatar.file).read_bytes() == prepared.content
         raise PermissionError("fixture: registry sharing violation")
 
@@ -188,16 +196,20 @@ def test_avatar_update_rolls_back_if_registry_save_fails(
 
     assert registry.registry_path.read_bytes() == registry_bytes
     assert registry.read_avatar(bot.id) == original
-    assert not (avatar_dir / "avatar.png").exists()
+    assert (avatar_dir / original.avatar.file).read_bytes() == original.content
+    assert not list(avatar_dir.glob(".*.backup"))
+    if same_extension:
+        assert not (avatar_dir / "avatar.png").exists()
+    else:
+        assert target.read_bytes() == target_original
     updated = registry.update(bot.id, avatar=prepared)
     assert registry.read_avatar(bot.id).avatar == updated.avatar
     if not same_extension:
         assert not (avatar_dir / original.avatar.file).exists()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
-def test_avatar_update_succeeds_and_retries_cleanup_when_old_file_is_open(
-    tmp_path: Path,
+def test_avatar_update_keeps_state_when_old_file_rename_fails_and_can_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry = _registry(tmp_path)
     original = prepare_avatar({"type": "svg", "seed": "old"})
@@ -208,20 +220,33 @@ def test_avatar_update_succeeds_and_retries_cleanup_when_old_file_is_open(
     )
     avatar_dir = registry.bot_dir(bot.id) / ".agents"
     old_path = avatar_dir / original.avatar.file
-    cleanup_path = avatar_dir / f".{original.avatar.file}.cleanup"
+    target = avatar_dir / prepared.avatar.file
+    registry_bytes = registry.registry_path.read_bytes()
+    replace = os.replace
 
-    with old_path.open("rb"):
-        updated = registry.update(bot.id, avatar=prepared)
+    def fail_avatar_rename(source: str | Path, destination: str | Path) -> None:
+        if Path(source) == old_path and Path(destination).name.endswith(".backup"):
+            raise PermissionError("fixture: avatar file is open")
+        replace(source, destination)
 
-    assert registry.read_avatar(bot.id).avatar == updated.avatar
-    assert (avatar_dir / prepared.avatar.file).read_bytes() == prepared.content
-    assert old_path.is_file()
-    assert cleanup_path.is_file()
+    with monkeypatch.context() as patch:
+        patch.setattr("nanobot.bots.registry.os.replace", fail_avatar_rename)
+        with pytest.raises(PermissionError, match="avatar file is open"):
+            registry.update(bot.id, avatar=prepared)
+
+    assert registry.registry_path.read_bytes() == registry_bytes
+    assert registry.read_avatar(bot.id) == original
+    assert old_path.read_bytes() == original.content
+    assert not target.exists()
+    assert not list(avatar_dir.glob(".*.backup"))
 
     retried = registry.update(bot.id, avatar=prepared)
     assert registry.read_avatar(bot.id).avatar == retried.avatar
+    assert target.read_bytes() == prepared.content
     assert not old_path.exists()
-    assert not cleanup_path.exists()
+    assert [path.name for path in avatar_dir.iterdir() if path.is_file()] == [
+        prepared.avatar.file
+    ]
 
 
 @pytest.mark.parametrize(

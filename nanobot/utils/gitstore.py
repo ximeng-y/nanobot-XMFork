@@ -168,6 +168,26 @@ class GitStore:
             if path.exists() and not path.is_file():
                 raise GitStoreError(f"Expected a regular Bot memory file: {path}")
 
+    def _snapshot_bot_index(self) -> tuple[Path, bytes | None] | None:
+        if self._bot_scope is None:
+            return None
+        index_path = self._workspace / ".git" / "index"
+        return (
+            index_path,
+            index_path.read_bytes() if index_path.is_file() else None,
+        )
+
+    def _restore_bot_index(self, snapshot: tuple[Path, bytes | None]) -> None:
+        index_path, previous = snapshot
+        try:
+            if previous is None:
+                index_path.unlink(missing_ok=True)
+            else:
+                index_path.write_bytes(previous)
+        except OSError as exc:
+            raise GitStoreError(
+                f"Could not restore the Bot memory index: {index_path}"
+            ) from exc
 
     def init(self) -> bool:
         """Initialize a git repo if not already initialized.
@@ -235,12 +255,7 @@ class GitStore:
                 if not p.exists():
                     p.write_text("", encoding="utf-8")
 
-            if self._bot_scope is not None:
-                index_path = self._workspace / ".git" / "index"
-                index_snapshot = (
-                    index_path,
-                    index_path.read_bytes() if index_path.is_file() else None,
-                )
+            index_snapshot = self._snapshot_bot_index()
             self._stage(".gitignore")
             porcelain.commit(
                 str(self._workspace),
@@ -254,17 +269,7 @@ class GitStore:
             raise
         except Exception as exc:
             if index_snapshot is not None:
-                index_path, previous = index_snapshot
-                try:
-                    if previous is None:
-                        index_path.unlink(missing_ok=True)
-                    else:
-                        index_path.write_bytes(previous)
-                except OSError as restore_exc:
-                    raise GitStoreError(
-                        f"Git store init failed for {self._workspace}; "
-                        "could not restore the Bot memory index"
-                    ) from restore_exc
+                self._restore_bot_index(index_snapshot)
             raise GitStoreError(f"Git store init failed for {self._workspace}") from exc
 
 
@@ -277,9 +282,16 @@ class GitStore:
         if not self.is_initialized():
             return None
 
+        if self._bot_scope is not None:
+            from dulwich.repo import Repo
+
+            with Repo(str(self._workspace)) as repo:
+                self._require_unstaged_bot_index(repo)
+        index_snapshot: tuple[Path, bytes | None] | None = None
         try:
             from dulwich import porcelain
 
+            index_snapshot = self._snapshot_bot_index()
             # Stage first so Dulwich refreshes the content hashes.  A status
             # check can miss rapid same-size rewrites when the filesystem also
             # preserves the file's mtime.
@@ -312,6 +324,8 @@ class GitStore:
         except GitStoreDirtyError:
             raise
         except Exception as exc:
+            if index_snapshot is not None:
+                self._restore_bot_index(index_snapshot)
             raise GitStoreError(f"Git auto-commit failed: {message}") from exc
 
 

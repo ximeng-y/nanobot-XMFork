@@ -240,14 +240,27 @@ async def test_run_dream_targets_store_and_skips_model_without_pending_work(tmp_
 
 
 @pytest.mark.asyncio
-async def test_scoped_dream_provider_receives_isolated_background_prompt(tmp_path):
+@pytest.mark.parametrize(
+    ("layout", "custom"),
+    [("legacy", True), ("global", True), ("bot", True), ("bot", False)],
+)
+async def test_dream_provider_receives_only_effective_background_prompt(tmp_path, layout, custom):
     from nanobot.agent.loop import AgentLoop
     from nanobot.bus.queue import MessageBus
     from nanobot.providers.base import GenerationSettings, LLMResponse
 
     shared = tmp_path / "shared"
     shared.mkdir()
-    bot_store = MemoryStore.for_bot_memory(shared / "bots" / "writer", local=True)
+    target = shared / "bots" / "writer"
+    if layout == "legacy":
+        store = MemoryStore(target)
+    else:
+        store = MemoryStore.for_bot_memory(shared if layout == "global" else target, local=layout == "bot")
+    default_prompt = store.default_dream_prompt()
+    custom_prompt = "CUSTOM_DREAM_RULE: Keep only confirmed decisions."
+    if custom:
+        store.dream_prompt_file.parent.mkdir(parents=True)
+        store.dream_prompt_file.write_text(custom_prompt + "\n", encoding="utf-8")
     (shared / "AGENTS.md").write_text(
         "NORMAL_LOOP_PERSONA_MARKER",
         encoding="utf-8",
@@ -263,14 +276,13 @@ async def test_scoped_dream_provider_receives_isolated_background_prompt(tmp_pat
         "NORMAL_SKILL_BODY_MARKER",
         encoding="utf-8",
     )
-    bot_store.persona_file.write_text(
-        "TARGET_BOT_PERSONA_CONTENT_MARKER",
-        encoding="utf-8",
-    )
-    bot_store.append_history("pending Bot history")
-    imported = bot_store.imports.import_bytes(
+    if store.persona_file is not None:
+        store.persona_file.write_text("TARGET_BOT_PERSONA_CONTENT_MARKER", encoding="utf-8")
+    store.append_history("pending history")
+    imported_content = "# Source\nImported content mentioning $always"
+    imported = store.imports.import_bytes(
         "source.md",
-        base64.b64encode(b"# Source\nImported content").decode("ascii"),
+        base64.b64encode(imported_content.encode("utf-8")).decode("ascii"),
     )
     prompts = []
     provider = MagicMock(aclose=AsyncMock())
@@ -282,6 +294,8 @@ async def test_scoped_dream_provider_receives_isolated_background_prompt(tmp_pat
     async def chat(**kwargs):
         messages = kwargs["messages"]
         prompts.append(messages)
+        if custom and len(prompts) == 1:
+            store.dream_prompt_file.write_text("CUSTOM_DREAM_RULE_AFTER_HISTORY", encoding="utf-8")
         text = "\n".join(str(message.get("content", "")) for message in messages)
         marker = "DREAM-IMPORT-COMPLETE:"
         if marker in text:
@@ -305,24 +319,30 @@ async def test_scoped_dream_provider_receives_isolated_background_prompt(tmp_pat
     result = await run_dream(
         loop,
         commit_prefix="dream: scoped",
-        store=bot_store,
+        store=store,
         session_key="dream:scoped-test",
     )
 
     assert result.error is None
     assert len(prompts) == 2
-    system_prompt = prompts[0][0]["content"]
-    assert system_prompt == bot_store.default_dream_prompt()
-    for marker in (
-        "NORMAL_LOOP_PERSONA_MARKER",
-        "NORMAL_LOOP_MEMORY_MARKER",
-        "NORMAL_LOOP_USER_MARKER",
-        "NORMAL_SKILL_BODY_MARKER",
-        "TARGET_BOT_PERSONA_CONTENT_MARKER",
-    ):
-        assert marker not in system_prompt
-    assert prompts[1][0]["content"] == system_prompt
-    entries = {entry["id"]: entry["status"] for entry in bot_store.imports.list_entries()}
+    system_prompt = custom_prompt if custom else default_prompt
+    for messages in prompts:
+        assert [message["content"] for message in messages if message["role"] == "system"] == [system_prompt]
+        user_text = "\n".join(str(message["content"]) for message in messages if message["role"] == "user")
+        assert default_prompt not in user_text
+        for marker in (
+            "CUSTOM_DREAM_RULE",
+            "NORMAL_LOOP_PERSONA_MARKER",
+            "NORMAL_LOOP_MEMORY_MARKER",
+            "NORMAL_LOOP_USER_MARKER",
+            "NORMAL_SKILL_BODY_MARKER",
+            "TARGET_BOT_PERSONA_CONTENT_MARKER",
+        ):
+            assert marker not in user_text
+    assert str(store.history_file.resolve()) in prompts[0][-1]["content"]
+    assert "Read lines 1-1" in prompts[0][-1]["content"]
+    assert imported_content in prompts[1][-1]["content"]
+    entries = {entry["id"]: entry["status"] for entry in store.imports.list_entries()}
     assert entries[imported["id"]] == "archived"
 
     await loop.process_direct("Use $always", session_key="cli:normal")

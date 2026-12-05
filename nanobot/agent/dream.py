@@ -68,15 +68,22 @@ async def run_dream(
                 runtime_resolved = True
             return runtime
 
+        background_prompt: str | None = None
+
+        def get_background_prompt() -> str:
+            nonlocal background_prompt
+            if background_prompt is None:
+                background_prompt = target_store.resolve_dream_prompt()
+            return background_prompt
+
         try:
-            background_prompt = target_store.default_dream_prompt()
             import_ids = target_store.imports.retryable_ids()
             try:
-                history = target_store.build_dream_prompt()
+                history = target_store.build_dream_prompt(include_instructions=False)
                 if history is not None:
                     result.had_input = True
                     prompt, last_cursor = history
-                    with background_system_prompt(background_prompt):
+                    with background_system_prompt(get_background_prompt()):
                         response = await loop.process_direct(
                             prompt,
                             session_key=next_session_key(),
@@ -98,12 +105,13 @@ async def run_dream(
                 message = "Dream did not confirm the complete imported file"
                 try:
                     entry, content = target_store.imports.read_pending(import_id)
-                    with background_system_prompt(background_prompt):
+                    with background_system_prompt(get_background_prompt()):
                         response = await loop.process_direct(
                             target_store.build_import_prompt(
                                 import_id=import_id,
                                 name=str(entry["name"]),
                                 content=content,
+                                include_instructions=False,
                             ),
                             session_key=next_session_key(),
                             ephemeral=True,

@@ -597,7 +597,8 @@ class MemoryStore:
             persona_file_path=str((self.workspace / "AGENTS.md").resolve()),
         )
 
-    def _dream_template(self) -> str:
+    def resolve_dream_prompt(self) -> str:
+        """Load the workspace Dream instructions or use the layout's default."""
         text, original_chars = load_workspace_prompt_override(self.dream_prompt_file)
         if text is not None:
             if (
@@ -613,9 +614,10 @@ class MemoryStore:
             return text
         return self.default_dream_prompt()
 
-    def build_dream_prompt(self) -> tuple[str, int] | None:
+    def build_dream_prompt(self, *, include_instructions: bool = True) -> tuple[str, int] | None:
         """Describe the pending journal range for one file-reading Dream task.
 
+        Omit instructions when they are supplied as a separate system prompt.
         Appends preserve these read_file line numbers. Dream is serialized, and
         history compaction runs only after the task finishes reading its range.
         """
@@ -636,7 +638,9 @@ class MemoryStore:
             start_line=pending[0][0].start, end_line=pending[-1][0].stop - 1,
             count=len(pending), since_cursor=since_cursor, last_cursor=last_cursor,
         )
-        return f"{self._dream_template()}\n\n{history_prompt}", last_cursor
+        if include_instructions:
+            history_prompt = f"{self.resolve_dream_prompt()}\n\n{history_prompt}"
+        return history_prompt, last_cursor
 
     def build_import_prompt(
         self,
@@ -644,8 +648,9 @@ class MemoryStore:
         import_id: str,
         name: str,
         content: str,
+        include_instructions: bool = True,
     ) -> str:
-        """Build the dedicated Dream prompt for one imported document."""
+        """Build the import task, including instructions unless supplied separately."""
         import_prompt = render_template(
             "agent/dream_import.md",
             strip=True,
@@ -654,7 +659,9 @@ class MemoryStore:
             content=content,
             completion_marker=self.import_completion_marker(import_id),
         )
-        return f"{self._dream_template()}\n\n{import_prompt}"
+        if include_instructions:
+            return f"{self.resolve_dream_prompt()}\n\n{import_prompt}"
+        return import_prompt
 
     @staticmethod
     def import_completion_marker(import_id: str) -> str:

@@ -65,6 +65,45 @@ def test_local_bot_memory_store_is_explicitly_nested_and_tracks_bot_files(
     assert store._state_files == (".agents/memory/.dream_cursor",)
 
 
+def test_scoped_init_restores_index_and_can_retry_after_ref_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dulwich import porcelain
+
+    store = GitStore.for_bot_memory(tmp_path, local=True)
+    commit = porcelain.commit
+
+    def ref_lock_path(repo: Path) -> Path:
+        head = (repo / ".git" / "HEAD").read_text(encoding="ascii").strip()
+        return repo / ".git" / f"{head.removeprefix('ref: ')}.lock"
+
+    def commit_with_locked_ref(repo: str, *args: object, **kwargs: object) -> bytes:
+        lock = ref_lock_path(Path(repo))
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("fixture: held ref lock", encoding="ascii")
+        return commit(repo, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(porcelain, "commit", commit_with_locked_ref)
+        with pytest.raises(GitStoreError):
+            store.init()
+    index_path = tmp_path / ".git" / "index"
+    assert not index_path.exists()
+    ref_lock_path(tmp_path).unlink()
+
+    subprocess.run(["git", "-C", str(tmp_path), "read-tree", "--empty"], check=True)
+    index = index_path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(porcelain, "commit", commit_with_locked_ref)
+        with pytest.raises(GitStoreError):
+            store.init()
+    assert index_path.read_bytes() == index
+    ref_lock_path(tmp_path).unlink()
+
+    assert store.init() is True
+    assert store.log()
+
+
 @pytest.mark.parametrize("local", [False, True])
 def test_scoped_store_refuses_unowned_repository_on_all_write_paths(
     tmp_path: Path, local: bool,

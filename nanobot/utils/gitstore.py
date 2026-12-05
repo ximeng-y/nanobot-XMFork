@@ -177,6 +177,7 @@ class GitStore:
         """
         self._check_bot_repository_for_write()
         initialized = self.is_initialized()
+        index_snapshot: tuple[Path, bytes | None] | None = None
         if initialized:
             if self._bot_scope is None:
                 return False
@@ -234,6 +235,12 @@ class GitStore:
                 if not p.exists():
                     p.write_text("", encoding="utf-8")
 
+            if self._bot_scope is not None:
+                index_path = self._workspace / ".git" / "index"
+                index_snapshot = (
+                    index_path,
+                    index_path.read_bytes() if index_path.is_file() else None,
+                )
             self._stage(".gitignore")
             porcelain.commit(
                 str(self._workspace),
@@ -243,7 +250,21 @@ class GitStore:
             )
             logger.debug("Git store initialized at {}", self._workspace)
             return True
+        except GitStoreDirtyError:
+            raise
         except Exception as exc:
+            if index_snapshot is not None:
+                index_path, previous = index_snapshot
+                try:
+                    if previous is None:
+                        index_path.unlink(missing_ok=True)
+                    else:
+                        index_path.write_bytes(previous)
+                except OSError as restore_exc:
+                    raise GitStoreError(
+                        f"Git store init failed for {self._workspace}; "
+                        "could not restore the Bot memory index"
+                    ) from restore_exc
             raise GitStoreError(f"Git store init failed for {self._workspace}") from exc
 
 

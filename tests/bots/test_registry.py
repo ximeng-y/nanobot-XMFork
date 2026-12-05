@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -194,6 +195,35 @@ def test_avatar_update_rolls_back_if_registry_save_fails(
         assert not (avatar_dir / original.avatar.file).exists()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
+def test_avatar_update_succeeds_and_retries_cleanup_when_old_file_is_open(
+    tmp_path: Path,
+) -> None:
+    registry = _registry(tmp_path)
+    original = prepare_avatar({"type": "svg", "seed": "old"})
+    bot = registry.create("Avatar Bot", avatar=original)
+    prepared = prepare_avatar(
+        {"type": "image", "filename": "portrait.png",
+         "content_base64": base64.b64encode(_PNG).decode("ascii")}
+    )
+    avatar_dir = registry.bot_dir(bot.id) / ".agents"
+    old_path = avatar_dir / original.avatar.file
+    cleanup_path = avatar_dir / f".{original.avatar.file}.cleanup"
+
+    with old_path.open("rb"):
+        updated = registry.update(bot.id, avatar=prepared)
+
+    assert registry.read_avatar(bot.id).avatar == updated.avatar
+    assert (avatar_dir / prepared.avatar.file).read_bytes() == prepared.content
+    assert old_path.is_file()
+    assert cleanup_path.is_file()
+
+    retried = registry.update(bot.id, avatar=prepared)
+    assert registry.read_avatar(bot.id).avatar == retried.avatar
+    assert not old_path.exists()
+    assert not cleanup_path.exists()
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -226,6 +256,14 @@ def test_existing_svg_outside_allowlist_is_kept_but_never_adopted_or_served(
         json.dumps({"schema_version": 1, "bots": [forged.to_dict()]}), encoding="utf-8",
     )
     assert registry.read_avatar(profile.id) == avatar_placeholder()
+    assert svg.read_bytes() == original
+
+    replacement = prepare_avatar(
+        {"type": "image", "filename": "avatar.png",
+         "content_base64": base64.b64encode(_PNG).decode("ascii")}
+    )
+    registry.update(profile.id, avatar=replacement)
+    assert registry.read_avatar(profile.id).content == _PNG
     assert svg.read_bytes() == original
 
 

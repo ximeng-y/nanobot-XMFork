@@ -204,6 +204,8 @@ class DataLease:
                               config: Path, workspace: Path,
                               previous_version: str | None = None) -> DataStartupGrant:
         """按已备份的清单授权，兼容上一版的固定范围。"""
+        if self.job_id is None:
+            raise ValueError("Only an update job may grant profile startup")
         paths = profile_data_paths(home=home, data_dir=data_dir, config=config, workspace=workspace)
         delivery = (data_dir / "delivery").absolute()
         if not _covered(_canonical_roots((delivery,)), self.roots):
@@ -211,7 +213,12 @@ class DataLease:
         if previous_version == _XM5_VERSION and not _covered(_canonical_roots(paths), self.roots):
             legacy = _xm5_profile_data_paths(home, data_dir, config, workspace)
             if _covered(_canonical_roots(legacy), self.roots) and _is_xm5_reservation(workspace, self.roots):
-                _require_absent(_additional_paths(paths, legacy))
+                _require_legacy_handoff_extras(
+                    workspace,
+                    _additional_paths(paths, legacy),
+                    job_id=self.job_id,
+                    participant=participant,
+                )
                 return self.grant_startup(participant, legacy)
         return self.grant_startup(participant, paths)
 
@@ -264,15 +271,80 @@ def _is_xm5_reservation(workspace: Path, roots: tuple[str, ...]) -> bool:
     )
 
 
-def _require_absent(paths: Iterable[Path]) -> None:
-    for path in paths:
+def startup_grant_requires_legacy_workspace(
+    grant: DataStartupGrant,
+    *,
+    home: Path,
+    data_dir: Path,
+    config: Path,
+    workspace: Path,
+    previous_version: str | None = None,
+) -> bool:
+    """Recognize the exact xm.5 frozen scope without extending that grant."""
+    if previous_version != _XM5_VERSION:
+        return False
+    paths = profile_data_paths(home=home, data_dir=data_dir, config=config, workspace=workspace)
+    legacy = _xm5_profile_data_paths(home, data_dir, config, workspace)
+    pending = _reservation(Path.home() / ".nanobot/updates/data-locks/maintenance.json")
+    if pending is None or pending.job_id != grant.job_id:
+        return False
+    if _covered(_canonical_roots(paths), pending.roots):
+        return False
+    authorized = pending.grants.get(grant.participant)
+    return (
+        authorized == (grant.digest, _canonical_roots(legacy))
+        and _covered(_canonical_roots(legacy), pending.roots)
+        and _is_xm5_reservation(workspace, pending.roots)
+    )
+
+
+def _path_key(path: Path) -> str:
+    return os.path.normcase(str(Path(path).absolute()))
+
+
+def _require_legacy_handoff_extras(
+    workspace: Path,
+    paths: Iterable[Path],
+    *,
+    job_id: str,
+    participant: str,
+) -> None:
+    """Allow only old migration sources and a staging layout owned by this exact handoff."""
+    from nanobot.bots.migration import (
+        BotMigrationError,
+        legacy_handoff_marker_state,
+        workspace_migration_sources,
+    )
+
+    agents_dir = workspace / ".agents"
+    default_dir = workspace / "default"
+    marker_state: str | None = None
+    if os.path.lexists(agents_dir) or os.path.lexists(default_dir):
         try:
-            path.lstat()
-        except FileNotFoundError:
+            marker_state = legacy_handoff_marker_state(
+                workspace, job_id=job_id, participant=participant,
+            )
+        except BotMigrationError as exc:
+            raise InstallationBusyError(str(exc)) from exc
+        if marker_state is None:
+            raise InstallationBusyError(
+                "The previous updater did not back up an existing .agents or default workspace; "
+                "it was not created by this handoff. "
+                "review it before upgrading."
+            )
+
+    source_paths = {
+        _path_key(path)
+        for path in (*workspace_migration_sources(workspace), workspace / "prompts")
+    }
+    layout_paths = {_path_key(agents_dir), _path_key(default_dir)}
+    for path in paths:
+        key = _path_key(path)
+        if key in source_paths or key in layout_paths:
             continue
         raise InstallationBusyError(
-            "The previous updater did not back up an existing workspace migration path. "
-            "Stop the upgrade and review a separate workspace backup before migrating."
+            "The previous updater left a workspace path outside this handoff's reviewed migration sources; "
+            "review it before upgrading."
         )
 
 
@@ -333,7 +405,12 @@ def profile_data_access(
                     and _is_xm5_reservation(workspace, pending.roots)):
                 extra = _additional_paths(paths, legacy)
                 with data_access(legacy, grant=grant), data_access(extra):
-                    _require_absent(extra)
+                    _require_legacy_handoff_extras(
+                        workspace,
+                        extra,
+                        job_id=grant.job_id,
+                        participant=grant.participant,
+                    )
                     yield
                 return
     with data_access(paths, grant=grant):

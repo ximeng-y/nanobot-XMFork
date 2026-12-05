@@ -480,7 +480,9 @@ def _run_gateway(
     update_startup: "GatewayStartup | None" = None,
 ) -> None:
     from nanobot.agent.bot_runtime import migrate_bot_workspace
+    from nanobot.bots.migration import prepare_legacy_workspace_migration
     from nanobot.config.loader import get_config_path
+    from nanobot.data_access import startup_grant_requires_legacy_workspace
     from nanobot.update_profiles import record_gateway_profile
 
     port = port if port is not None else config.gateway.port
@@ -498,19 +500,44 @@ def _run_gateway(
         ):
             if update_startup is not None:
                 update_startup.validate_profile(profile)
-            bot_registry = migrate_bot_workspace(
-                config.workspace_path,
-                default_access_mode=(
-                    "restricted"
-                    if config.tools.restrict_to_workspace
-                    else "full"
-                ),
+            access_mode = (
+                "restricted"
+                if config.tools.restrict_to_workspace
+                else "full"
             )
+            finalize_workspace_migration: Callable[[], None] | None = None
+            previous_profile = getattr(update_startup, "previous", None)
+            legacy_workspace_handoff = (
+                update_startup is not None
+                and previous_profile is not None
+                and startup_grant_requires_legacy_workspace(
+                    update_startup.grant,
+                    home=Path(previous_profile.home),
+                    data_dir=Path(previous_profile.data_dir),
+                    config=Path(previous_profile.config),
+                    workspace=Path(previous_profile.workspace),
+                    previous_version=previous_profile.version,
+                )
+            )
+            if legacy_workspace_handoff:
+                startup = cast("GatewayStartup", update_startup)
+                bot_registry, finalize_workspace_migration = prepare_legacy_workspace_migration(
+                    config.workspace_path,
+                    job_id=startup.grant.job_id,
+                    participant=startup.grant.participant,
+                    default_access_mode=access_mode,
+                )
+            else:
+                bot_registry = migrate_bot_workspace(
+                    config.workspace_path,
+                    default_access_mode=access_mode,
+                )
             _run_claimed_gateway(
                 config, port=port, gateway_instance=instance, gateway_runtime=gateway_runtime,
                 bot_registry=bot_registry,
                 health_identity=profile.health_identity, update_startup=update_startup,
                 update_profile=profile,
+                finalize_workspace_migration=finalize_workspace_migration,
                 open_browser_url=open_browser_url, open_browser_ready_url=open_browser_ready_url,
                 webui_static_dist=webui_static_dist, webui_bundle_mode=webui_bundle_mode,
                 webui_runtime_surface=webui_runtime_surface,
@@ -540,6 +567,7 @@ def _run_claimed_gateway(
     webui_dev_server: WebUIDevServer | None,
     update_startup: "GatewayStartup | None" = None,
     update_profile: "ProfileReceipt | None" = None,
+    finalize_workspace_migration: Callable[[], None] | None = None,
 ) -> None:
     from nanobot.agent.model_presets import (
         load_background_model_selection,
@@ -1090,6 +1118,8 @@ def _run_claimed_gateway(
             if update_startup is not None:
                 async def activate(startup: "GatewayStartup") -> None:
                     await startup.wait_for_activation(health_identity)
+                    if finalize_workspace_migration is not None:
+                        await asyncio.to_thread(finalize_workspace_migration)
                     startup_gate.close()
                     desktop_activated.set()
 

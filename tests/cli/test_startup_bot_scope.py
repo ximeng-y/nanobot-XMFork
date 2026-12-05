@@ -1,5 +1,6 @@
 """启动迁移租约、更新交接和 CLI Bot 会话的离线回归。"""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -175,6 +176,87 @@ def test_gateway_handoff_keeps_pre_migration_grant_scope(startup_scope, monkeypa
         gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
         with profile_data_access(**selectors, grant=grant):
             assert BotRegistry(config.workspace_path).get("default") is not None
+        handoff.release_reservation()
+
+
+def test_xm5_handoff_stages_prompts_then_finalizes_after_activation(startup_scope, monkeypatch):
+    config, selectors, _provider = startup_scope
+    workspace = config.workspace_path
+    home = selectors["home"]
+    data_dir = selectors["data_dir"]
+    (workspace / "USER.md").write_text("Legacy user.\n", encoding="utf-8")
+    (workspace / "memory").mkdir()
+    (workspace / "memory/MEMORY.md").write_text("Legacy memory.\n", encoding="utf-8")
+    (workspace / "prompts").mkdir()
+    (workspace / "prompts/README.md").write_text("Legacy prompt.\n", encoding="utf-8")
+    (workspace / "notes.txt").write_text("Legacy note.\n", encoding="utf-8")
+    legacy_paths = (
+        selectors["config"],
+        home / "history/cli_history",
+        home / "sessions",
+        *(data_dir / name for name in (
+            "sessions", "webui", "media", "auth", "pairing.json", "cron", "delivery",
+            "llm_usage.sqlite3", "llm_usage.sqlite3-wal", "llm_usage.sqlite3-shm",
+            "whatsapp-auth", "weixin", "matrix-store", "linear", "mochat", "cli-apps/installed.json",
+        )),
+        *(workspace / name for name in (
+            ".nanobot", "memory", "skills", "sessions", "cron", "triggers",
+            "AGENTS.md", "TOOLS.md", "SOUL.md", "USER.md", "HEARTBEAT.md",
+        )),
+    )
+    job_id = str(uuid4())
+    instance = GatewayInstance.resolve(config_path=selectors["config"])
+    participant = _profile_id(str(instance.paths.state_path.resolve()))
+    migrate = MagicMock(wraps=migrate_bot_workspace)
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace", migrate)
+    with data_access(legacy_paths, updating=True, job_id=job_id) as owner:
+        owner.reserve()
+    with data_access(legacy_paths, job_id=job_id) as handoff:
+        grant = handoff.grant_profile_startup(
+            participant,
+            **selectors,
+            previous_version="0.4.2+xm.5",
+        )
+        previous = SimpleNamespace(
+            home=str(home),
+            data_dir=str(data_dir),
+            config=str(selectors["config"]),
+            workspace=str(workspace),
+            version="0.4.2+xm.5",
+        )
+        validated = []
+        startup = SimpleNamespace(
+            grant=grant,
+            previous=previous,
+            validate_installation=lambda: validated.append("installation"),
+            validate_profile=lambda profile: (
+                validated.append("profile")
+                if (workspace / "SOUL.md").exists()
+                else pytest.fail("preactivation profile lost its legacy workspace")
+            ),
+        )
+
+        def claimed(_config, **kwargs):
+            assert validated == ["installation", "profile"]
+            assert (workspace / "SOUL.md").read_text(encoding="utf-8") == "Legacy test persona.\n"
+            assert (workspace / "prompts/README.md").read_text(encoding="utf-8") == "Legacy prompt.\n"
+            assert (workspace / "memory/MEMORY.md").read_text(encoding="utf-8") == "Legacy memory.\n"
+            assert not (workspace / ".agents/state.json").exists()
+            assert (workspace / "default/prompts/README.md").read_text(encoding="utf-8") == "Legacy prompt.\n"
+            finalize = kwargs["finalize_workspace_migration"]
+            assert finalize is not None
+            finalize()
+            assert not (workspace / "prompts").exists()
+            assert not (workspace / "memory").exists()
+            assert not (workspace / "notes.txt").exists()
+            assert (workspace / "default/notes.txt").read_text(encoding="utf-8") == "Legacy note.\n"
+            assert json.loads(
+                (workspace / ".agents/state.json").read_text(encoding="utf-8")
+            )["layout_version"] == 2
+
+        monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed)
+        gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
+        migrate.assert_not_called()
         handoff.release_reservation()
 
 

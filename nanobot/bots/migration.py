@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import stat
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+from uuid import UUID
 
 from filelock import FileLock
 from loguru import logger
@@ -13,7 +18,7 @@ from loguru import logger
 from nanobot.bots._templates import load_default_persona, load_legacy_template
 from nanobot.bots.models import AccessMode, validate_access_mode
 from nanobot.bots.registry import BotRegistry
-from nanobot.utils.atomic_file import atomic_write_text
+from nanobot.utils.atomic_file import atomic_write_text, read_atomic_bytes
 from nanobot.utils.gitstore import GitStore
 
 if TYPE_CHECKING:
@@ -24,6 +29,17 @@ if TYPE_CHECKING:
 _LAYOUT_VERSION = 2
 _MIGRATION_LOCK_TIMEOUT_SECONDS = 30
 _STATE_MAX_BYTES = 1024 * 1024
+_HANDOFF_MARKER_NAME = "handoff.json"
+_HANDOFF_MARKER_MAX_BYTES = 256 * 1024
+_HANDOFF_STATUSES = {"prepared", "finalizing"}
+_HANDOFF_SOURCE_NAMES = (
+    "memory",
+    "USER.md",
+    "SOUL.md",
+    "AGENTS.md",
+    "HEARTBEAT.md",
+    "prompts",
+)
 _PRESERVED_ROOT_NAMES = {
     ".agents",
     ".nanobot",
@@ -89,6 +105,138 @@ def workspace_migration_sources(workspace: Path) -> tuple[Path, ...]:
     if _is_legacy_memory_repository(resolved):
         entries += (git_dir, workspace / ".gitignore")
     return entries
+
+
+@dataclass(frozen=True)
+class _HandoffMarker:
+    job_id: str
+    participant: str
+    status: str
+    source_names: tuple[str, ...]
+
+
+def _handoff_marker_path(workspace: Path) -> Path:
+    return workspace / ".agents" / _HANDOFF_MARKER_NAME
+
+
+def _validate_handoff_source_name(name: object) -> str:
+    if (not isinstance(name, str) or not name or name in {".", ".."}
+            or Path(name).is_absolute() or Path(name).name != name
+            or "/" in name or "\\" in name or "\0" in name):
+        raise BotMigrationError("legacy handoff marker contains an invalid source name")
+    return name
+
+
+def _read_handoff_marker(workspace: Path) -> _HandoffMarker | None:
+    path = _handoff_marker_path(workspace)
+    _check_workspace_path(workspace, path)
+    if not _entry_exists(path):
+        return None
+    _assert_regular_unlinked(path)
+    if path.stat().st_size > _HANDOFF_MARKER_MAX_BYTES:
+        raise BotMigrationError(f"legacy handoff marker is too large: {path}")
+    try:
+        raw = json.loads(read_atomic_bytes(path, max_bytes=_HANDOFF_MARKER_MAX_BYTES + 1))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise BotMigrationError(f"legacy handoff marker could not be loaded: {path}") from exc
+    if not isinstance(raw, dict):
+        raise BotMigrationError("legacy handoff marker root must be an object")
+    payload = cast(dict[str, object], raw)
+    job_id = payload.get("job_id")
+    participant = payload.get("participant")
+    status = payload.get("status")
+    source_names = payload.get("source_names")
+    try:
+        valid_job_id = isinstance(job_id, str) and str(UUID(job_id)) == job_id
+    except ValueError:
+        valid_job_id = False
+    if (payload.get("schema_version") != 1
+            or not valid_job_id
+            or not isinstance(participant, str) or not re.fullmatch(r"[0-9a-f]{64}", participant)
+            or not isinstance(status, str) or status not in _HANDOFF_STATUSES
+            or not isinstance(source_names, list)):
+        raise BotMigrationError(f"legacy handoff marker is invalid: {path}")
+    raw_names = cast(list[object], source_names)
+    if len(raw_names) > 40_000:
+        raise BotMigrationError(f"legacy handoff marker has too many sources: {path}")
+    names = tuple(_validate_handoff_source_name(name) for name in raw_names)
+    if len({os.path.normcase(name) for name in names}) != len(names):
+        raise BotMigrationError(f"legacy handoff marker has duplicate source names: {path}")
+    return _HandoffMarker(cast(str, job_id), participant, status, names)
+
+
+def _write_handoff_marker(workspace: Path, marker: _HandoffMarker) -> None:
+    path = _handoff_marker_path(workspace)
+    _check_workspace_path(workspace, path)
+    content = json.dumps({
+        "schema_version": 1,
+        "job_id": marker.job_id,
+        "participant": marker.participant,
+        "status": marker.status,
+        "source_names": list(marker.source_names),
+    }, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if len(content.encode("utf-8")) > _HANDOFF_MARKER_MAX_BYTES:
+        raise BotMigrationError("legacy handoff marker is too large")
+    atomic_write_text(path, content)
+
+
+def legacy_handoff_marker_state(workspace: Path, *, job_id: str, participant: str) -> str | None:
+    """Return this handoff's staging state without accepting marker reuse by another job."""
+    workspace = Path(workspace).absolute()
+    marker = _read_handoff_marker(workspace)
+    if marker is None:
+        return None
+    if (marker.job_id, marker.participant) != (job_id, participant):
+        raise BotMigrationConflictError(
+            "legacy workspace staging belongs to a different update participant"
+        )
+    layout_version = _read_state(workspace / ".agents" / "state.json").get("layout_version")
+    if layout_version is None:
+        return marker.status
+    if layout_version == _LAYOUT_VERSION:
+        return "completed"
+    raise BotMigrationError(f"unsupported workspace layout_version: {layout_version!r}")
+
+
+def _legacy_handoff_source_names(
+    workspace: Path,
+    *,
+    legacy_memory_repository: bool,
+    has_git_metadata: bool,
+) -> tuple[str, ...]:
+    names: dict[str, str] = {}
+    for name in _HANDOFF_SOURCE_NAMES:
+        if _entry_exists(workspace / name):
+            names[os.path.normcase(name)] = name
+    for entry in _other_root_entries(workspace, has_git_metadata=has_git_metadata):
+        names[os.path.normcase(entry.name)] = entry.name
+    if legacy_memory_repository:
+        for name in (".git", ".gitignore"):
+            if _entry_exists(workspace / name):
+                names[os.path.normcase(name)] = name
+    return tuple(sorted(names.values(), key=lambda name: (os.path.normcase(name), name)))
+
+
+def _legacy_handoff_destination(
+    workspace: Path,
+    name: str,
+    *,
+    legacy_memory_repository: bool,
+) -> Path:
+    normalized = os.path.normcase(name)
+    if normalized == os.path.normcase("memory"):
+        return workspace / ".agents" / "memory"
+    if normalized == os.path.normcase("USER.md"):
+        return workspace / ".agents" / "memory" / "USER.md"
+    if normalized in {os.path.normcase("SOUL.md"), os.path.normcase("AGENTS.md")}:
+        return workspace / ".agents" / "migration-backup" / "persona" / name
+    if normalized in {os.path.normcase("HEARTBEAT.md"), os.path.normcase("prompts")}:
+        return workspace / "default" / name
+    if legacy_memory_repository and normalized == os.path.normcase(".git"):
+        return workspace / ".agents" / "migration-backup" / "legacy-memory.git"
+    if legacy_memory_repository and normalized == os.path.normcase(".gitignore"):
+        return workspace / ".agents" / "migration-backup" / "legacy-memory.gitignore"
+    return workspace / "default" / name
 
 
 def migrate_workspace(
@@ -183,6 +331,194 @@ def migrate_workspace(
         )
         atomic_write_text(
             state_path,
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+        )
+        return registry
+
+
+def _require_handoff_marker(
+    workspace: Path,
+    *,
+    job_id: str,
+    participant: str,
+) -> _HandoffMarker:
+    marker = _read_handoff_marker(workspace)
+    if marker is None:
+        raise BotMigrationConflictError("legacy workspace staging marker is missing")
+    if (marker.job_id, marker.participant) != (job_id, participant):
+        raise BotMigrationConflictError(
+            "legacy workspace staging belongs to a different update participant"
+        )
+    return marker
+
+
+def prepare_legacy_workspace_migration(
+    root: Path,
+    *,
+    job_id: str,
+    participant: str,
+    default_access_mode: AccessMode = "restricted",
+) -> tuple[BotRegistry, Callable[[], None]]:
+    """Copy legacy sources into the real Bot layout while retaining every old path."""
+    workspace = Path(root).expanduser().resolve(strict=False)
+    access_mode = validate_access_mode(default_access_mode)
+    _ensure_directory(workspace)
+    agents_dir = workspace / ".agents"
+    default_dir = workspace / "default"
+    marker = _read_handoff_marker(workspace)
+    if marker is None:
+        if _entry_exists(agents_dir) or _entry_exists(default_dir):
+            raise BotMigrationConflictError(
+                "An existing .agents or default workspace was not created by this handoff"
+            )
+        legacy_memory_repository = _is_legacy_memory_repository(workspace)
+        has_git_metadata = _entry_exists(workspace / ".git")
+        _ensure_directory(agents_dir)
+        marker = _HandoffMarker(
+            job_id,
+            participant,
+            "prepared",
+            _legacy_handoff_source_names(
+                workspace,
+                legacy_memory_repository=legacy_memory_repository,
+                has_git_metadata=has_git_metadata,
+            ),
+        )
+        try:
+            _write_handoff_marker(workspace, marker)
+        except BaseException:
+            try:
+                agents_dir.rmdir()
+            except OSError:
+                pass
+            raise
+    elif (marker.job_id, marker.participant) != (job_id, participant):
+        raise BotMigrationConflictError(
+            "legacy workspace staging belongs to a different update participant"
+        )
+
+    lock = FileLock(
+        str(agents_dir / "migration.lock"),
+        timeout=_MIGRATION_LOCK_TIMEOUT_SECONDS,
+    )
+    with lock:
+        marker = _require_handoff_marker(
+            workspace,
+            job_id=job_id,
+            participant=participant,
+        )
+        state = _read_state(agents_dir / "state.json")
+        layout_version = state.get("layout_version")
+        if layout_version == _LAYOUT_VERSION:
+            registry = BotRegistry(workspace, default_access_mode=access_mode)
+        elif layout_version is not None:
+            raise BotMigrationError(
+                f"unsupported workspace layout_version: {layout_version!r}"
+            )
+        else:
+            marker, registry = _prepare_legacy_handoff_locked(
+                workspace,
+                marker,
+                access_mode=access_mode,
+            )
+
+    def finalize() -> None:
+        finalize_legacy_workspace_migration(
+            workspace,
+            job_id=job_id,
+            participant=participant,
+            default_access_mode=access_mode,
+        )
+
+    return registry, finalize
+
+
+def finalize_legacy_workspace_migration(
+    root: Path,
+    *,
+    job_id: str,
+    participant: str,
+    default_access_mode: AccessMode = "restricted",
+) -> BotRegistry:
+    """Commit the staged migration after exact activation, then open task intake."""
+    workspace = Path(root).expanduser().resolve(strict=False)
+    access_mode = validate_access_mode(default_access_mode)
+    _ensure_directory(workspace)
+    agents_dir = workspace / ".agents"
+    _ensure_directory(agents_dir)
+    lock = FileLock(
+        str(agents_dir / "migration.lock"),
+        timeout=_MIGRATION_LOCK_TIMEOUT_SECONDS,
+    )
+    with lock:
+        marker = _require_handoff_marker(
+            workspace,
+            job_id=job_id,
+            participant=participant,
+        )
+        state = _read_state(agents_dir / "state.json")
+        layout_version = state.get("layout_version")
+        if layout_version == _LAYOUT_VERSION:
+            return BotRegistry(workspace, default_access_mode=access_mode)
+        if layout_version is not None:
+            raise BotMigrationError(
+                f"unsupported workspace layout_version: {layout_version!r}"
+            )
+
+        marker = _HandoffMarker(
+            marker.job_id,
+            marker.participant,
+            "finalizing",
+            marker.source_names,
+        )
+        _write_handoff_marker(workspace, marker)
+        marker, registry = _prepare_legacy_handoff_locked(
+            workspace,
+            marker,
+            access_mode=access_mode,
+        )
+        legacy_memory_repository = any(
+            os.path.normcase(name) == os.path.normcase(".git")
+            for name in marker.source_names
+        )
+        for name in marker.source_names:
+            source = workspace / name
+            destination = _legacy_handoff_destination(
+                workspace,
+                name,
+                legacy_memory_repository=legacy_memory_repository,
+            )
+            if _entry_exists(source):
+                _merge_move(workspace, source, destination, [])
+            elif not _entry_exists(destination):
+                raise BotMigrationError(
+                    f"staged legacy workspace source is missing on both sides: {source}"
+                )
+
+        registry.ensure_default()
+        global_store = GitStore.for_bot_memory(workspace)
+        default_store = GitStore.for_bot_memory(workspace / "default", local=True)
+        if global_store.init():
+            logger.info("Initialized global Bot memory store at {}", agents_dir / "memory")
+        global_store.auto_commit("migration: import legacy global memory")
+        default_store.init()
+        default_store.auto_commit("migration: initialize default Bot memory")
+
+        migrated_at = _utc_now()
+        state.update(
+            {
+                "layout_version": _LAYOUT_VERSION,
+                "migrated_at": migrated_at,
+                "updated_at": migrated_at,
+                "migration_summary": {
+                    "legacy_memory_repository": legacy_memory_repository,
+                    "moved": list(marker.source_names),
+                    "legacy_handoff_job_id": job_id,
+                },
+            }
+        )
+        atomic_write_text(
+            agents_dir / "state.json",
             json.dumps(state, ensure_ascii=False, indent=2) + "\n",
         )
         return registry
@@ -372,12 +708,126 @@ def _merge_move(workspace: Path, source: Path, destination: Path, moved: list[st
         if _files_equal(source, destination):
             source.unlink()
             return
+        if _gitignore_prefix_matches(source, destination):
+            source.unlink()
+            return
         raise BotMigrationConflictError(
             f"migration would overwrite different content: {destination}"
         )
     raise BotMigrationConflictError(
         f"migration found incompatible paths at source={source} destination={destination}"
     )
+
+
+def _copy_merge(workspace: Path, source: Path, destination: Path) -> None:
+    """Copy legacy bytes into a staging target without overwriting existing data."""
+    _check_workspace_path(workspace, source)
+    _check_workspace_path(workspace, destination)
+    if not _entry_exists(destination):
+        _assert_no_links_in_tree(source)
+        _ensure_parent_directory(destination.parent)
+        source_metadata = source.lstat()
+        if stat.S_ISDIR(source_metadata.st_mode):
+            shutil.copytree(source, destination, copy_function=shutil.copy2)
+            return
+        if stat.S_ISREG(source_metadata.st_mode):
+            shutil.copy2(source, destination)
+            return
+        raise BotMigrationConflictError(
+            f"migration found an unsupported source path: {source}"
+        )
+
+    destination_metadata = destination.lstat()
+    source_metadata = source.lstat()
+    if stat.S_ISDIR(source_metadata.st_mode) and stat.S_ISDIR(destination_metadata.st_mode):
+        for child in sorted(source.iterdir(), key=lambda path: path.name):
+            _copy_merge(workspace, child, destination / child.name)
+        return
+    if stat.S_ISREG(source_metadata.st_mode) and stat.S_ISREG(destination_metadata.st_mode):
+        if _files_equal(source, destination):
+            return
+        if _gitignore_prefix_matches(source, destination):
+            return
+        raise BotMigrationConflictError(
+            f"migration would overwrite different staged content: {destination}"
+        )
+    raise BotMigrationConflictError(
+        f"migration found incompatible paths at source={source} destination={destination}"
+    )
+
+
+def _prepare_legacy_handoff_locked(
+    workspace: Path,
+    marker: _HandoffMarker,
+    *,
+    access_mode: AccessMode,
+) -> tuple[_HandoffMarker, BotRegistry]:
+    """Create a complete Bot layout from copies while every legacy source stays in place."""
+    markers_dir = workspace / ".agents"
+    default_dir = workspace / "default"
+    memory_root = markers_dir / "memory"
+    legacy_memory_repository = any(
+        os.path.normcase(name) == os.path.normcase(".git")
+        for name in marker.source_names
+    )
+    has_git_metadata = legacy_memory_repository or _entry_exists(workspace / ".git")
+    current_sources = _legacy_handoff_source_names(
+        workspace,
+        legacy_memory_repository=legacy_memory_repository,
+        has_git_metadata=has_git_metadata,
+    )
+    names = {os.path.normcase(name): name for name in marker.source_names}
+    for name in current_sources:
+        names[os.path.normcase(name)] = name
+    source_names = tuple(sorted(names.values(), key=lambda name: (os.path.normcase(name), name)))
+
+    if marker.status == "prepared":
+        for name in source_names:
+            if not _entry_exists(workspace / name):
+                raise BotMigrationError(f"legacy handoff source disappeared before activation: {name}")
+
+    marker = _HandoffMarker(
+        marker.job_id,
+        marker.participant,
+        marker.status,
+        source_names,
+    )
+    _write_handoff_marker(workspace, marker)
+
+    global_store = GitStore.for_bot_memory(workspace)
+    default_store = GitStore.for_bot_memory(default_dir, local=True)
+    for worktree, store in ((memory_root, global_store), (default_dir, default_store)):
+        _check_workspace_path(workspace, worktree)
+        if _entry_exists(worktree / ".git") and not store.is_initialized():
+            raise BotMigrationConflictError(
+                f"Refusing to migrate into unmanaged Bot memory repository: {worktree / '.git'}"
+            )
+    _ensure_directory(memory_root)
+
+    for name in source_names:
+        source = workspace / name
+        destination = _legacy_handoff_destination(
+            workspace,
+            name,
+            legacy_memory_repository=legacy_memory_repository,
+        )
+        if not _entry_exists(source):
+            if marker.status == "finalizing" and _entry_exists(destination):
+                continue
+            raise BotMigrationError(
+                f"staged legacy workspace source is missing on both sides: {source}"
+            )
+        _copy_merge(workspace, source, destination)
+
+    _write_or_require_match(default_dir / "AGENTS.md", _merged_default_persona(workspace))
+    registry = BotRegistry(workspace, default_access_mode=access_mode)
+    registry.ensure_default()
+    if global_store.init():
+        logger.info("Initialized global Bot memory store at {}", memory_root)
+    global_store.auto_commit("migration: stage legacy global memory")
+    default_store.init()
+    default_store.auto_commit("migration: stage default Bot memory")
+    return marker, registry
 
 
 def _write_or_require_match(path: Path, content: str) -> None:
@@ -460,6 +910,18 @@ def _files_equal(left: Path, right: Path) -> bool:
                 return False
             if not left_chunk:
                 return True
+
+
+def _gitignore_prefix_matches(source: Path, destination: Path) -> bool:
+    """Accept GitStore's additive ignore entries without discarding later user lines."""
+    if os.path.normcase(source.name) != os.path.normcase(".gitignore"):
+        return False
+    try:
+        source_lines = source.read_text(encoding="utf-8").splitlines()
+        destination_lines = destination.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise BotMigrationError(f"could not compare staged ignore files: {source}") from exc
+    return destination_lines[:len(source_lines)] == source_lines
 
 
 def _entry_exists(path: Path) -> bool:

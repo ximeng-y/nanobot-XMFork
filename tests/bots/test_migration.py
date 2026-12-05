@@ -5,10 +5,17 @@ import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
-from nanobot.bots import BotMigrationConflictError, migrate_workspace
+from nanobot.bots import (
+    BotMigrationConflictError,
+    BotMigrationError,
+    finalize_legacy_workspace_migration,
+    migrate_workspace,
+    prepare_legacy_workspace_migration,
+)
 from nanobot.bots._templates import load_default_persona, load_legacy_template
 from nanobot.bots.migration import workspace_migration_sources
 from nanobot.utils.gitstore import GitStore, GitStoreError
@@ -133,6 +140,195 @@ def test_migrates_real_legacy_workspace_losslessly_and_idempotently(
     assert [profile.id for profile in second.list()] == ["default"]
     assert bots_path.read_bytes() == bots_before
     assert state_path.read_bytes() == state_before
+
+
+def test_legacy_handoff_stages_copies_until_explicit_finalization(tmp_path: Path) -> None:
+    workspace, soul, agents, user = _legacy_workspace(tmp_path)
+    job_id, participant = str(uuid4()), "a" * 64
+    source_bytes = {
+        name: (workspace / name).read_bytes()
+        for name in ("SOUL.md", "AGENTS.md", "USER.md", "HEARTBEAT.md", "prompts/README.md", "notes.txt")
+    }
+    git_index_before = (workspace / ".git/index").read_bytes()
+    gitignore_before = (workspace / ".gitignore").read_bytes()
+
+    registry, finalize = prepare_legacy_workspace_migration(
+        workspace,
+        job_id=job_id,
+        participant=participant,
+        default_access_mode="full",
+    )
+
+    assert registry.get("default") is not None
+    assert all((workspace / name).read_bytes() == content for name, content in source_bytes.items())
+    assert (workspace / "memory/MEMORY.md").is_file()
+    assert (workspace / ".git/HEAD").is_file()
+    assert (workspace / ".git/index").read_bytes() == git_index_before
+    assert (workspace / ".gitignore").read_bytes() == gitignore_before
+    assert (workspace / ".agents/state.json").exists() is False
+    marker = json.loads((workspace / ".agents/handoff.json").read_text(encoding="utf-8"))
+    assert marker["job_id"] == job_id
+    assert marker["status"] == "prepared"
+    assert (workspace / ".agents/memory/MEMORY.md").read_text(encoding="utf-8") == (
+        "# Memory\n\nLegacy memory.\n"
+    )
+    assert (workspace / ".agents/memory/USER.md").read_text(encoding="utf-8") == user
+    assert soul in (workspace / "default/AGENTS.md").read_text(encoding="utf-8")
+    assert agents in (workspace / "default/AGENTS.md").read_text(encoding="utf-8")
+    assert (workspace / "default/prompts/README.md").read_text(encoding="utf-8") == "prompt override\n"
+    assert (workspace / "default/notes.txt").read_text(encoding="utf-8") == "ordinary user file\n"
+
+    repeated_registry, repeated_finalize = prepare_legacy_workspace_migration(
+        workspace,
+        job_id=job_id,
+        participant=participant,
+        default_access_mode="full",
+    )
+    assert repeated_registry.get("default") is not None
+    assert all((workspace / name).read_bytes() == content for name, content in source_bytes.items())
+    assert (workspace / "memory/MEMORY.md").is_file()
+    assert (workspace / ".git/HEAD").is_file()
+    assert (workspace / ".git/index").read_bytes() == git_index_before
+    assert (workspace / ".gitignore").read_bytes() == gitignore_before
+
+    finalize()
+    repeated_finalize()
+    finalize_legacy_workspace_migration(
+        workspace,
+        job_id=job_id,
+        participant=participant,
+        default_access_mode="full",
+    )
+
+    assert not (workspace / "SOUL.md").exists()
+    assert not (workspace / "AGENTS.md").exists()
+    assert not (workspace / "USER.md").exists()
+    assert not (workspace / "HEARTBEAT.md").exists()
+    assert not (workspace / "prompts").exists()
+    assert not (workspace / "notes.txt").exists()
+    assert not (workspace / "memory").exists()
+    assert not (workspace / ".git").exists()
+    assert (workspace / ".agents/memory/MEMORY.md").read_text(encoding="utf-8") == (
+        "# Memory\n\nLegacy memory.\n"
+    )
+    assert (workspace / ".agents/memory/USER.md").read_text(encoding="utf-8") == user
+    assert (workspace / "default/prompts/README.md").read_text(encoding="utf-8") == "prompt override\n"
+    assert (workspace / "default/notes.txt").read_text(encoding="utf-8") == "ordinary user file\n"
+    state = json.loads((workspace / ".agents/state.json").read_text(encoding="utf-8"))
+    assert state["layout_version"] == 2
+    assert state["migration_summary"]["legacy_handoff_job_id"] == job_id
+
+
+def test_interrupted_legacy_handoff_finalization_resumes_from_preserved_sides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nanobot.bots import migration as migration_module
+
+    workspace = tmp_path / "workspace"
+    source_bytes = {
+        "SOUL.md": b"persona\n",
+        "AGENTS.md": b"instructions\n",
+        "USER.md": b"user\n",
+        "memory/MEMORY.md": b"memory\n",
+        "HEARTBEAT.md": b"heartbeat\n",
+        "prompts/README.md": b"prompt\n",
+        "notes.txt": b"note\n",
+    }
+    for name, content in source_bytes.items():
+        _write(workspace / name, content)
+    job_id, participant = str(uuid4()), "a" * 64
+    _, finalize = prepare_legacy_workspace_migration(
+        workspace,
+        job_id=job_id,
+        participant=participant,
+    )
+
+    merge_move = migration_module._merge_move
+
+    def interrupted(current: Path, source: Path, destination: Path, moved: list[str]) -> None:
+        if source.name == "HEARTBEAT.md":
+            raise BotMigrationError("fixture interruption")
+        merge_move(current, source, destination, moved)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migration_module, "_merge_move", interrupted)
+        with pytest.raises(BotMigrationError, match="fixture interruption"):
+            finalize()
+
+    marker = json.loads((workspace / ".agents/handoff.json").read_text(encoding="utf-8"))
+    assert marker["status"] == "finalizing"
+    assert not (workspace / ".agents/state.json").exists()
+    assert not (workspace / "AGENTS.md").exists()
+    assert (workspace / ".agents/migration-backup/persona/AGENTS.md").read_bytes() == (
+        source_bytes["AGENTS.md"]
+    )
+    assert (workspace / "HEARTBEAT.md").read_bytes() == source_bytes["HEARTBEAT.md"]
+    assert (workspace / "default/HEARTBEAT.md").read_bytes() == source_bytes["HEARTBEAT.md"]
+
+    finalize()
+
+    assert json.loads(
+        (workspace / ".agents/state.json").read_text(encoding="utf-8")
+    )["layout_version"] == 2
+    assert (workspace / ".agents/memory/USER.md").read_bytes() == source_bytes["USER.md"]
+    assert (workspace / ".agents/memory/MEMORY.md").read_bytes() == source_bytes["memory/MEMORY.md"]
+    assert (workspace / "default/HEARTBEAT.md").read_bytes() == source_bytes["HEARTBEAT.md"]
+    assert (workspace / "default/prompts/README.md").read_bytes() == source_bytes["prompts/README.md"]
+    assert (workspace / "default/notes.txt").read_bytes() == source_bytes["notes.txt"]
+
+
+def test_legacy_handoff_retry_does_not_overwrite_changed_staged_copy(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _write(workspace / "SOUL.md", "legacy persona\n")
+    _write(workspace / "memory/MEMORY.md", "legacy memory\n")
+    job_id, participant = str(uuid4()), "a" * 64
+    prepare_legacy_workspace_migration(
+        workspace,
+        job_id=job_id,
+        participant=participant,
+    )
+    staged = workspace / ".agents/memory/MEMORY.md"
+    staged.write_text("changed after staging\n", encoding="utf-8")
+
+    with pytest.raises(BotMigrationConflictError, match="different staged content"):
+        prepare_legacy_workspace_migration(
+            workspace,
+            job_id=job_id,
+            participant=participant,
+        )
+
+    assert (workspace / "memory/MEMORY.md").read_text(encoding="utf-8") == "legacy memory\n"
+    assert staged.read_text(encoding="utf-8") == "changed after staging\n"
+    assert not (workspace / ".agents/state.json").exists()
+
+
+def test_legacy_handoff_preserves_plain_gitignore_across_git_store_init(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _write(workspace / "SOUL.md", "persona\n")
+    _write(workspace / "memory/MEMORY.md", "memory\n")
+    _write(workspace / ".gitignore", "custom-ignore/\n*.tmp\n")
+    job_id, participant = str(uuid4()), "a" * 64
+    _, finalize = prepare_legacy_workspace_migration(
+        workspace,
+        job_id=job_id,
+        participant=participant,
+    )
+
+    assert (workspace / ".gitignore").read_text(encoding="utf-8") == "custom-ignore/\n*.tmp\n"
+    staged = (workspace / "default/.gitignore").read_text(encoding="utf-8")
+    assert staged.startswith("custom-ignore/\n*.tmp\n")
+    assert "/*" in staged
+
+    prepare_legacy_workspace_migration(
+        workspace,
+        job_id=job_id,
+        participant=participant,
+    )
+    finalize()
+
+    assert not (workspace / ".gitignore").exists()
+    assert (workspace / "default/.gitignore").read_text(encoding="utf-8") == staged
 
 
 def test_migration_conflict_preserves_both_sides_and_can_resume(tmp_path: Path) -> None:

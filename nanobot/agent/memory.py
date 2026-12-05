@@ -11,9 +11,10 @@ import re
 import threading
 import weakref
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Sequence, cast
 from uuid import uuid4
 
 from loguru import logger
@@ -304,6 +305,8 @@ class MemoryStore:
         session_key: str | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        metadata: Mapping[str, Any] | None = None,
+        content_header: str | None = None,
     ) -> int:
         """Append *entry* to history.jsonl and return its auto-incrementing cursor.
 
@@ -314,6 +317,7 @@ class MemoryStore:
         to the raw leak — otherwise `strip_think`'s guarantees would be
         undone when Dream consumes the journal entry.
 
+        Optional *metadata* and *content_header* affect only the journal record.
         A defensive cap (*max_chars*, default ``_HISTORY_ENTRY_HARD_CAP``) is
         applied as a final safety net: individual callers should cap their own
         content more tightly; this default only exists to catch unintentional
@@ -325,11 +329,14 @@ class MemoryStore:
                 "history entry stripped to empty (likely template leak); "
                 "persisting empty content to avoid re-polluting Dream input",
             )
+        if content_header and content:
+            content = f"{content_header}\n{content}"
         return self._append_history_record(
             content,
             session_key=session_key,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
+            metadata=metadata,
         )
 
     def _append_history_record(
@@ -339,6 +346,7 @@ class MemoryStore:
         session_key: str | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        metadata: Mapping[str, Any] | None = None,
     ) -> int:
         """Persist already sanitized, bounded content without rewriting chunk edges."""
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -353,6 +361,9 @@ class MemoryStore:
                 record["source_node_ids"] = list(dict.fromkeys(source_node_ids))
             if source_record_ids:
                 record["source_record_ids"] = list(dict.fromkeys(source_record_ids))
+            if metadata:
+                for key, value in metadata.items():
+                    record.setdefault(key, value)
             with open(self.history_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
             self._cursor_file.write_text(str(cursor), encoding="utf-8")
@@ -727,8 +738,10 @@ class MemoryStore:
         session_key: str | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        metadata: Mapping[str, Any] | None = None,
+        content_header: str | None = None,
     ) -> str:
-        """Persist raw messages in bounded chunks and return a checkpoint."""
+        """Persist raw messages in bounded chunks and return an unheadered checkpoint."""
         limit = max_chars if max_chars is not None else _RAW_ARCHIVE_MAX_CHARS
         chunk_size = min(max(1, limit), _HISTORY_ENTRY_HARD_CAP - 1_000)
         # Clean the complete text first: a thinking block may span chunk boundaries.
@@ -741,11 +754,15 @@ class MemoryStore:
             suffix = f" (part {part}/{len(chunks)})" if len(chunks) > 1 else ""
             # The whole text is sanitized and each record fits the hard cap.
             # Normalizing again would trim meaningful whitespace at chunk edges.
+            content = f"[RAW] {len(messages)} messages{suffix}\n{chunk}"
+            if content_header:
+                content = f"{content_header}\n{content}"
             self._append_history_record(
-                f"[RAW] {len(messages)} messages{suffix}\n{chunk}",
+                content,
                 session_key=session_key,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                metadata=metadata,
             )
         logger.warning(
             "Memory consolidation degraded: raw-archived {} messages in {} entries",
@@ -807,6 +824,23 @@ _ARCHIVE_TOOL_RESULT = (
 )
 
 
+@dataclass(frozen=True)
+class ArchiveOrigin:
+    """Human and machine-readable source of a journal archive entry."""
+
+    bot_id: str
+    bot_name: str
+    channel: str
+
+
+@dataclass(frozen=True)
+class ArchiveTarget:
+    """One journal sink for an archive checkpoint."""
+
+    store: MemoryStore
+    origin: ArchiveOrigin | None = None
+
+
 class MemoryArchiver:
     """Generate transcript checkpoints and optionally journal their source.
 
@@ -821,11 +855,82 @@ class MemoryArchiver:
         build_messages: Callable[..., list[dict[str, Any]]],
         get_tool_definitions: Callable[[], list[dict[str, Any]]],
         resolve_prompt_context: Callable[[Session], tuple[str | None, Path | None]] | None = None,
+        archive_targets: (
+            Callable[[str, Mapping[str, Any] | None], Sequence[ArchiveTarget]] | None
+        ) = None,
     ) -> None:
         self.store = store
         self._build_messages = build_messages
         self._get_tool_definitions = get_tool_definitions
         self._resolve_prompt_context = resolve_prompt_context
+        self._archive_targets = archive_targets
+
+    @staticmethod
+    def _origin_metadata(origin: ArchiveOrigin | None) -> dict[str, str] | None:
+        if origin is None:
+            return None
+        return {
+            "bot_id": origin.bot_id,
+            "bot_name": origin.bot_name,
+            "channel": origin.channel,
+        }
+
+    @staticmethod
+    def _journal_header(origin: ArchiveOrigin | None) -> str | None:
+        if origin is None:
+            return None
+        return (
+            f"[Archive source: {origin.bot_name} ({origin.bot_id}) "
+            f"via {origin.channel}]"
+        )
+
+    def _targets_for(
+        self,
+        session_key: str,
+        session_metadata: Mapping[str, Any] | None,
+    ) -> Sequence[ArchiveTarget]:
+        if self._archive_targets is None:
+            return (ArchiveTarget(self.store),)
+        return self._archive_targets(session_key, session_metadata)
+
+    def _persist_summary(
+        self,
+        summary: str,
+        *,
+        session_key: str,
+        session_metadata: Mapping[str, Any] | None,
+        source_node_ids: tuple[str, ...],
+        source_record_ids: tuple[str, ...],
+    ) -> None:
+        for target in self._targets_for(session_key, session_metadata):
+            header = self._journal_header(target.origin)
+            target.store.append_history(
+                summary,
+                session_key=session_key,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
+                metadata=self._origin_metadata(target.origin),
+                content_header=header,
+            )
+
+    def _persist_raw(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        session_key: str,
+        session_metadata: Mapping[str, Any] | None,
+        source_node_ids: tuple[str, ...],
+        source_record_ids: tuple[str, ...],
+    ) -> None:
+        for target in self._targets_for(session_key, session_metadata):
+            target.store.raw_archive(
+                messages,
+                session_key=session_key,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
+                metadata=self._origin_metadata(target.origin),
+                content_header=self._journal_header(target.origin),
+            )
 
     def _raw_checkpoint(
         self,
@@ -838,14 +943,16 @@ class MemoryArchiver:
         journal_messages: list[dict[str, Any]] | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        session_metadata: Mapping[str, Any] | None = None,
     ) -> str:
         raw = self.store._build_raw_checkpoint(messages)
         if persist:
             journal = messages if journal_messages is None else journal_messages
             if journal:
-                self.store.raw_archive(
+                self._persist_raw(
                     journal,
                     session_key=session_key,
+                    session_metadata=session_metadata,
                     source_node_ids=source_node_ids,
                     source_record_ids=source_record_ids,
                 )
@@ -903,6 +1010,7 @@ class MemoryArchiver:
         raw_journal_messages: list[dict[str, Any]] | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        session_metadata: Mapping[str, Any] | None = None,
     ) -> str | None:
         """Generate a replacement checkpoint and optionally persist it."""
         if not source_messages:
@@ -922,6 +1030,7 @@ class MemoryArchiver:
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                session_metadata=session_metadata,
             )
 
         prompt = render_template(
@@ -1065,9 +1174,10 @@ class MemoryArchiver:
             )
             return raw_fallback()
         if persist and summary != "(nothing)":
-            self.store.append_history(
+            self._persist_summary(
                 summary,
                 session_key=session_key,
+                session_metadata=session_metadata,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
             )
@@ -1119,6 +1229,7 @@ class MemoryArchiver:
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                session_metadata=session.metadata,
             )
         prefix = Session(
             key=session.key,
@@ -1143,6 +1254,7 @@ class MemoryArchiver:
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                session_metadata=session.metadata,
             )
         channel = session.key.split(":", 1)[0] if ":" in session.key else None
         workspace: Path | None = None
@@ -1167,6 +1279,7 @@ class MemoryArchiver:
             raw_journal_messages=raw_journal_messages,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
+            session_metadata=session.metadata,
         )
 
 
@@ -1182,6 +1295,9 @@ class Consolidator:
         build_messages: Callable[..., list[dict[str, Any]]],
         get_tool_definitions: Callable[[], list[dict[str, Any]]],
         resolve_prompt_context: Callable[[Session], tuple[str | None, Path | None]] | None = None,
+        archive_targets: (
+            Callable[[str, Mapping[str, Any] | None], Sequence[ArchiveTarget]] | None
+        ) = None,
     ):
         self.store = store
         self.sessions = sessions
@@ -1192,6 +1308,7 @@ class Consolidator:
             build_messages=build_messages,
             get_tool_definitions=get_tool_definitions,
             resolve_prompt_context=resolve_prompt_context,
+            archive_targets=archive_targets,
         )
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
@@ -1211,6 +1328,7 @@ class Consolidator:
         tools: list[dict[str, Any]],
         provider_state: ProviderConversationState | None = None,
         persist: bool = True,
+        session_metadata: Mapping[str, Any] | None = None,
         source_ids_resolver: Callable[
             [list[dict[str, Any]]],
             tuple[tuple[str, ...], tuple[str, ...]],
@@ -1250,6 +1368,7 @@ class Consolidator:
             persist=persist,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
+            session_metadata=session_metadata,
         )
         if summary is None:
             return None
@@ -1265,6 +1384,7 @@ class Consolidator:
         session_key: str,
         tools: list[dict[str, Any]],
         persist: bool = True,
+        session_metadata: Mapping[str, Any] | None = None,
         source_ids_resolver: Callable[
             [list[dict[str, Any]]],
             tuple[tuple[str, ...], tuple[str, ...]],
@@ -1279,6 +1399,7 @@ class Consolidator:
             tools=tools,
             provider_state=state,
             persist=persist,
+            session_metadata=session_metadata,
             source_ids_resolver=source_ids_resolver,
         )
 

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import io
+import os
 import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from loguru import logger
 
@@ -22,6 +23,28 @@ if TYPE_CHECKING:
 _WORKING_TREE_DIFF_MAX_CHARS = 6000
 MEMORY_CONTENT_PATHS = ("SOUL.md", "USER.md", "memory/MEMORY.md")
 MEMORY_WIKI_PATH = "memory/wiki"
+GLOBAL_BOT_MEMORY_CONTENT_PATHS = ("MEMORY.md", "USER.md")
+GLOBAL_BOT_MEMORY_WIKI_PATH = "wiki"
+LOCAL_BOT_MEMORY_CONTENT_PATHS = (
+    "AGENTS.md",
+    ".agents/memory/MEMORY.md",
+    ".agents/memory/USER.md",
+)
+LOCAL_BOT_MEMORY_WIKI_PATH = ".agents/memory/wiki"
+_BOT_STORE_MARKER = "nanobot-bot-memory"
+
+
+def _is_link_like(path: Path) -> bool:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    attributes = getattr(metadata, "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
 class GitStoreError(RuntimeError):
@@ -61,12 +84,16 @@ class GitStore:
         *,
         tracked_dirs: list[str] | None = None,
         tracked_state_files: tuple[str, ...] = (),
+        allow_nested_repo: bool = False,
+        _bot_scope: Literal["global", "local"] | None = None,
     ):
         self._workspace = workspace
         self._content_files = tracked_files
         self._state_files = tracked_state_files
         self._tracked_files = [*tracked_files, *tracked_state_files]
         self._tracked_dirs = [Path(path).as_posix() for path in tracked_dirs or []]
+        self._allow_nested_repo = allow_nested_repo
+        self._bot_scope = _bot_scope
 
     @classmethod
     def for_memory(cls, workspace: Path) -> GitStore:
@@ -77,10 +104,90 @@ class GitStore:
             tracked_state_files=(DREAM_CURSOR_PATH.as_posix(),),
         )
 
+    @classmethod
+    def for_bot_memory(cls, root: Path, *, local: bool = False) -> GitStore:
+        """Build the explicit global or local Bot memory store under *root*."""
+        root = Path(os.path.abspath(Path(root).expanduser()))
+        if local:
+            return cls(
+                root,
+                tracked_files=list(LOCAL_BOT_MEMORY_CONTENT_PATHS),
+                tracked_dirs=[LOCAL_BOT_MEMORY_WIKI_PATH],
+                tracked_state_files=(".agents/memory/.dream_cursor",),
+                allow_nested_repo=True,
+                _bot_scope="local",
+            )
+        return cls(
+            root / ".agents" / "memory",
+            tracked_files=list(GLOBAL_BOT_MEMORY_CONTENT_PATHS),
+            tracked_dirs=[GLOBAL_BOT_MEMORY_WIKI_PATH],
+            tracked_state_files=(".dream_cursor",),
+            allow_nested_repo=True,
+            _bot_scope="global",
+        )
+
     def is_initialized(self) -> bool:
         """Check if the git repo has been initialized."""
-        return (self._workspace / ".git").is_dir()
+        git_dir = self._workspace / ".git"
+        if self._bot_scope is None:
+            return git_dir.is_dir()
+        return self._owns_bot_repository()
 
+    def _bot_store_signature(self) -> bytes:
+        return f"nanobot bot memory v1: {self._bot_scope}\n".encode("ascii")
+
+    def _bot_worktree_paths(self) -> tuple[Path, ...]:
+        if self._bot_scope == "global":
+            return (self._workspace.parent.parent, self._workspace.parent, self._workspace)
+        return (self._workspace,)
+
+    def _owns_bot_repository(self) -> bool:
+        git_dir = self._workspace / ".git"
+        marker = git_dir / _BOT_STORE_MARKER
+        if any(_is_link_like(path) for path in (*self._bot_worktree_paths(), git_dir, marker)):
+            return False
+        if not git_dir.is_dir() or not marker.is_file():
+            return False
+        try:
+            with marker.open("rb") as stream:
+                return stream.read(len(self._bot_store_signature()) + 1) == self._bot_store_signature()
+        except OSError:
+            return False
+
+    def _check_bot_repository_for_write(self) -> None:
+        if self._bot_scope is None:
+            return
+        for path in self._bot_worktree_paths():
+            if _is_link_like(path):
+                raise GitStoreError(f"Bot memory worktree cannot use a linked directory: {path}")
+        git_dir = self._workspace / ".git"
+        if os.path.lexists(git_dir) and not self._owns_bot_repository():
+            raise GitStoreError(f"Refusing to write to unmanaged Bot memory repository: {git_dir}")
+        for relative in (*self._tracked_files, ".gitignore"):
+            path = self._directory_path(relative)
+            if path.exists() and not path.is_file():
+                raise GitStoreError(f"Expected a regular Bot memory file: {path}")
+
+    def _snapshot_bot_index(self) -> tuple[Path, bytes | None] | None:
+        if self._bot_scope is None:
+            return None
+        index_path = self._workspace / ".git" / "index"
+        return (
+            index_path,
+            index_path.read_bytes() if index_path.is_file() else None,
+        )
+
+    def _restore_bot_index(self, snapshot: tuple[Path, bytes | None]) -> None:
+        index_path, previous = snapshot
+        try:
+            if previous is None:
+                index_path.unlink(missing_ok=True)
+            else:
+                index_path.write_bytes(previous)
+        except OSError as exc:
+            raise GitStoreError(
+                f"Could not restore the Bot memory index: {index_path}"
+            ) from exc
 
     def init(self) -> bool:
         """Initialize a git repo if not already initialized.
@@ -88,23 +195,43 @@ class GitStore:
         Creates .gitignore and makes an initial commit.
         Returns True if a new repo was created, False if already exists.
         """
-        if self.is_initialized():
-            return False
+        self._check_bot_repository_for_write()
+        initialized = self.is_initialized()
+        index_snapshot: tuple[Path, bytes | None] | None = None
+        if initialized:
+            if self._bot_scope is None:
+                return False
+            from dulwich.repo import Repo
 
-        if self._is_inside_git_repo():
+            with Repo(str(self._workspace)) as repo:
+                if self._head_tree(repo) is not None:
+                    return False
+                self._require_unstaged_bot_index(repo)
+
+        if not initialized and not self._allow_nested_repo and self._is_inside_git_repo():
             logger.warning(
                 "Workspace {} is already inside a git repo; "
                 "skipping nested repo initialization",
                 self._workspace,
             )
             return False
+        if not initialized and self._allow_nested_repo and os.path.lexists(self._workspace / ".git"):
+            raise GitStoreError(
+                f"Git store root contains a non-directory .git entry: {self._workspace}"
+            )
 
         try:
             from dulwich import porcelain
 
             # Validate directory grants before creating any files through their ancestors.
             self._directory_files(self._tracked_dirs)
-            porcelain.init(str(self._workspace))
+            self._workspace.mkdir(parents=True, exist_ok=True)
+            if not initialized:
+                with porcelain.init(str(self._workspace)):
+                    if self._bot_scope is not None:
+                        marker = self._workspace / ".git" / _BOT_STORE_MARKER
+                        with marker.open("xb") as stream:
+                            stream.write(self._bot_store_signature())
 
             gitignore = self._workspace / ".gitignore"
             dream_entries = self._build_gitignore()
@@ -128,6 +255,7 @@ class GitStore:
                 if not p.exists():
                     p.write_text("", encoding="utf-8")
 
+            index_snapshot = self._snapshot_bot_index()
             self._stage(".gitignore")
             porcelain.commit(
                 str(self._workspace),
@@ -137,7 +265,11 @@ class GitStore:
             )
             logger.debug("Git store initialized at {}", self._workspace)
             return True
+        except GitStoreDirtyError:
+            raise
         except Exception as exc:
+            if index_snapshot is not None:
+                self._restore_bot_index(index_snapshot)
             raise GitStoreError(f"Git store init failed for {self._workspace}") from exc
 
 
@@ -146,12 +278,20 @@ class GitStore:
 
         Returns the short commit SHA, or None if nothing to commit.
         """
+        self._check_bot_repository_for_write()
         if not self.is_initialized():
             return None
 
+        if self._bot_scope is not None:
+            from dulwich.repo import Repo
+
+            with Repo(str(self._workspace)) as repo:
+                self._require_unstaged_bot_index(repo)
+        index_snapshot: tuple[Path, bytes | None] | None = None
         try:
             from dulwich import porcelain
 
+            index_snapshot = self._snapshot_bot_index()
             # Stage first so Dulwich refreshes the content hashes.  A status
             # check can miss rapid same-size rewrites when the filesystem also
             # preserves the file's mtime.
@@ -181,7 +321,11 @@ class GitStore:
             sha = sha_bytes.decode()[:8]
             logger.debug("Git auto-commit: {} ({})", sha, message)
             return sha
+        except GitStoreDirtyError:
+            raise
         except Exception as exc:
+            if index_snapshot is not None:
+                self._restore_bot_index(index_snapshot)
             raise GitStoreError(f"Git auto-commit failed: {message}") from exc
 
 
@@ -258,6 +402,7 @@ class GitStore:
         from dulwich.repo import Repo
 
         with Repo(str(self._workspace)) as repo:
+            self._require_unstaged_bot_index(repo)
             paths = self._directory_files(self._tracked_dirs)
             paths.update(self._directory_tree_files(repo, self._head_tree(repo), self._tracked_dirs))
             paths.update(
@@ -272,6 +417,15 @@ class GitStore:
             )
             # Older workspaces may ignore newly managed wiki and cursor files.
             repo.get_worktree().stage(sorted(paths.union(self._state_files)))
+
+    def _require_unstaged_bot_index(self, repo: Repo) -> None:
+        if self._bot_scope is not None:
+            from dulwich import porcelain
+
+            if any(porcelain.get_tree_changes(repo).values()):
+                raise GitStoreDirtyError(
+                    f"Refusing to commit pre-staged changes in Bot memory repository: {self._workspace}"
+                )
 
     def _resolve_sha(self, short_sha: str) -> bytes | None:
         try:
@@ -591,6 +745,7 @@ class GitStore:
         Returns the new commit SHA, or ``None`` when the commit cannot be reverted.
         Repository and filesystem failures raise :class:`GitStoreError`.
         """
+        self._check_bot_repository_for_write()
         if not self.is_initialized():
             return None
 

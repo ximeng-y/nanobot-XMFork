@@ -693,6 +693,14 @@ export interface ChatSummary {
   projectLocked?: boolean;
   /** Stable, server-owned @handle for this session. */
   handle?: SessionHandle | null;
+  /** Bot selected when the session was created. Omitted by older gateway payloads. */
+  botId?: string | null;
+  botName?: string | null;
+  botDeleted?: boolean;
+  botLocked?: boolean;
+  /** External history is view-only in the local WebUI. */
+  readOnly?: boolean;
+  sourceChannel?: string;
 }
 
 export type WorkspaceAccessMode = "restricted" | "full";

@@ -68,6 +68,7 @@ from nanobot.bus.outbound_events import (
     StreamEndEvent,
 )
 from nanobot.bus.queue import MessageBus
+from nanobot.bus.runtime_events import SessionMemoryContributed
 from nanobot.command import CommandContext, CommandRouter
 from nanobot.command.builtin import register_core_commands
 from nanobot.command.router import CommandExpansion, command_text
@@ -458,6 +459,7 @@ class AgentLoop:
             archive_targets=(
                 self._archive_targets_for_session if self.bot_runtime is not None else None
             ),
+            on_memory_contributed=self._publish_session_memory_contributed,
         )
         self.subagents = SubagentManager(
             workspace=workspace,
@@ -706,7 +708,7 @@ class AgentLoop:
             ephemeral
             and not (is_dream_session(session_key) and session.policy.allow_memory)
         )
-        include_memory = bool(session.policy.include_memory and not temporary)
+        include_memory = bool(session.effective_include_memory and not temporary)
         return self.bot_runtime.resolve_for_turn(
             session.metadata,
             channel=msg.channel,
@@ -1019,6 +1021,7 @@ class AgentLoop:
         channel: str | None = None,
         session_summary: SessionSummary | None = None,
         workspace: Path | None = None,
+        include_memory: bool = True,
     ) -> list[dict[str, Any]]:
         context = None
         if self.bot_runtime is not None:
@@ -1033,8 +1036,12 @@ class AgentLoop:
             channel=channel,
             session_summary=session_summary,
             workspace=workspace,
+            include_memory=include_memory,
             has_cron=self.tools.has("cron"),
         )
+
+    def _publish_session_memory_contributed(self, session_key: str) -> None:
+        self.bus.publish_nowait(SessionMemoryContributed(session_key=session_key))
 
     def register_runtime_context_provider(
         self,
@@ -1210,9 +1217,8 @@ class AgentLoop:
             ctx.request_context,
             ctx.tools if ctx.tools is not None else self.tools,
             include_memory=(
-                ctx.bot.include_memory
-                if ctx.bot is not None
-                else ctx.session.policy.include_memory
+                ctx.session.effective_include_memory
+                and (ctx.bot is None or ctx.bot.include_memory)
             ),
             context=self._context_for_bot(ctx),
         )
@@ -1524,9 +1530,8 @@ class AgentLoop:
                 pending_request,
                 tools,
                 include_memory=(
-                    bot.include_memory
-                    if bot is not None
-                    else session is None or session.policy.include_memory
+                    (session is None or session.effective_include_memory)
+                    and (bot is None or bot.include_memory)
                 ),
                 context=(
                     cast(ContextBuilder, bot.context_builder)
@@ -1625,9 +1630,8 @@ class AgentLoop:
             )
         )
         include_memory = (
-            bot.include_memory
-            if bot is not None
-            else session is None or session.policy.include_memory
+            (session is None or session.effective_include_memory)
+            and (bot is None or bot.include_memory)
         )
         include_persona = (
             bot.include_persona
@@ -1789,6 +1793,11 @@ class AgentLoop:
                     tools=effective_tools.get_definitions(),
                     persist=session is not None and not ephemeral and not is_dream_turn,
                     session_metadata=session.metadata if session is not None else None,
+                    session_generation=(
+                        session.generation
+                        if session is not None and not ephemeral and not is_dream_turn
+                        else None
+                    ),
                     source_ids_resolver=(
                         session.conversation.source_ids_for_messages
                         if session is not None and session.conversation is not None
@@ -1802,6 +1811,11 @@ class AgentLoop:
                     tools=effective_tools.get_definitions(),
                     persist=session is not None and not ephemeral and not is_dream_turn,
                     session_metadata=session.metadata if session is not None else None,
+                    session_generation=(
+                        session.generation
+                        if session is not None and not ephemeral and not is_dream_turn
+                        else None
+                    ),
                     source_ids_resolver=(
                         session.conversation.source_ids_for_messages
                         if session is not None and session.conversation is not None
@@ -2819,9 +2833,8 @@ class AgentLoop:
                 media=ctx.msg.media if ctx.kind is TurnKind.USER else None,
                 runtime_context_blocks=ctx.runtime_context_blocks,
                 include_memory=(
-                    ctx.bot.include_memory
-                    if ctx.bot is not None
-                    else session.policy.include_memory
+                    session.effective_include_memory
+                    and (ctx.bot is None or ctx.bot.include_memory)
                 ),
                 has_cron=(ctx.tools if ctx.tools is not None else self.tools).has("cron"),
             )

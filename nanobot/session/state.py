@@ -24,6 +24,7 @@ from nanobot.session.manager import (
     fork_session,
     fork_session_at_node,
 )
+from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY
 from nanobot.session.sqlite_store import SessionConflictError, SqliteSessionStore
 from nanobot.session.types import PARENT_SESSION_KEY, SessionTypes
 from nanobot.utils.cancellation import shield_and_drain
@@ -1318,7 +1319,13 @@ class SessionState:
                 if old is not None:
                     session.policy = old.policy
                     session.metadata = deepcopy(old.metadata)
-                for name in (*_RESERVED_KEYS, "webui_recovery", "_last_summary", "_stopped_at_iteration_limit"):
+                for name in (
+                    *_RESERVED_KEYS,
+                    "webui_recovery",
+                    "_last_summary",
+                    "_stopped_at_iteration_limit",
+                    SESSION_MEMORY_METADATA_KEY,
+                ):
                     session.metadata.pop(name, None)
                 for name in self._generation_exclusions:
                     session.metadata.pop(name, None)

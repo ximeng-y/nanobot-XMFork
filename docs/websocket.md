@@ -190,6 +190,14 @@ Reasoning frames only flow when the channel's `showReasoning` is `true` (default
 
 `model_preset` is omitted when no named preset is active. WebUI clients use this event to refresh model settings after default-runtime and config changes. `/model <preset>` is session-scoped; its selection is reflected through `session_updated` and the session row's `model_preset` field instead of this global event.
 
+**`session_updated`** — notifies clients that session metadata changed:
+
+```json
+{"event":"session_updated","chat_id":"uuid-v4","scope":"metadata"}
+```
+
+An event with `scope: "metadata"` is sent after a topic first contributes to Dream's journal, or after a successful session metadata mutation such as updating memory settings. Clients should refresh the session row or metadata when they receive it.
+
 **`pairing_changed`** — sent only to authenticated WebUI connections after an in-process pairing change:
 
 ```json
@@ -232,9 +240,13 @@ Recognized fields: `content`, `text`, `message` (checked in that order). Invalid
 | `new_temporary_chat` | Optional `request_id` | Authenticated WebUI only; creates a connection-owned temporary chat and replies with `attached` and `temporary: true`. |
 | `fork_chat` | `source_chat_id`, `before_user_index`; optional `title`, `request_id` | Creates and attaches a non-destructive fork before the selected user message. |
 | `attach` | `chat_id` | Subscribe to an existing `chat_id` (e.g. after a page reload). Replies with `attached`. |
-| `message` | `chat_id`, `content` | Send `content` on `chat_id`. First use auto-attaches; no explicit `attach` needed. |
+| `message` | `chat_id`, `content`; optional `session_memory` | Send `content` on `chat_id`. First use auto-attaches; no explicit `attach` needed. |
 
 See [Multi-chat multiplexing](#multi-chat-multiplexing) for the full flow.
+
+For trusted WebUI messages, `session_memory` may set any of the boolean preferences `use_memory` and `generate_memory`. The gateway locks `use_memory` when it accepts the first user message and locks `generate_memory` after a real contribution to Dream's journal.
+
+WebUI mutations use a `webui_request` envelope with `action: "session.memory"` and `payload: {"chat_id":"uuid-v4","session_memory":{"use_memory":false}}`. A successful `webui_response` contains `result: {"session_memory":{"use_memory":false,"generate_memory":true,"started":true,"contributed":false}}`.
 
 ### Chat-request correlation
 

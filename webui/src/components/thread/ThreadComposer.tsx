@@ -78,6 +78,7 @@ import {
   type ModelPresetOption,
 } from "@/components/thread/ModelPresetBadge";
 import type { ComposerUsageControl } from "@/components/thread/ComposerUsagePopover";
+import { MemoryControls } from "@/components/thread/MemoryControls";
 import {
   ACCEPT_ATTR,
   acceptedAttachmentKind,
@@ -101,6 +102,8 @@ import type {
   SessionMention,
   SlashCommand,
   SkillSummary,
+  SessionMemoryPatch,
+  SessionMemoryState,
   WebUIIngressLimits,
   WorkspaceScopePayload,
   WorkspacesPayload,
@@ -200,6 +203,9 @@ interface ThreadComposerProps {
   quotedContext?: string | null;
   focusRequest?: number;
   onQuotedContextChange?: (text: string | null) => void;
+  memorySettings?: SessionMemoryState;
+  memoryUsePending?: boolean;
+  onMemorySettingsChange?: (patch: SessionMemoryPatch) => void;
 }
 
 const SLASH_PALETTE_GAP_PX = 8;
@@ -496,6 +502,9 @@ export function ThreadComposer({
   quotedContext = null,
   focusRequest = 0,
   onQuotedContextChange,
+  memorySettings,
+  memoryUsePending = false,
+  onMemorySettingsChange,
 }: ThreadComposerProps) {
   const { t } = useTranslation();
   const [initialDraft] = useState(() => draftKey ? draftStore?.get(draftKey, persistDraft) : undefined);
@@ -1578,11 +1587,21 @@ export function ThreadComposer({
     const isSideChannel = isUserShell || isSideChannelLifecycle(slashLifecycle);
     const finalizeActiveTurn =
       slashLifecycle === "finalize_active_turn";
+    const firstSessionMemory: SessionMemoryPatch | undefined =
+      !isSideChannel && memorySettings && !memorySettings.started
+        ? {
+            use_memory: memorySettings.use_memory,
+            generate_memory: memorySettings.generate_memory,
+          }
+        : undefined;
+    const sendOptions: SendOptions | undefined = firstSessionMemory
+      ? { ...options, sessionMemory: firstSessionMemory }
+      : options;
     if (!isUserShell && !slashLifecycle) {
       const prompt = collectGuidancePrompt();
       if (!validatePrompt(prompt)) return;
       if (queuedPrompt) {
-        sendQueuedPrompt(prompt, options);
+        sendQueuedPrompt(prompt, sendOptions);
         if (draftKey) draftStore?.delete(draftKey);
         clear();
         clearComposerText(!hasTouchPrimaryPointer);
@@ -1608,12 +1627,12 @@ export function ThreadComposer({
       payload,
       isSideChannel
         ? {
-            ...options,
+            ...sendOptions,
             sideChannel: true,
             ...(isUserShell ? { userShell: true } : {}),
             ...(finalizeActiveTurn ? { finalizeActiveTurn } : {}),
           }
-        : isStreaming ? { ...options, continueActiveTurn: true } : options,
+        : isStreaming ? { ...sendOptions, continueActiveTurn: true } : sendOptions,
     );
     if (result instanceof Promise) {
       setSendPending(true);
@@ -1643,6 +1662,7 @@ export function ThreadComposer({
     sendQueuedPrompt,
     clearQueuedPrompt,
     hasTouchPrimaryPointer,
+    memorySettings,
     hasComposerContent,
     handleStop,
     images.length,
@@ -2200,6 +2220,13 @@ export function ThreadComposer({
             >
               <AttachIcon className="h-3.5 w-3.5" />
             </Button>
+            {memorySettings && onMemorySettingsChange ? (
+              <MemoryControls
+                settings={memorySettings}
+                usePending={memoryUsePending}
+                onChange={onMemorySettingsChange}
+              />
+            ) : null}
             {!mobileWorkspaceControls ? accessControl : null}
             {voiceRecorder.isRecording ? (
               <VoiceRecordingMeter

@@ -24,6 +24,7 @@ from websockets.protocol import CONNECTING
 
 from nanobot.bus.events import OutboundMessage
 from nanobot.bus.queue import MessageBus
+from nanobot.bus.runtime_events import SessionMemoryContributed
 from nanobot.channels.base import BaseChannel
 from nanobot.channels.websocket.attachment_policy import (
     DEFAULT_MAX_COUNT,
@@ -49,7 +50,7 @@ from nanobot.webui.http_utils import (
 )
 from nanobot.webui.inbound_commands import WebUICommandRouter
 from nanobot.webui.outbound_delivery import ChatAudience, WebUIAudience, WebUIOutboundDelivery
-from nanobot.webui.session_identity import is_valid_webui_chat_id
+from nanobot.webui.session_identity import is_valid_webui_chat_id, webui_chat_id
 from nanobot.webui.websocket_logging import websockets_server_logger
 
 # Plain HTTP WebUI routes also run through websockets.process_request.
@@ -410,6 +411,14 @@ class WebSocketChannel(BaseChannel):
         if audience == "authenticated_webui":
             return tuple(self._webui_connections)
         return tuple(self._conn_chats)
+
+    async def _on_session_memory_contributed(
+        self,
+        event: SessionMemoryContributed,
+    ) -> None:
+        chat_id = webui_chat_id(event.session_key)
+        if chat_id is not None:
+            await self._outbound.session_updated(chat_id, scope="metadata")
 
     def webui_connection_chats(self, connection: ServerConnection) -> tuple[str, ...]:
         return tuple(self._conn_chats.get(connection, ()))
@@ -816,11 +825,16 @@ class WebSocketChannel(BaseChannel):
                         self._server = None
 
         disconnect_pairing = self._outbound.bind_pairing(self.bus, channel=self.name)
+        disconnect_memory = self.bus.subscribe(
+            self._on_session_memory_contributed,
+            SessionMemoryContributed,
+        )
         task = asyncio.create_task(runner())
         self._server_task = task
         try:
             await task
         finally:
+            disconnect_memory()
             disconnect_pairing()
             prune_task.cancel()
             await asyncio.gather(prune_task, return_exceptions=True)

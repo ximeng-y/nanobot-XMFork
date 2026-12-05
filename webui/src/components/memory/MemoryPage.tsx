@@ -36,7 +36,9 @@ import {
   type MemoryDocument,
   type MemoryImportEntry,
   type MemoryPayload,
+  type MemoryScope,
 } from "@/lib/api";
+import type { BotSummary } from "@/lib/bots-types";
 import { fmtDateTime } from "@/lib/format-time";
 import { cn } from "@/lib/utils";
 import { usePageVisibility } from "@/hooks/usePageVisibility";
@@ -55,7 +57,6 @@ import {
   buildWikiTree,
   fileContentBase64,
   formatMemoryBytes,
-  isResidentMemoryPath,
   isWikiMemoryPath,
   memoryImportsByStatus,
   normalizeMemoryPath,
@@ -286,21 +287,28 @@ export function MemoryPage({
   mainNavigationExpanded = false,
   hostChromeInset = false,
   onBackToChat,
+  bots = [],
 }: {
   mainNavigationExpanded?: boolean;
   hostChromeInset?: boolean;
   onBackToChat: () => void;
+  bots?: readonly BotSummary[];
 }) {
   const { t } = useTranslation();
   const { client, getToken } = useClient();
   const pageVisible = usePageVisibility();
   const mountedRef = useRef(true);
-  const refreshingRef = useRef(false);
+  const loadRequestRef = useRef(0);
+  const refreshingScopeRef = useRef<MemoryScope | null>(null);
+  const scopeRef = useRef<MemoryScope>("global");
   const selectedPathRef = useRef<string | null>(null);
   const documentRequestRef = useRef(0);
   const previewRequestRef = useRef(0);
+  const uploadRequestRef = useRef(0);
+  const deleteOperationRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<MemoryTab>("library");
+  const [scope, setScope] = useState<MemoryScope>("global");
   const [payload, setPayload] = useState<MemoryPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -325,17 +333,54 @@ export function MemoryPage({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteFailures, setDeleteFailures] = useState<string[]>([]);
 
+  const switchScope = useCallback((nextScope: MemoryScope) => {
+    if (scopeRef.current === nextScope) return;
+    scopeRef.current = nextScope;
+    loadRequestRef.current += 1;
+    refreshingScopeRef.current = null;
+    documentRequestRef.current += 1;
+    previewRequestRef.current += 1;
+    uploadRequestRef.current += 1;
+    deleteOperationRef.current += 1;
+    selectedPathRef.current = null;
+    setScope(nextScope);
+    setPayload(null);
+    setLoading(true);
+    setRefreshing(false);
+    setLoadError(null);
+    setExpandedWiki(new Set());
+    setSelectedPath(null);
+    setDocumentState(null);
+    setMobileReading(false);
+    setLibraryNotice(null);
+    setUploadRows([]);
+    setUploading(false);
+    setSelectedIds(new Set());
+    setPreview(null);
+    setDeleteRequest(null);
+    setDeleting(false);
+    setDeleteNotice(null);
+    setDeleteError(null);
+    setDeleteFailures([]);
+  }, []);
+
   const loadMemory = useCallback(async ({
     initial = false,
     silent = false,
   }: { initial?: boolean; silent?: boolean } = {}): Promise<MemoryPayload | null> => {
-    if (refreshingRef.current) return null;
-    refreshingRef.current = true;
+    const requestScope = scope;
+    if (refreshingScopeRef.current === requestScope) return null;
+    const request = ++loadRequestRef.current;
+    refreshingScopeRef.current = requestScope;
     if (initial) setLoading(true);
     if (!silent) setRefreshing(true);
     try {
-      const next = await fetchMemory(getToken());
-      if (!mountedRef.current) return null;
+      const next = await fetchMemory(getToken(), "", requestScope);
+      if (
+        !mountedRef.current
+        || scopeRef.current !== requestScope
+        || request !== loadRequestRef.current
+      ) return null;
       setPayload(next);
       setLoadError(null);
       const currentPath = selectedPathRef.current;
@@ -349,27 +394,45 @@ export function MemoryPage({
       }
       return next;
     } catch (reason) {
-      if (!mountedRef.current) return null;
+      if (
+        !mountedRef.current
+        || scopeRef.current !== requestScope
+        || request !== loadRequestRef.current
+      ) return null;
       setLoadError(errorMessage(reason));
       return null;
     } finally {
-      refreshingRef.current = false;
-      if (mountedRef.current) {
-        setLoading(false);
-        setRefreshing(false);
+      if (request === loadRequestRef.current) {
+        refreshingScopeRef.current = null;
+        if (mountedRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     }
-  }, [getToken]);
+  }, [getToken, scope]);
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadMemory({ initial: true });
     return () => {
       mountedRef.current = false;
+      loadRequestRef.current += 1;
       documentRequestRef.current += 1;
       previewRequestRef.current += 1;
+      uploadRequestRef.current += 1;
+      deleteOperationRef.current += 1;
     };
+  }, []);
+
+  useEffect(() => {
+    void loadMemory({ initial: true });
   }, [loadMemory]);
+
+  useEffect(() => {
+    if (!scope.startsWith("bot:")) return;
+    const botId = scope.slice("bot:".length);
+    if (!bots.some((bot) => bot.id === botId)) switchScope("global");
+  }, [bots, scope, switchScope]);
 
   const documents = payload?.documents ?? [];
   const documentPaths = useMemo(
@@ -377,13 +440,16 @@ export function MemoryPage({
     [documents],
   );
   const residentDocuments = useMemo(() => {
+    const residentPaths = scope.startsWith("bot:")
+      ? ["AGENTS.md", "MEMORY.md", "USER.md", "memory/MEMORY.md"]
+      : [...RESIDENT_MEMORY_PATHS, "MEMORY.md"];
     const order = new Map<string, number>(
-      RESIDENT_MEMORY_PATHS.map((path, index) => [path, index]),
+      residentPaths.map((path, index) => [path, index]),
     );
     return documents
-      .filter((document) => isResidentMemoryPath(document.path))
+      .filter((document) => order.has(document.path))
       .sort((left, right) => (order.get(left.path) ?? 0) - (order.get(right.path) ?? 0));
-  }, [documents]);
+  }, [documents, scope]);
   const wikiDocuments = useMemo(
     () => documents.filter((document) => isWikiMemoryPath(document.path)),
     [documents],
@@ -417,15 +483,24 @@ export function MemoryPage({
   }, [loadMemory, pageVisible, pendingEntries.length]);
 
   const requestDocument = useCallback((path: string) => {
+    const requestScope = scopeRef.current;
     const request = ++documentRequestRef.current;
     setDocumentState({ status: "loading", path });
-    void fetchMemoryDocument(getToken(), path)
+    void fetchMemoryDocument(getToken(), path, "", requestScope)
       .then((document) => {
-        if (!mountedRef.current || request !== documentRequestRef.current) return;
+        if (
+          !mountedRef.current
+          || scopeRef.current !== requestScope
+          || request !== documentRequestRef.current
+        ) return;
         setDocumentState({ status: "ready", path, content: document.content });
       })
       .catch((reason) => {
-        if (!mountedRef.current || request !== documentRequestRef.current) return;
+        if (
+          !mountedRef.current
+          || scopeRef.current !== requestScope
+          || request !== documentRequestRef.current
+        ) return;
         setDocumentState({
           status: "error",
           path,
@@ -472,11 +547,16 @@ export function MemoryPage({
   };
 
   const openPreview = async (entry: MemoryImportEntry) => {
+    const requestScope = scopeRef.current;
     const request = ++previewRequestRef.current;
     setPreview({ entry, content: null, loading: true, error: null });
     try {
-      const result = await fetchMemoryImport(getToken(), entry.id);
-      if (!mountedRef.current || request !== previewRequestRef.current) return;
+      const result = await fetchMemoryImport(getToken(), entry.id, "", requestScope);
+      if (
+        !mountedRef.current
+        || scopeRef.current !== requestScope
+        || request !== previewRequestRef.current
+      ) return;
       setPreview({
         entry: result.entry,
         content: result.content,
@@ -484,7 +564,11 @@ export function MemoryPage({
         error: null,
       });
     } catch (reason) {
-      if (!mountedRef.current || request !== previewRequestRef.current) return;
+      if (
+        !mountedRef.current
+        || scopeRef.current !== requestScope
+        || request !== previewRequestRef.current
+      ) return;
       setPreview({
         entry,
         content: null,
@@ -507,6 +591,8 @@ export function MemoryPage({
 
   const uploadFiles = async (files: File[]) => {
     if (!files.length || maxImportBytes === null || uploading) return;
+    const operationScope = scopeRef.current;
+    const operation = ++uploadRequestRef.current;
     const rows = files.map((file, index): UploadRow => ({
       key: `${index}:${file.name}:${file.size}:${file.lastModified}`,
       name: file.name,
@@ -537,8 +623,17 @@ export function MemoryPage({
         updateUploadRow(row.key, { state: "uploading" });
         try {
           const contentBase64 = await fileContentBase64(file);
-          const result = await importMemoryFile(client, file.name, contentBase64);
-          if (!mountedRef.current) return;
+          const result = await importMemoryFile(
+            client,
+            file.name,
+            contentBase64,
+            operationScope,
+          );
+          if (
+            !mountedRef.current
+            || scopeRef.current !== operationScope
+            || operation !== uploadRequestRef.current
+          ) return;
           imported += 1;
           updateUploadRow(row.key, { state: "uploaded" });
           setPayload((current) => current ? {
@@ -549,7 +644,11 @@ export function MemoryPage({
             ],
           } : current);
         } catch (reason) {
-          if (!mountedRef.current) return;
+          if (
+            !mountedRef.current
+            || scopeRef.current !== operationScope
+            || operation !== uploadRequestRef.current
+          ) return;
           updateUploadRow(row.key, {
             state: "failed",
             error: errorMessage(reason),
@@ -557,9 +656,18 @@ export function MemoryPage({
         }
       }
     } finally {
-      if (mountedRef.current) setUploading(false);
+      if (
+        mountedRef.current
+        && scopeRef.current === operationScope
+        && operation === uploadRequestRef.current
+      ) setUploading(false);
     }
-    if (imported > 0 && mountedRef.current) {
+    if (
+      imported > 0
+      && mountedRef.current
+      && scopeRef.current === operationScope
+      && operation === uploadRequestRef.current
+    ) {
       await loadMemory({ silent: true });
     }
   };
@@ -576,6 +684,8 @@ export function MemoryPage({
 
   const confirmDelete = async () => {
     if (!deleteRequest?.length) return;
+    const operationScope = scopeRef.current;
+    const operation = ++deleteOperationRef.current;
     setDeleting(true);
     setDeleteError(null);
     setDeleteFailures([]);
@@ -583,8 +693,13 @@ export function MemoryPage({
       const result = await deleteArchivedMemoryImports(
         client,
         deleteRequest.map((entry) => entry.id),
+        operationScope,
       );
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current
+        || scopeRef.current !== operationScope
+        || operation !== deleteOperationRef.current
+      ) return;
       setPayload((current) => current ? {
         ...current,
         imports: current.imports.filter((entry) => !result.deleted.includes(entry.id)),
@@ -604,10 +719,18 @@ export function MemoryPage({
       setDeleteRequest(null);
       await loadMemory({ silent: true });
     } catch (reason) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current
+        || scopeRef.current !== operationScope
+        || operation !== deleteOperationRef.current
+      ) return;
       setDeleteError(errorMessage(reason));
     } finally {
-      if (mountedRef.current) setDeleting(false);
+      if (
+        mountedRef.current
+        && scopeRef.current === operationScope
+        && operation === deleteOperationRef.current
+      ) setDeleting(false);
     }
   };
 
@@ -958,6 +1081,21 @@ export function MemoryPage({
                 <p className="mt-1.5 max-w-2xl text-[13px] leading-6 text-muted-foreground">
                   {t("memory.description")}
                 </p>
+                <label className="mt-4 flex max-w-md flex-col gap-1.5 text-[12px] font-medium text-muted-foreground">
+                  <span>{t("memory.scopeSelect.label")}</span>
+                  <select
+                    value={scope}
+                    onChange={(event) => switchScope(event.target.value as MemoryScope)}
+                    className="h-9 rounded-control border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <option value="global">{t("memory.scopeSelect.global")}</option>
+                    {bots.map((bot) => (
+                      <option key={bot.id} value={`bot:${bot.id}`}>
+                        {t("memory.scopeSelect.bot", { name: bot.name })}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
               <Button
                 type="button"

@@ -10,6 +10,7 @@ import {
 } from "@/lib/api";
 import { webuiThreadCache } from "@/lib/webui-thread-cache";
 import { readReloadSessions, writeReloadCache } from "@/lib/reload-cache";
+import type { BotSelection, BotSessionFields } from "@/lib/bot-session";
 import type {
   ChatSummary,
   SessionAutomationJob,
@@ -20,7 +21,7 @@ import type {
 const CHAT_CREATE_TIMEOUT_MS = 60_000;
 
 export function useSessions(): {
-  sessions: ChatSummary[];
+  sessions: Array<ChatSummary & BotSessionFields>;
   loading: boolean;
   initialLoading: boolean;
   error: string | null;
@@ -28,6 +29,7 @@ export function useSessions(): {
   createChat: (
     workspaceScope?: WorkspaceScopePayload | null,
     modelPreset?: string | null,
+    bot?: BotSelection,
   ) => Promise<string>;
   forkChat: (
     sourceChatId: string,
@@ -43,7 +45,7 @@ export function useSessions(): {
   getSessionAutomations: (key: string) => Promise<SessionAutomationJob[]>;
 } {
   const { client, token } = useClient();
-  const [sessions, setSessions] = useState<ChatSummary[]>(readReloadSessions);
+  const [sessions, setSessions] = useState<Array<ChatSummary & BotSessionFields>>(readReloadSessions);
   const [loadedOnce, setLoadedOnce] = useState(() => sessions.length > 0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -109,16 +111,19 @@ export function useSessions(): {
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const unsubscribe = client.onSessionUpdate(() => {
+    const scheduleRefresh = () => {
       if (timer !== undefined) return;
       timer = setTimeout(() => {
         timer = undefined;
         void refresh();
       }, 250);
-    });
+    };
+    const unsubscribe = client.onSessionUpdate(scheduleRefresh);
+    const unsubscribeExternal = client.onExternalSessionUpdate(scheduleRefresh);
     return () => {
       clearTimeout(timer);
       unsubscribe();
+      unsubscribeExternal();
     };
   }, [client, refresh]);
 
@@ -138,8 +143,11 @@ export function useSessions(): {
   const createChat = useCallback(async (
     workspaceScope?: WorkspaceScopePayload | null,
     modelPreset?: string | null,
+    bot?: BotSelection,
   ): Promise<string> => {
-    const chatId = await client.newChat(CHAT_CREATE_TIMEOUT_MS, workspaceScope);
+    const chatId = bot
+      ? await client.newChat(CHAT_CREATE_TIMEOUT_MS, workspaceScope, bot)
+      : await client.newChat(CHAT_CREATE_TIMEOUT_MS, workspaceScope);
     const key = `websocket:${chatId}`;
     optimisticKeysRef.current.add(key);
     // Optimistic insert; a subsequent refresh will replace it with the
@@ -156,6 +164,7 @@ export function useSessions(): {
         modelPreset: modelPreset ?? null,
         workspaceScope: workspaceScope ?? null,
         projectLocked: false,
+        ...(bot ? { botId: bot.botId } : {}),
       },
       ...prev.filter((s) => s.key !== key),
     ]);

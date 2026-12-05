@@ -48,6 +48,8 @@ import {
   HoverHint,
 } from "@/components/ui/tooltip";
 import { MAX_WORKBENCH_PANES } from "@/components/workbench/workbench-model";
+import { BotAvatar } from "@/components/bots/BotAvatar";
+import { BotSessionBadge } from "@/components/bots/BotSessionBadge";
 import { SidebarTopicRename } from "@/components/SidebarTopicRename";
 import { ArchiveConfirm } from "@/components/ArchiveConfirm";
 import { SkeletonStatus } from "@/components/settings/shared/SkeletonStatus";
@@ -57,6 +59,7 @@ import {
   SidebarSelectionHighlight,
 } from "@/components/SidebarSelectionHighlight";
 import {
+  buildBotLookup,
   COLLAPSED_CHATS_VISIBLE_COUNT,
   displayTitle,
   groupSessions,
@@ -64,9 +67,12 @@ import {
   isFoldableChatsGroup,
   isFoldedChatsGroup,
   limitGroups,
+  resolveSessionBot,
+  shouldGroupSessionsByBot,
   visibleSessionsForGroup,
   type ChatGroupLabels,
 } from "@/lib/chat-groups";
+import type { BotSummary } from "@/lib/bots-types";
 import { deriveTemporaryChatTitle } from "@/lib/temporary-chat";
 import { sessionHandleColor } from "@/lib/session-handle";
 import {
@@ -223,6 +229,14 @@ function isWorkbenchTabSurface(target: EventTarget | null): boolean {
     && target.closest("[data-workbench-tab-surface]") !== null;
 }
 
+function canManageSessionHistory(
+  session: ChatSummary,
+  botLookup: ReadonlyMap<string, BotSummary>,
+): boolean {
+  if ((session.sourceChannel?.trim() || session.channel) !== "websocket") return false;
+  return !session.readOnly || resolveSessionBot(session, botLookup).deleted;
+}
+
 interface ChatListProps {
   listHeader?: ReactNode;
   sessions: ChatSummary[];
@@ -249,6 +263,9 @@ interface ChatListProps {
   onToggleGroup?: (groupId: string) => void;
   onRequestRenameProject?: (projectKey: string, label: string) => void;
   onNewChatInProject?: (projectPath: string, projectName: string) => void;
+  onNewChatWithBot?: (botId: string) => void;
+  bots?: readonly BotSummary[];
+  botAvatarToken?: string;
   pinnedKeys?: string[];
   archivedKeys?: string[];
   pinnedPaneKeys?: string[];
@@ -292,6 +309,9 @@ export const ChatList = memo(function ChatList({
   onToggleGroup,
   onRequestRenameProject,
   onNewChatInProject,
+  onNewChatWithBot,
+  bots,
+  botAvatarToken,
   pinnedKeys = [],
   archivedKeys = [],
   pinnedPaneKeys = [],
@@ -311,11 +331,20 @@ export const ChatList = memo(function ChatList({
   loading,
   initialLoading = loading,
 }: ChatListProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_SESSIONS);
   const scrollViewportRef = useRef<HTMLDivElement>(null);
   const selectionBarRef = useRef<HTMLDivElement>(null);
   const hasListHeader = Boolean(listHeader);
+  const chineseUi = i18n.resolvedLanguage?.startsWith("zh") ?? false;
+  const defaultBotLabel = chineseUi ? "默认 Bot" : "Default Bot";
+  const deletedBotsLabel = chineseUi ? "已删除的 Bot" : "Deleted Bots";
+  const deletedBotLabel = chineseUi ? "已删除" : "Deleted";
+  const botLookup = useMemo(() => buildBotLookup(bots), [bots]);
+  const botGroupingEnabled = useMemo(
+    () => shouldGroupSessionsByBot(sessions, bots),
+    [bots, sessions],
+  );
   useLayoutEffect(() => {
     const viewport = scrollViewportRef.current;
     if (!viewport) return;
@@ -397,6 +426,7 @@ export const ChatList = memo(function ChatList({
       }
     }
     for (const session of sessions) {
+      if (!canManageSessionHistory(session, botLookup)) continue;
       if (items.has(session.key)) continue;
       items.set(session.key, {
         key: session.key,
@@ -404,10 +434,12 @@ export const ChatList = memo(function ChatList({
       });
     }
     return items;
-  }, [paneGroups, sessions, t, titleOverrides]);
+  }, [botLookup, paneGroups, sessions, t, titleOverrides]);
   const archivableKeys = useMemo(() => {
     const keys = new Set(sessions
-      .filter((session) => session.projectLocked !== false)
+      .filter((session) => (
+        canManageSessionHistory(session, botLookup) && session.projectLocked !== false
+      ))
       .map((session) => session.key));
     for (const group of Object.values(paneGroups)) {
       for (const pane of group.panes) {
@@ -416,7 +448,7 @@ export const ChatList = memo(function ChatList({
       }
     }
     return keys;
-  }, [paneGroups, sessions]);
+  }, [botLookup, paneGroups, sessions]);
   const paneGroupTargets = useMemo(() => Array.from(new Map(
     Object.values(paneGroups)
       .filter((group) => group.visible ?? group.panes.length > 1)
@@ -436,7 +468,9 @@ export const ChatList = memo(function ChatList({
     archived: t("chat.groups.archived"),
     projects: t("chat.groups.projects"),
     fallbackTitle: t("chat.newChat"),
-  }), [t]);
+    defaultBot: defaultBotLabel,
+    deletedBots: deletedBotsLabel,
+  }), [defaultBotLabel, deletedBotsLabel, t]);
   const groups = useMemo(
     () => groupSessions(sessions, labels, {
       pinnedKeys,
@@ -447,9 +481,11 @@ export const ChatList = memo(function ChatList({
       showArchived,
       sort,
       defaultWorkspacePath,
+      bots,
     }),
     [
       archivedKeys,
+      bots,
       labels,
       pinnedKeys,
       sessions,
@@ -592,9 +628,12 @@ export const ChatList = memo(function ChatList({
   const updated = new Set(updatedChatIds);
   const recovery = new Set(recoveryChatIds);
   const compact = density === "compact";
-  const firstProjectGroupIndex = limitedGroups.findIndex((group) => group.kind === "project");
+  const firstProjectGroupIndex = botGroupingEnabled
+    ? -1
+    : limitedGroups.findIndex((group) => group.kind === "project");
   const selectableDeleteKeys = Array.from(new Set(limitedGroups.flatMap((group) => (
     group.sessions.flatMap((session) => {
+      if (!canManageSessionHistory(session, botLookup)) return [];
       const paneGroup = paneGroups[session.key];
       const isWorkbenchTab = paneGroup?.visible
         ?? ((paneGroup?.panes.length ?? 0) > 1);
@@ -732,8 +771,7 @@ export const ChatList = memo(function ChatList({
           );
           const hiddenInGroup = Math.max(0, group.sessions.length - visibleSessions.length);
           const canToggleFold = group.sessions.length > COLLAPSED_CHATS_VISIBLE_COUNT;
-          const projectCollapsed = group.kind === "project"
-            && Boolean(collapsedGroups[group.id]);
+          const groupCollapsed = isCollapsedProject(group, collapsedGroups);
           return (
             <section key={group.id} aria-label={group.label} className="relative z-[1]">
               {index === firstProjectGroupIndex ? (
@@ -749,14 +787,36 @@ export const ChatList = memo(function ChatList({
                   }}
                   data-sidebar-group-header={group.id}
                 >
-                  {group.kind === "project" ? (
+                  {group.kind === "bot" ? (
+                    <BotGroupHeader
+                      label={group.label}
+                      botId={group.botDeleted ? "deleted" : group.botId ?? group.label}
+                      botName={group.botName ?? group.label}
+                      active={group.sessions.some((session) => session.key === activeKey)}
+                      deleted={group.botDeleted}
+                      locked={group.botLocked}
+                      avatarVersion={group.botAvatarVersion}
+                      avatarSeed={group.botAvatarSeed}
+                      avatarToken={botAvatarToken}
+                      channelLabel={group.channelLabel}
+                      count={group.sessionCount ?? group.sessions.length}
+                      collapsed={groupCollapsed}
+                      deletedLabel={deletedBotLabel}
+                      onToggle={() => toggleProjectGroup(group.id)}
+                      onNewChat={
+                        group.botId && !group.botDeleted && onNewChatWithBot
+                          ? () => onNewChatWithBot(group.botId ?? "")
+                          : undefined
+                      }
+                    />
+                  ) : group.kind === "project" ? (
                     <ProjectGroupHeader
                       label={group.label}
                       active={group.sessions.some((session) => session.key === activeKey)}
                       path={group.projectPath}
                       actionMenuId={`project:${group.id}`}
                       actionMenus={actionMenus}
-                      collapsed={projectCollapsed}
+                      collapsed={groupCollapsed}
                       onToggle={() => toggleProjectGroup(group.id)}
                       onRequestRename={
                         group.projectKey && onRequestRenameProject
@@ -774,9 +834,10 @@ export const ChatList = memo(function ChatList({
                     <ChatsGroupHeader label={group.label} />
                   )}
                 </div>
-                {projectCollapsed ? null : (
+                {groupCollapsed ? null : (
                 <div
                   data-sidebar-project-surface={group.kind === "project" ? "true" : undefined}
+                  data-sidebar-bot-surface={group.kind === "bot" ? "true" : undefined}
                   className={cn(
                     group.kind === "project"
                       && "sidebar-child-list ms-4 pb-1",
@@ -787,6 +848,11 @@ export const ChatList = memo(function ChatList({
                     const topicActive = s.key === activeKey;
                     const paneGroup = paneGroups[s.key];
                     const title = displayTitle(s, titleOverrides, t("chat.newChat"));
+                    const resolvedBot = botGroupingEnabled
+                      ? resolveSessionBot(s, botLookup, defaultBotLabel)
+                      : null;
+                    const deletedBotHistory = resolvedBot?.deleted === true;
+                    const readOnlySession = s.readOnly === true || deletedBotHistory;
                     const resolvedPaneGroup = paneGroup ?? {
                       tabKey: s.key,
                       title,
@@ -949,6 +1015,7 @@ export const ChatList = memo(function ChatList({
                         target.key !== paneGroup?.tabKey && !target.atCapacity
                       ));
                     const canDragSession = !deleteSelectionMode
+                      && !readOnlySession
                       && (!topicActive || hasPaneMoveTarget);
                     const actionMenuId = `session:${s.key}`;
                     return (
@@ -962,9 +1029,13 @@ export const ChatList = memo(function ChatList({
                         <div
                           data-chat-row={s.key}
                           data-sidebar-tab={s.key}
-                          onContextMenu={(event) => (
-                            actionMenus.openFromContextMenu(event, actionMenuId)
-                          )}
+                          onContextMenu={(event) => {
+                            if (!canManageSessionHistory(s, botLookup)) {
+                              event.preventDefault();
+                              return;
+                            }
+                            actionMenus.openFromContextMenu(event, actionMenuId);
+                          }}
                           className={cn(
                             "group flex min-w-0 max-w-full items-center gap-1 rounded-control px-2 text-ui",
                             SIDEBAR_SELECTION_ITEM_CLASS,
@@ -976,6 +1047,14 @@ export const ChatList = memo(function ChatList({
                               && "bg-sidebar-accent/55 text-sidebar-accent-foreground",
                           )}
                         >
+                          {resolvedBot && !deleteSelectionMode && renamingKey !== s.key ? (
+                            <BotSessionBadge
+                              bot={resolvedBot}
+                              token={botAvatarToken}
+                              deletedLabel={deletedBotLabel}
+                              handleName={s.handle?.name}
+                            />
+                          ) : null}
                           {renamingKey === s.key ? (
                             <SidebarTopicRename
                               key={s.key}
@@ -1018,7 +1097,7 @@ export const ChatList = memo(function ChatList({
                                 />
                               ) : null}
                               <span className="relative flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-                                <SidebarSessionHandle handle={s.handle} />
+                                {resolvedBot ? null : <SidebarSessionHandle handle={s.handle} />}
                                 <span className="min-w-0 flex-1 truncate font-normal leading-5">
                                   {title}
                                 </span>
@@ -1026,7 +1105,9 @@ export const ChatList = memo(function ChatList({
                               </span>
                           </button>}
                           <SessionActivityIndicator state={activityState} />
-                          {!deleteSelectionMode && renamingKey !== s.key ? (
+                          {!deleteSelectionMode
+                            && canManageSessionHistory(s, botLookup)
+                            && renamingKey !== s.key ? (
                             <DropdownMenu
                               modal={false}
                               open={actionMenus.openId === actionMenuId}
@@ -1047,20 +1128,24 @@ export const ChatList = memo(function ChatList({
                             <SidebarActionMenuContent
                               portalContainer={actionMenuPortalContainer}
                             >
-                              <DropdownMenuItem onSelect={() => onTogglePin(s.key)}>
-                                {isPinned ? (
-                                  <PinOff className="h-4 w-4 shrink-0" />
-                                ) : (
-                                  <Pin className="h-4 w-4 shrink-0" />
-                                )}
-                                {isPinned ? t("chat.unpin") : t("chat.pin")}
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                onSelect={() => beginRename(s.key)}
-                              >
-                                <Pencil className="h-4 w-4 shrink-0" />
-                                {t("chat.rename")}
-                              </DropdownMenuItem>
+                              {!readOnlySession ? (
+                                <>
+                                  <DropdownMenuItem onSelect={() => onTogglePin(s.key)}>
+                                    {isPinned ? (
+                                      <PinOff className="h-4 w-4 shrink-0" />
+                                    ) : (
+                                      <Pin className="h-4 w-4 shrink-0" />
+                                    )}
+                                    {isPinned ? t("chat.unpin") : t("chat.pin")}
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onSelect={() => beginRename(s.key)}
+                                  >
+                                    <Pencil className="h-4 w-4 shrink-0" />
+                                    {t("chat.rename")}
+                                  </DropdownMenuItem>
+                                </>
+                              ) : null}
                               {s.projectLocked !== false ? (
                                 <DropdownMenuItem onSelect={() => onToggleArchive(s.key)}>
                                   {isArchived ? (
@@ -1071,13 +1156,13 @@ export const ChatList = memo(function ChatList({
                                   {isArchived ? t("chat.unarchive") : t("chat.archive")}
                                 </DropdownMenuItem>
                               ) : null}
-                              {paneGroup && onCreateTab ? (
+                              {!readOnlySession && paneGroup && onCreateTab ? (
                                 <DropdownMenuItem onSelect={() => onCreateTab(s.key)}>
                                   <PanelsTopLeft className="h-4 w-4 shrink-0" aria-hidden />
                                   {t("workbench.createGroup")}
                                 </DropdownMenuItem>
                               ) : null}
-                              {paneGroup && onAttachPane ? (
+                              {!readOnlySession && paneGroup && onAttachPane ? (
                                 <MoveToGroupSubmenu
                                   targets={paneGroupTargets.filter((target) => (
                                     target.key !== paneGroup.tabKey
@@ -1085,12 +1170,14 @@ export const ChatList = memo(function ChatList({
                                   onMove={(targetKey) => onAttachPane(s.key, targetKey)}
                                 />
                               ) : null}
-                              <DropdownMenuItem
-                                onSelect={() => beginDeleteSelection(tabDeleteKeys)}
-                              >
-                                <ListChecks className="h-4 w-4 shrink-0" />
-                                {t("chat.select", { defaultValue: "Select" })}
-                              </DropdownMenuItem>
+                              {!readOnlySession ? (
+                                <DropdownMenuItem
+                                  onSelect={() => beginDeleteSelection(tabDeleteKeys)}
+                                >
+                                  <ListChecks className="h-4 w-4 shrink-0" />
+                                  {t("chat.select", { defaultValue: "Select" })}
+                                </DropdownMenuItem>
+                              ) : null}
                               <DropdownMenuItem
                                 tone="destructive"
                                 onSelect={() => {
@@ -1715,6 +1802,132 @@ function TemporaryChatSection({
         })}
       </ul>
     </section>
+  );
+}
+
+function BotGroupHeader({
+  label,
+  botId,
+  botName,
+  active,
+  deleted,
+  locked,
+  avatarVersion,
+  avatarSeed,
+  avatarToken,
+  channelLabel,
+  count,
+  collapsed,
+  deletedLabel,
+  onToggle,
+  onNewChat,
+}: {
+  label: string;
+  botId: string;
+  botName: string;
+  active: boolean;
+  deleted?: boolean;
+  locked?: boolean;
+  avatarVersion?: string;
+  avatarSeed?: string | null;
+  avatarToken?: string;
+  channelLabel?: string | null;
+  count: number;
+  collapsed: boolean;
+  deletedLabel: string;
+  onToggle: () => void;
+  onNewChat?: () => void;
+}) {
+  const { t } = useTranslation();
+  const disclosureLabel = `${label} (${count})`;
+  return (
+    <div
+      data-sidebar-bot-group-header={botId}
+      data-bot-deleted={deleted ? "true" : undefined}
+      data-bot-locked={locked ? "true" : undefined}
+      className="group flex min-h-8 min-w-0 items-center gap-1 rounded-control px-2 text-[13px] leading-5 text-sidebar-content"
+    >
+      <HoverHint
+        side="top"
+        align="start"
+        contentClassName="max-w-80 break-words"
+        content={disclosureLabel}
+      >
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          aria-label={disclosureLabel}
+          onClick={onToggle}
+          className={cn(
+            "relative inline-flex h-6 w-3.5 shrink-0 items-center justify-center rounded-md before:absolute before:-inset-x-1 before:inset-y-0",
+            "text-sidebar-muted-foreground transition-[color] duration-150 ease-out",
+            "media-hover:hover:text-sidebar-foreground",
+            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+            "motion-reduce:transition-none",
+          )}
+        >
+          <ChevronDown
+            aria-hidden
+            className={cn(
+              "relative -start-1 h-3.5 w-3.5 transition-transform duration-200 ease-out motion-reduce:transition-none",
+              collapsed && "-rotate-90",
+            )}
+          />
+        </button>
+      </HoverHint>
+      <BotAvatar
+        botId={botId}
+        version={avatarVersion}
+        seed={avatarSeed}
+        token={avatarToken}
+        name={botName}
+        className={cn(
+          "h-5 w-5 rounded-md border border-sidebar-border",
+          deleted && "opacity-65 grayscale",
+        )}
+      />
+      <button
+        type="button"
+        onClick={onToggle}
+        className={cn(
+          "flex min-w-0 flex-1 items-center gap-1.5 rounded-control py-1 text-left transition-colors media-hover:hover:text-sidebar-foreground",
+          active ? "font-medium text-sidebar-foreground" : "font-normal",
+        )}
+      >
+        <span className="min-w-0 truncate">{label}</span>
+        {deleted ? (
+          <span className="shrink-0 rounded-full bg-destructive/10 px-1.5 py-0.5 text-[10px] font-medium leading-3 text-destructive">
+            {deletedLabel}
+          </span>
+        ) : null}
+        {channelLabel ? (
+          <span
+            data-sidebar-bot-channel
+            className="max-w-24 shrink-0 truncate rounded-full bg-sidebar-accent px-1.5 py-0.5 text-[10px] font-medium leading-3 text-sidebar-muted-foreground"
+          >
+            {channelLabel}
+          </span>
+        ) : null}
+      </button>
+      <span className="shrink-0 text-[11px] tabular-nums text-sidebar-muted-foreground">
+        {count}
+      </span>
+      {onNewChat ? (
+        <HoverHint side="top" content={t("sidebar.newChat")}>
+          <button
+            type="button"
+            onClick={onNewChat}
+            aria-label={t("sidebar.newChat")}
+            className={cn(
+              "sidebar-action-trigger touch-target inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-sidebar-muted-foreground opacity-0 transition-opacity",
+              "media-hover:hover:text-sidebar-foreground media-hover:group-hover:opacity-100 focus-visible:opacity-100",
+            )}
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden />
+          </button>
+        </HoverHint>
+      ) : null}
+    </div>
   );
 }
 

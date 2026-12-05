@@ -138,7 +138,7 @@ function ModelSettingsFixture() {
   return <div className="flex min-h-0 flex-1 flex-col bg-settings-canvas">
     <SettingsPage controller={controller} themePreference={params.has("dark") ? "dark" : "light"}
       showSidebar mainNavigationExpanded={false} onChangeTheme={noop} onBackToChat={noop}
-      skills={[]} skillsLoading={false} skillsError={false} isRestarting={false} hostChromeInset={false} />
+      skills={[]} bots={[]} skillsLoading={false} skillsError={false} isRestarting={false} hostChromeInset={false} />
   </div>;
 }
 

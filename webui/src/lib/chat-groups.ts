@@ -1,17 +1,27 @@
+import type { BotSummary } from "@/lib/bots-types";
 import { deriveTitle } from "@/lib/format";
 import type { ChatSummary, SidebarSortMode } from "@/lib/types";
 import { normalizeWorkspacePath, projectNameFromPath, sameWorkspacePath } from "@/lib/workspace";
 
 export const COLLAPSED_CHATS_VISIBLE_COUNT = 8;
+export const DEFAULT_BOT_ID = "default";
 
 export interface SessionGroup {
   id: string;
   label: string;
   sessions: ChatSummary[];
-  kind?: "project";
+  kind?: "project" | "bot";
   projectPath?: string;
   projectKey?: string;
   updatedAt?: string | null;
+  botId?: string | null;
+  botName?: string | null;
+  botDeleted?: boolean;
+  botLocked?: boolean;
+  botAvatarVersion?: string;
+  botAvatarSeed?: string | null;
+  channelLabel?: string | null;
+  sessionCount?: number;
 }
 
 export interface ChatGroupLabels {
@@ -23,6 +33,8 @@ export interface ChatGroupLabels {
   archived: string;
   projects: string;
   fallbackTitle: string;
+  defaultBot: string;
+  deletedBots: string;
 }
 
 export interface ChatGroupingOptions {
@@ -34,6 +46,63 @@ export interface ChatGroupingOptions {
   showArchived: boolean;
   sort: SidebarSortMode;
   defaultWorkspacePath?: string | null;
+  bots?: readonly BotSummary[];
+}
+
+export interface SessionBotIdentity {
+  id: string;
+  name: string;
+  deleted: boolean;
+  locked: boolean;
+  channel?: string;
+  avatarVersion?: string;
+  avatarSeed?: string | null;
+  summary?: BotSummary;
+}
+
+export function buildBotLookup(
+  bots?: readonly BotSummary[],
+): ReadonlyMap<string, BotSummary> {
+  return new Map((bots ?? []).map((bot) => [bot.id, bot]));
+}
+
+export function shouldGroupSessionsByBot(
+  sessions: readonly ChatSummary[],
+  bots?: readonly BotSummary[],
+): boolean {
+  return bots !== undefined || sessions.some((session) => (
+    Boolean(session.botId)
+    || Boolean(session.botName)
+    || Boolean(session.botDeleted)
+    || Boolean(session.botLocked)
+    || Boolean(session.sourceChannel)
+  ));
+}
+
+export function resolveSessionBot(
+  session: ChatSummary,
+  botLookup: ReadonlyMap<string, BotSummary>,
+  defaultBotName = "Default Bot",
+): SessionBotIdentity {
+  const id = session.botId?.trim() || DEFAULT_BOT_ID;
+  const summary = botLookup.get(id);
+  const name = summary?.name.trim()
+    || session.botName?.trim()
+    || (id === DEFAULT_BOT_ID ? defaultBotName : id);
+  const channel = session.sourceChannel?.trim()
+    || summary?.channel_origin?.trim()
+    || summary?.bound_channels.find((value) => value.trim())?.trim()
+    || undefined;
+  return {
+    id,
+    name,
+    deleted: session.botDeleted === true || Boolean(summary?.deleted_at),
+    locked: session.botLocked === true,
+    channel,
+    avatarVersion: summary?.avatar.version,
+    avatarSeed: summary?.avatar.seed,
+    summary,
+  };
 }
 
 export function groupSessions(
@@ -41,6 +110,9 @@ export function groupSessions(
   labels: ChatGroupLabels,
   options: ChatGroupingOptions,
 ): SessionGroup[] {
+  if (shouldGroupSessionsByBot(sessions, options.bots)) {
+    return groupSessionsByBot(sessions, labels, options);
+  }
   if (sessions.some((session) => session.workspaceScope?.project_path)) {
     return groupSessionsByProject(sessions, labels, options);
   }
@@ -181,7 +253,10 @@ export function isCollapsedProject(
   group: SessionGroup,
   collapsedGroups: Record<string, boolean>,
 ): boolean {
-  return group.kind === "project" && Boolean(collapsedGroups[group.id]);
+  return (
+    (group.kind === "project" || group.kind === "bot")
+    && Boolean(collapsedGroups[group.id])
+  );
 }
 
 export function isFoldableChatsGroup(group: SessionGroup): boolean {
@@ -225,6 +300,154 @@ export function displayTitle(
     || session.title?.trim()
     || deriveTitle(session.preview, fallbackTitle)
   );
+}
+
+function groupSessionsByBot(
+  sessions: ChatSummary[],
+  labels: ChatGroupLabels,
+  options: ChatGroupingOptions,
+): SessionGroup[] {
+  const pinned = new Set(options.pinnedKeys);
+  const archived = new Set(options.archivedKeys);
+  const botLookup = buildBotLookup(options.bots);
+  const pinnedSessions: ChatSummary[] = [];
+  const archivedSessions: ChatSummary[] = [];
+  const deletedSessions: ChatSummary[] = [];
+  const buckets = new Map<string, {
+    id: string;
+    name: string;
+    deleted: boolean;
+    locked: boolean;
+    avatarVersion?: string;
+    avatarSeed?: string | null;
+    channels: Set<string>;
+    sessions: ChatSummary[];
+    updatedAt: string | null;
+  }>();
+
+  for (const session of sessions) {
+    const bot = resolveSessionBot(session, botLookup, labels.defaultBot);
+    if (archived.has(session.key)) {
+      if (options.showArchived) archivedSessions.push(session);
+      continue;
+    }
+    if (pinned.has(session.key)) {
+      pinnedSessions.push(session);
+      continue;
+    }
+    if (bot.deleted) {
+      deletedSessions.push(session);
+      continue;
+    }
+    const bucket = buckets.get(bot.id) ?? {
+      id: bot.id,
+      name: bot.name,
+      deleted: false,
+      locked: bot.locked,
+      avatarVersion: bot.avatarVersion,
+      avatarSeed: bot.avatarSeed,
+      channels: new Set<string>(),
+      sessions: [],
+      updatedAt: null,
+    };
+    if (bot.channel) bucket.channels.add(bot.channel);
+    bucket.locked ||= bot.locked;
+    bucket.sessions.push(session);
+    const candidate = session.updatedAt ?? session.createdAt ?? null;
+    if (isNewerDate(candidate, bucket.updatedAt)) {
+      bucket.updatedAt = candidate;
+    }
+    buckets.set(bot.id, bucket);
+  }
+
+  const groups: SessionGroup[] = Array.from(buckets.values()).map((bucket) => ({
+    id: `bot:${bucket.id}`,
+    label: bucket.name,
+    kind: "bot" as const,
+    botId: bucket.id,
+    botName: bucket.name,
+    botDeleted: false,
+    botLocked: bucket.locked,
+    botAvatarVersion: bucket.avatarVersion,
+    botAvatarSeed: bucket.avatarSeed,
+    channelLabel: Array.from(bucket.channels).join(" / ") || null,
+    updatedAt: bucket.updatedAt,
+    sessionCount: bucket.sessions.length,
+    sessions: sortSessions(
+      bucket.sessions,
+      options.sort,
+      options.titleOverrides,
+      options.sessionOrder,
+    ),
+  }));
+
+  groups.sort((a, b) => {
+    const defaultOrder = Number(a.botId !== DEFAULT_BOT_ID)
+      - Number(b.botId !== DEFAULT_BOT_ID);
+    if (defaultOrder !== 0) return defaultOrder;
+    const timeOrder = dateToTime(b.updatedAt) - dateToTime(a.updatedAt);
+    if (timeOrder !== 0) return timeOrder;
+    return a.label.localeCompare(b.label, "en", {
+      numeric: true,
+      sensitivity: "base",
+    });
+  });
+
+  if (pinnedSessions.length) {
+    groups.unshift({
+      id: "pinned",
+      label: labels.pinned,
+      sessions: sortSessions(
+        pinnedSessions,
+        options.sort,
+        options.titleOverrides,
+        options.sessionOrder,
+      ),
+    });
+  }
+  if (archivedSessions.length) {
+    groups.push({
+      id: "archived",
+      label: labels.archived,
+      sessions: sortSessions(
+        archivedSessions,
+        options.sort,
+        options.titleOverrides,
+        options.sessionOrder,
+      ),
+    });
+  }
+  if (deletedSessions.length) {
+    groups.push({
+      id: "bot:deleted",
+      label: labels.deletedBots,
+      kind: "bot",
+      botId: null,
+      botDeleted: true,
+      channelLabel: channelLabelForSessions(deletedSessions, botLookup, labels.defaultBot),
+      sessionCount: deletedSessions.length,
+      sessions: sortSessions(
+        deletedSessions,
+        options.sort,
+        options.titleOverrides,
+        options.sessionOrder,
+      ),
+    });
+  }
+  return groups;
+}
+
+function channelLabelForSessions(
+  sessions: readonly ChatSummary[],
+  botLookup: ReadonlyMap<string, BotSummary>,
+  defaultBotName: string,
+): string | null {
+  const channels = new Set<string>();
+  for (const session of sessions) {
+    const channel = resolveSessionBot(session, botLookup, defaultBotName).channel;
+    if (channel) channels.add(channel);
+  }
+  return Array.from(channels).join(" / ") || null;
 }
 
 function groupSessionsByProject(

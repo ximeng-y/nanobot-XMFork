@@ -131,6 +131,7 @@ type SettingsViewTestOptions = Partial<Pick<
   | "skillsLoading"
   | "showSidebar"
   | "mainNavigationExpanded"
+  | "bots"
   | "onBackToChat"
   | "onSettingsChange"
   | "onStartAutomationChat"
@@ -158,6 +159,7 @@ export function renderSettingsView(options: SettingsViewTestOptions = {}) {
         skillsLoading={options.skillsLoading}
         showSidebar={options.showSidebar}
         mainNavigationExpanded={options.mainNavigationExpanded}
+        bots={options.bots}
         onChangeTheme={options.onChangeTheme ?? (() => {})}
         onBackToChat={options.onBackToChat ?? (() => {})}
         onModelNameChange={() => {}}

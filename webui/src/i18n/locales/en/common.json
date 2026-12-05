@@ -443,6 +443,7 @@
     "collapse": "Collapse sidebar",
     "newChat": "New topic",
     "searchAria": "Search",
+    "bots": "Bots",
     "searchPlaceholder": "Search loaded content",
     "searchResults": "Results",
     "noSearchResults": "No matching topics.",
@@ -1655,7 +1656,14 @@
       "install": "Install",
       "installChannel": "Install {{name}}",
       "noInstallNeeded": "No installation needed",
-      "installNeeded": "Requires dependencies"
+      "installNeeded": "Requires dependencies",
+      "botBinding": {
+        "title": "Chat bot",
+        "auto": "Create a dedicated bot when enabled",
+        "unbound": "No bot is bound yet. Enabling this channel creates and binds a dedicated bot.",
+        "bound": "New messages use this bot's persona, model, and memory.",
+        "saveError": "Could not save the bot binding: {{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "Enabled",
@@ -2065,6 +2073,13 @@
     "messageEditCancel": "Cancel",
     "messageEditSave": "Save changes",
     "messageOperationFailed": "Could not update this message. Try again or refresh the conversation.",
+    "readOnly": {
+      "title": "Read-only history",
+      "external": "This conversation comes from the {{channel}} channel. You can view its history here; replies continue in the original channel.",
+      "deletedBot": "This Bot has been deleted. Its history remains available, but new messages and conversation changes are disabled.",
+      "generic": "This conversation is read-only. New messages and conversation changes are disabled.",
+      "channelFallback": "external"
+    },
     "subagents": {
       "stopFailed": "Could not stop this task.",
       "stopTask": "Stop {{label}}",
@@ -2437,7 +2452,18 @@
         "fullShort": "Full",
         "defaultDescription": "Read files, edit files, and run commands only inside the working directory.",
         "fullDescription": "Allow file access and commands outside the working directory."
+      },
+      "bot": {
+        "selectorAria": "Choose Bot. Current: {{name}}",
+        "currentAria": "Current Bot: {{name}}",
+        "menuAria": "Bot selection",
+        "locked": "The Bot is locked after this chat starts. Start a new chat to use another Bot.",
+        "new": "New Bot",
+        "empty": "Choose a Bot"
       }
+    },
+    "botWelcome": {
+      "model": "Model: {{model}}"
     },
     "scrollToBottom": "Scroll to bottom",
     "loadEarlier": "Load earlier messages",
@@ -2807,6 +2833,7 @@
     "layout": "Layout",
     "addPane": "Add pane",
     "paneLimit": "Maximum {{count}} panes",
+    "readOnlyPane": "Read-only history cannot add conversation panes",
     "deleteConversations": "Delete all chats",
     "movePane": "Move {{title}} pane",
     "movePaneHint": "Drag to move, or use the arrow keys.",
@@ -2916,6 +2943,11 @@
     "title": "Memory",
     "description": "Browse the current agent's resident memory and wiki, or import Markdown for Dream to organize.",
     "scope": "Current agent workspace",
+    "scopeSelect": {
+      "label": "Memory scope",
+      "global": "Global memory",
+      "bot": "{{name}} memory"
+    },
     "refresh": "Refresh",
     "refreshing": "Refreshing…",
     "tabs": {

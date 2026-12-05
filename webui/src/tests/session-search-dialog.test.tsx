@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SessionSearchDialog } from "@/components/SessionSearchDialog";
 import { useAppViewport } from "@/hooks/useAppViewport";
+import type { BotSummary } from "@/lib/bots-types";
 import { ThreadMessageCache } from "@/lib/thread-message-cache";
 import { ThreadTranscript } from "@/lib/thread-transcript";
 import type { ChatSummary, UIMessage } from "@/lib/types";
@@ -36,6 +37,54 @@ describe("SessionSearchDialog", () => {
     cleanup();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("searches bot names and channels alongside titles and handles, with bot labels in results", () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const onSelect = vi.fn();
+    const onOpenChange = vi.fn();
+    const bot: BotSummary = {
+      id: "research", name: "Research Bot", kind: "channel", channel_origin: "telegram",
+      avatar: { type: "svg", file: "", seed: "research", version: "1" },
+      default_model_preset: null, default_model_missing: false, access_mode: "restricted",
+      memory: { use_global: true, contribute_global: false, enable_local: true },
+      persona_summary: "", bound_channels: ["discord"], has_local_memory: false,
+      created_at: "", updated_at: "", deleted_at: null,
+    };
+    render(<SessionSearchDialog open sessions={[
+      { ...session(1), botId: "research", botName: "Previous name", sourceChannel: "slack", readOnly: true,
+        handle: { id: "handle_00000000000000000000000000000001", name: "sage" } },
+      session(2),
+      { ...session(3), botId: "old", botName: "Old Bot", botDeleted: true, sourceChannel: "matrix" },
+    ]} bots={[bot]} titleOverrides={{ "websocket:chat-1": "Renamed topic" }}
+      activeKey={null} loading={false} onOpenChange={onOpenChange} onSelect={onSelect} />);
+    const input = screen.getByRole("textbox", { name: "Search" });
+
+    for (const query of ["research bot", "slack", "telegram", "discord", "RESEARCH slack", "Renamed topic", "@SAGE"]) {
+      fireEvent.change(input, { target: { value: query } });
+      const results = screen.getAllByRole("button");
+      expect(results).toHaveLength(1);
+      expect(within(results[0]).getByText("Renamed topic")).toBeInTheDocument();
+      const label = results[0].querySelector<HTMLElement>("[data-session-search-bot]")!;
+      expect(within(label).getByText("Research Bot")).toBeInTheDocument();
+      expect(within(label).getByRole("img", { name: "Research Bot" })).toBeInTheDocument();
+      expect(within(label).getByText("slack")).toBeInTheDocument();
+      expect(label).toHaveTextContent("Preview 1");
+    }
+    for (const query of ["Old Bot", "matrix"]) {
+      fireEvent.change(input, { target: { value: query } });
+      expect(screen.getAllByRole("button")).toHaveLength(1);
+      expect(screen.getByText("Old Bot (Deleted)")).toBeInTheDocument();
+    }
+    fireEvent.change(input, { target: { value: "Default Bot" } });
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    expect(screen.getByText("Chat 2")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "@sage" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSelect).toHaveBeenCalledWith("websocket:chat-1");
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("shares keyboard rotation and dismissal with the body portal without losing a draft", () => {

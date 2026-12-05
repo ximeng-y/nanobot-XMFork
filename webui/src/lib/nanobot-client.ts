@@ -22,8 +22,15 @@ import type {
 import { createHostWebSocket } from "./runtime";
 import { ClientRunLedger } from "./client-run-ledger";
 import type { CanonicalRunSnapshot, RunEffect, RunObservation, RunState } from "./client-run-ledger";
+import {
+  readBotSessionFields,
+  type BotAccessMode,
+  type BotSelection,
+  type BotSessionFields,
+} from "./bot-session";
 
 export type { CanonicalRunSnapshot, RunState } from "./client-run-ledger";
+export type { BotAccessMode, BotSelection, BotSessionFields } from "./bot-session";
 
 /** WebSocket readyState constants, referenced by value to stay portable
  * across runtimes that don't expose a global ``WebSocket`` (tests, SSR). */
@@ -101,9 +108,12 @@ type SessionUpdateHandler = (
   chatId: string,
   scope?: SessionUpdateScope,
   workspaceScope?: WorkspaceScopePayload,
+  botSession?: BotSessionFields,
 ) => void;
+type ExternalSessionUpdateHandler = (sessionKey: string) => void;
 type SidebarStateUpdateHandler = (state: SidebarStatePayload) => void;
 type PairingChangeHandler = () => void;
+type BotsUpdatedHandler = () => void;
 type RunStatusHandler = (chatId: string, state: RunState) => void;
 
 /** Structured errors surfaced to the UI.
@@ -160,7 +170,16 @@ class WebUIMutationError extends Error {
   }
 }
 
-type ChatRequestFrame = Extract<Outbound, { type: "new_chat" | "new_temporary_chat" | "fork_chat" }>;
+type ChatRequestFrame = Extract<Outbound, { type: "new_chat" | "new_temporary_chat" | "fork_chat" }> & {
+  bot_id?: string;
+  access_mode?: BotAccessMode;
+};
+type ClientOutbound = Outbound | {
+  type: "set_bot";
+  chat_id: string;
+  bot_id: string;
+  access_mode?: BotAccessMode;
+};
 
 interface PendingChatRequest extends PendingRequest<string> {
   frame: ChatRequestFrame & { request_id: string };
@@ -251,12 +270,14 @@ export class NanobotClient {
   private statusHandlers = new Set<StatusHandler>();
   private runtimeModelHandlers = new Set<RuntimeModelHandler>();
   private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
+  private externalSessionUpdateHandlers = new Set<ExternalSessionUpdateHandler>();
   private sidebarStateUpdateHandlers = new Set<SidebarStateUpdateHandler>();
   private runStatusHandlers = new Set<RunStatusHandler>();
   private runCompletionHandlers = new Set<RunCompletionHandler>();
   private errorHandlers = new Set<ErrorHandler>();
   private taskNoticeHandlers = new Set<(notice: TaskNotice) => void>();
   private pairingChangeHandlers = new Set<PairingChangeHandler>();
+  private botsUpdatedHandlers = new Set<BotsUpdatedHandler>();
   private readyHandlers = new Set<() => void>();
   private chatHandlers = new Map<string, Set<EventHandler>>();
   private transcriptHandlers = new Map<string, { handler: EventHandler }>();
@@ -265,6 +286,8 @@ export class NanobotClient {
   private static readonly PENDING_INBOUND_MAX = 2000;
   private static readonly PENDING_TEMP_INBOUND_MAX = 20_000;
   private knownChats = new Set<string>();
+  /** Chats whose live handlers remain valid but must not be auto-attached after reconnect. */
+  private autoAttachSuppressedChats = new Set<string>();
   /** Temporary chats are connection-owned and intentionally not reattached. */
   private temporaryChatIds = new Set<string>();
   private readonly runs = new ClientRunLedger();
@@ -275,7 +298,7 @@ export class NanobotClient {
   private pendingTranscriptions = new Map<string, PendingRequest<string>>();
   private pendingSystemCommands = new Map<string, PendingRequest<void>>();
   private pendingWebUIRequests = new Map<string, PendingWebUIRequest>();
-  private sendQueue: Outbound[] = [];
+  private sendQueue: ClientOutbound[] = [];
   private reconnectAttempts = 0;
   private reconnectController: AbortController | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -342,9 +365,21 @@ export class NanobotClient {
     };
   }
 
+  onExternalSessionUpdate(handler: ExternalSessionUpdateHandler): Unsubscribe {
+    this.externalSessionUpdateHandlers.add(handler);
+    return () => {
+      this.externalSessionUpdateHandlers.delete(handler);
+    };
+  }
+
   onPairingChange(handler: PairingChangeHandler): Unsubscribe {
     this.pairingChangeHandlers.add(handler);
     return () => { this.pairingChangeHandlers.delete(handler); };
+  }
+
+  onBotsUpdated(handler: BotsUpdatedHandler): Unsubscribe {
+    this.botsUpdatedHandlers.add(handler);
+    return () => { this.botsUpdatedHandlers.delete(handler); };
   }
 
   onReady(handler: () => void): Unsubscribe {
@@ -610,16 +645,44 @@ export class NanobotClient {
   }
 
   /** Ask the server to provision a new chat_id; resolves with the assigned id. */
-  newChat(timeoutMs: number = 5_000, workspaceScope?: WorkspaceScopePayload | null): Promise<string> {
+  newChat(
+    timeoutMs: number = 5_000,
+    workspaceScope?: WorkspaceScopePayload | null,
+    bot?: BotSelection,
+  ): Promise<string> {
     return this.requestChat({
       type: "new_chat",
-      ...(workspaceScope ? { workspace_scope: workspaceScope } : {}),
+      ...(bot
+        ? this.botWireFields(bot)
+        : workspaceScope
+          ? { workspace_scope: workspaceScope }
+          : {}),
     }, timeoutMs, "newChat");
   }
 
   /** Ask the WebUI gateway to create a connection-owned non-persistent chat. */
-  newTemporaryChat(timeoutMs: number = 5_000): Promise<string> {
-    return this.requestChat({ type: "new_temporary_chat" }, timeoutMs, "newTemporaryChat");
+  newTemporaryChat(timeoutMs: number = 5_000, bot?: BotSelection): Promise<string> {
+    return this.requestChat({
+      type: "new_temporary_chat",
+      ...(bot ? this.botWireFields(bot) : {}),
+    }, timeoutMs, "newTemporaryChat");
+  }
+
+  setBot(chatId: string, botId: string, accessMode?: BotAccessMode): void {
+    if (!this.temporaryChatIds.has(chatId)) this.rememberChat(chatId);
+    this.queueSend({
+      type: "set_bot",
+      chat_id: chatId,
+      bot_id: botId,
+      ...(accessMode ? { access_mode: accessMode } : {}),
+    });
+  }
+
+  private botWireFields(bot: BotSelection): { bot_id: string; access_mode?: BotAccessMode } {
+    return {
+      bot_id: bot.botId,
+      ...(bot.accessMode ? { access_mode: bot.accessMode } : {}),
+    };
   }
 
   private requestChat(frame: ChatRequestFrame, timeoutMs: number, name: string): Promise<string> {
@@ -860,10 +923,17 @@ export class NanobotClient {
 
   attach(chatId: string): void {
     if (this.temporaryChatIds.has(chatId)) return;
-    this.knownChats.add(chatId);
+    this.rememberChat(chatId);
     if (this.socket?.readyState === WS_OPEN) {
       this.queueSend({ type: "attach", chat_id: chatId });
     }
+  }
+
+  /** Stop automatic reattaches for one chat without discarding its live subscriptions. */
+  cancelAutoAttach(chatId: string): void {
+    if (this.temporaryChatIds.has(chatId)) return;
+    this.autoAttachSuppressedChats.add(chatId);
+    this.knownChats.delete(chatId);
   }
 
   async uploadBackground(file: File): Promise<void> {
@@ -953,7 +1023,7 @@ export class NanobotClient {
   ): boolean {
     if (options?.userShell && this.socket?.readyState !== WS_OPEN) return false;
     const temporary = this.temporaryChatIds.has(chatId);
-    if (!temporary) this.knownChats.add(chatId);
+    if (!temporary) this.rememberChat(chatId);
     const frame: Outbound = {
       type: "message",
       chat_id: chatId,
@@ -1014,7 +1084,7 @@ export class NanobotClient {
 
   setWorkspaceScope(chatId: string, workspaceScope: WorkspaceScopePayload): void {
     if (this.temporaryChatIds.has(chatId)) return;
-    this.knownChats.add(chatId);
+    this.rememberChat(chatId);
     this.queueSend({
       type: "set_workspace_scope",
       chat_id: chatId,
@@ -1065,6 +1135,16 @@ export class NanobotClient {
 
     if (wsInboundDebugEnabled()) {
       console.log("[nanobot ws inbound]", summarizeInboundWsPayload(parsed));
+    }
+
+    const rawEvent = parsed as unknown as Record<string, unknown>;
+    if (
+      parsed.event === "session_updated"
+      && typeof rawEvent.session_key === "string"
+      && rawEvent.chat_id === undefined
+    ) {
+      this.emitExternalSessionUpdate(rawEvent.session_key);
+      return;
     }
 
     if (parsed.event === "webui_response") {
@@ -1163,7 +1243,9 @@ export class NanobotClient {
     if (parsed.event === "ready") {
       this.upload = uploadCapability(parsed.upload);
       this.readyChatId = parsed.chat_id;
-      this.knownChats.add(parsed.chat_id);
+      if (!this.autoAttachSuppressedChats.has(parsed.chat_id)) {
+        this.knownChats.add(parsed.chat_id);
+      }
       for (const handler of this.readyHandlers) {
         try { handler(); } catch { /* One listener must not block another ready consumer. */ }
       }
@@ -1172,7 +1254,9 @@ export class NanobotClient {
 
     if (parsed.event === "attached") {
       const pending = this.pendingChatRequest;
-      const known = this.knownChats.has(parsed.chat_id) || this.temporaryChatIds.has(parsed.chat_id);
+      const suppressed = this.autoAttachSuppressedChats.has(parsed.chat_id);
+      const known = !suppressed
+        && (this.knownChats.has(parsed.chat_id) || this.temporaryChatIds.has(parsed.chat_id));
       const matches = pending?.phase === "sent" && parsed.request_id === pending.frame.request_id;
       if (matches) {
         clearTimeout(pending.timer);
@@ -1186,8 +1270,8 @@ export class NanobotClient {
       }
       if (parsed.temporary === true) {
         this.temporaryChatIds.add(parsed.chat_id);
-      } else {
-        this.knownChats.add(parsed.chat_id);
+      } else if (matches || !suppressed) {
+        this.rememberChat(parsed.chat_id);
       }
       const live = parsed.live_turn_ids;
       if (Array.isArray(live) && live.every((id) => typeof id === "string" && id.length > 0)) {
@@ -1220,7 +1304,17 @@ export class NanobotClient {
     }
 
     if (parsed.event === "session_updated") {
-      this.emitSessionUpdate(parsed.chat_id, parsed.scope, parsed.workspace_scope);
+      this.emitSessionUpdate(
+        parsed.chat_id,
+        parsed.scope,
+        parsed.workspace_scope,
+        readBotSessionFields(parsed),
+      );
+      return;
+    }
+
+    if ((parsed.event as string) === "bots_updated") {
+      this.emitBotsUpdated();
       return;
     }
 
@@ -1262,15 +1356,36 @@ export class NanobotClient {
     chatId: string,
     scope?: SessionUpdateScope,
     workspaceScope?: WorkspaceScopePayload,
+    botSession?: BotSessionFields,
   ): void {
     for (const handler of this.sessionUpdateHandlers) {
-      handler(chatId, scope, workspaceScope);
+      if (botSession) {
+        handler(chatId, scope, workspaceScope, botSession);
+      } else {
+        handler(chatId, scope, workspaceScope);
+      }
+    }
+  }
+
+  private emitExternalSessionUpdate(sessionKey: string): void {
+    for (const handler of this.externalSessionUpdateHandlers) {
+      handler(sessionKey);
     }
   }
 
   private emitSidebarStateUpdate(state: SidebarStatePayload): void {
     for (const handler of this.sidebarStateUpdateHandlers) {
       handler(state);
+    }
+  }
+
+  private emitBotsUpdated(): void {
+    for (const handler of this.botsUpdatedHandlers) {
+      try {
+        handler();
+      } catch {
+        // One listener must not block another Bot catalog refresh.
+      }
     }
   }
 
@@ -1445,7 +1560,7 @@ export class NanobotClient {
     }, delay);
   }
 
-  private queueSend(frame: Outbound): void {
+  private queueSend(frame: ClientOutbound): void {
     if (this.socket?.readyState === WS_OPEN) {
       this.rawSend(frame);
     } else {
@@ -1457,6 +1572,11 @@ export class NanobotClient {
     for (const chatId of [...this.temporaryChatIds]) {
       this.forgetTemporaryChat(chatId);
     }
+  }
+
+  private rememberChat(chatId: string): void {
+    this.autoAttachSuppressedChats.delete(chatId);
+    this.knownChats.add(chatId);
   }
 
   private forgetTemporaryChat(chatId: string): void {
@@ -1474,12 +1594,12 @@ export class NanobotClient {
     this.applyRunEffects(effects);
   }
 
-  private frameFitsTransport(frame: Outbound): boolean {
+  private frameFitsTransport(frame: ClientOutbound): boolean {
     if (this.maxFrameBytes === undefined) return true;
     return new TextEncoder().encode(JSON.stringify(frame)).byteLength <= this.maxFrameBytes;
   }
 
-  private rawSend(frame: Outbound): boolean {
+  private rawSend(frame: ClientOutbound): boolean {
     if (!this.socket) return false;
     try {
       this.socket.send(JSON.stringify(frame));

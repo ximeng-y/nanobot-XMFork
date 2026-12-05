@@ -443,6 +443,7 @@
     "collapse": "Recolher barra lateral",
     "newChat": "Novo tópico",
     "searchAria": "Buscar",
+    "bots": "Bots",
     "searchPlaceholder": "Buscar no conteúdo carregado",
     "searchResults": "Resultados",
     "noSearchResults": "Nenhum tópico encontrado.",
@@ -1475,7 +1476,14 @@
       "install": "Instalar",
       "installChannel": "Instalar {{name}}",
       "noInstallNeeded": "Não requer instalação",
-      "installNeeded": "Requer dependências"
+      "installNeeded": "Requer dependências",
+      "botBinding": {
+        "title": "Bot do chat",
+        "auto": "Criar um bot dedicado ao ativar",
+        "unbound": "Nenhum bot está vinculado. Ao ativar este canal, um bot dedicado será criado e vinculado.",
+        "bound": "As novas mensagens usam a persona, o modelo e a memória deste bot.",
+        "saveError": "Não foi possível salvar o bot vinculado: {{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "Habilitado",
@@ -1885,6 +1893,13 @@
     "messageEditCancel": "Cancelar",
     "messageEditSave": "Salvar alterações",
     "messageOperationFailed": "Não foi possível atualizar a mensagem. Tente de novo ou recarregue a conversa.",
+    "readOnly": {
+      "title": "Histórico somente leitura",
+      "external": "Esta conversa vem do canal {{channel}}. Você pode ver o histórico aqui; as respostas continuam no canal original.",
+      "deletedBot": "Este Bot foi excluído. O histórico continua disponível, mas o envio de mensagens e as alterações na conversa estão desativados.",
+      "generic": "Esta conversa é somente leitura. O envio de mensagens e as alterações na conversa estão desativados.",
+      "channelFallback": "externo"
+    },
     "subagents": {
       "stopFailed": "Não foi possível interromper esta tarefa.",
       "stopTask": "Interromper {{label}}",
@@ -2257,7 +2272,18 @@
         "fullShort": "Total",
         "defaultDescription": "Leia e edite arquivos e execute comandos apenas no diretório de trabalho.",
         "fullDescription": "Permita acesso a arquivos e comandos fora do diretório de trabalho."
+      },
+      "bot": {
+        "selectorAria": "Escolher Bot. Atual: {{name}}",
+        "currentAria": "Bot atual: {{name}}",
+        "menuAria": "Seleção de Bot",
+        "locked": "O Bot é bloqueado quando a conversa começa. Inicie uma nova conversa para usar outro Bot.",
+        "new": "Novo Bot",
+        "empty": "Escolher um Bot"
       }
+    },
+    "botWelcome": {
+      "model": "Modelo: {{model}}"
     },
     "scrollToBottom": "Rolar para o final",
     "loadEarlier": "Carregar mensagens anteriores",
@@ -2627,6 +2653,7 @@
     "layout": "Layout",
     "addPane": "Adicionar painel",
     "paneLimit": "Máximo de {{count}} painéis",
+    "readOnlyPane": "O histórico somente leitura não permite adicionar painéis",
     "deleteConversations": "Excluir todas as conversas",
     "movePane": "Mover painel {{title}}",
     "movePaneHint": "Arraste para mover. As setas também funcionam",
@@ -2736,6 +2763,11 @@
     "title": "Memória",
     "description": "Veja a memória permanente e o wiki do agente atual, ou importe arquivos Markdown para o Dream organizar.",
     "scope": "Espaço de trabalho do agente atual",
+    "scopeSelect": {
+      "label": "Escopo da memória",
+      "global": "Memória global",
+      "bot": "Memória de {{name}}"
+    },
     "refresh": "Atualizar",
     "refreshing": "Atualizando…",
     "tabs": {

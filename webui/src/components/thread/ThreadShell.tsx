@@ -24,6 +24,8 @@ import { SessionInfoPopover } from "@/components/thread/SessionInfoPopover";
 import type { ComposerDraft, ComposerDraftStore } from "@/lib/composer-draft";
 import { ThreadComposer } from "@/components/thread/ThreadComposer";
 import { ThreadWelcomeMark } from "@/components/thread/ThreadWelcomeMark";
+import { BotWelcomeCard } from "@/components/bots/BotSelector";
+import { botT } from "@/components/bots/i18n";
 import {
   ComposerUsagePopover,
   type ComposerContextUsage,
@@ -54,8 +56,6 @@ import {
   fetchInstalledCliApps,
   fetchMcpPresets,
   fetchSettings,
-  fetchWorkspaces,
-  fetchWorkspaceDirectories,
   listSlashCommands,
 } from "@/lib/api";
 import {
@@ -84,8 +84,9 @@ import type {
   UIMessage,
   WorkspaceScopePayload,
   WorkspacesPayload,
-  ProjectDirectory,
 } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
+import type { BotAccessMode, BotSelection, BotSessionFields } from "@/lib/bot-session";
 import { projectThreadEvents } from "@/lib/thread-event-projection";
 import { projectWebuiThreadMessages } from "@/lib/thread-display-projection";
 import { ThreadMessageCache } from "@/lib/thread-message-cache";
@@ -218,6 +219,7 @@ type FilePreviewAvailabilityCacheEntry = {
 };
 
 const EMPTY_TITLE_OVERRIDES: Record<string, string> = {};
+const EMPTY_DELETED_BOT_IDS: ReadonlySet<string> = new Set();
 
 interface ThreadShellProps {
   session: ChatSummary | null;
@@ -236,6 +238,7 @@ interface ThreadShellProps {
     workspaceScope?: WorkspaceScopePayload | null,
     initialMessage?: string,
     modelPreset?: string | null,
+    bot?: BotSelection,
   ) => Promise<string | null>;
   pendingFirstMessage?: PendingFirstMessage & { id: string; chatId: string } | null;
   onPendingFirstMessageConsumed?: (id: string) => void;
@@ -266,6 +269,12 @@ interface ThreadShellProps {
   workspaceScopeDisabled?: boolean;
   workspaceError?: string | null;
   onWorkspaceScopeChange?: (scope: WorkspaceScopePayload) => void;
+  bots?: readonly BotSummary[];
+  defaultBotId?: string;
+  createdBot?: BotSummary | null;
+  onCreateBot?: () => void;
+  draftBot?: BotSelection | null;
+  deletedBotIds?: ReadonlySet<string>;
   settingsSnapshot?: SettingsPayload | null;
   settingsLoading?: boolean;
   onOpenModelSettings?: () => void;
@@ -402,11 +411,14 @@ export function ThreadShell({
   composerInputAriaLabel,
   emptyComposerVariant = "hero",
   workspaceScope = null,
-  workspaceDefaultScope = null,
-  workspaceControls = null,
   workspaceScopeDisabled = false,
-  workspaceError = null,
   onWorkspaceScopeChange,
+  bots = [],
+  defaultBotId = "default",
+  createdBot = null,
+  onCreateBot,
+  draftBot = null,
+  deletedBotIds = EMPTY_DELETED_BOT_IDS,
   settingsSnapshot = null,
   settingsLoading = false,
   onOpenModelSettings,
@@ -414,7 +426,7 @@ export function ThreadShell({
   onOpenSandboxSettings,
   skills = [],
 }: ThreadShellProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const showToast = useToast();
   const chatId = session?.chatId ?? null;
   const historyKey = temporary ? null : session?.key ?? null;
@@ -439,6 +451,59 @@ export function ThreadShell({
       ? current : { key: historyKey, turnIds, hasMessages: messages.length > 0 });
   }, [historyKey]);
   const previewSessionKey = session?.key ?? null;
+  const hasSession = session !== null;
+  const botSession = session as (ChatSummary & BotSessionFields) | null;
+  const sessionBotId = typeof botSession?.botId === "string" && botSession.botId.trim()
+    ? botSession.botId.trim()
+    : null;
+  const botLocked = botSession
+    ? (botSession.botLocked ?? botSession.projectLocked ?? true)
+    : false;
+  const sourceChannel = botSession?.sourceChannel?.trim() || null;
+  const deletedBotSession = botSession?.botDeleted === true
+    || (botLocked && sessionBotId !== null && deletedBotIds.has(sessionBotId));
+  const externalReadOnlySession = botSession?.readOnly === true
+    && sourceChannel !== null
+    && sourceChannel !== "websocket";
+  const readOnly = botSession?.readOnly === true || deletedBotSession;
+  const readOnlyReason = deletedBotSession
+    ? "deletedBot"
+    : externalReadOnlySession
+      ? "external"
+      : readOnly
+        ? "generic"
+        : null;
+  const [botOverride, setBotOverride] = useState<{
+    botId: string;
+    accessMode?: BotAccessMode;
+  } | null>(null);
+  const selectedBotId = botOverride?.botId
+    ?? (!session ? draftBot?.botId : null)
+    ?? sessionBotId
+    ?? defaultBotId;
+  const selectedBot = bots.find((bot) => bot.id === selectedBotId)
+    ?? (createdBot?.id === selectedBotId ? createdBot : null);
+  const selectedBotUnavailable = !botLocked
+    && selectedBotId !== defaultBotId
+    && (!selectedBot || Boolean(selectedBot.deleted_at) || deletedBotIds.has(selectedBotId));
+  const selectedBotAccessMode = botOverride?.accessMode
+    ?? (session ? workspaceScope?.access_mode : draftBot?.accessMode ?? selectedBot?.access_mode)
+    ?? "restricted";
+  useEffect(() => {
+    setBotOverride(null);
+  }, [session?.key]);
+  useEffect(() => {
+    if (hasSession) return;
+    setBotOverride(draftBot
+      ? { botId: draftBot.botId, accessMode: draftBot.accessMode }
+      : null);
+  }, [draftBot?.accessMode, draftBot?.botId, hasSession]);
+  useEffect(() => {
+    if (!botLocked || !sessionBotId) return;
+    setBotOverride((current) => (
+      current && current.botId !== sessionBotId ? null : current
+    ));
+  }, [botLocked, sessionBotId]);
   const mentionSessions = useMemo(
     () => sessions.filter((candidate) => candidate.key !== historyKey).map((candidate) => {
       const renamedTitle = titleOverrides[candidate.key]?.trim();
@@ -449,6 +514,41 @@ export function ThreadShell({
   const { client, getToken, ingressLimits, modelName, token, webuiCapabilities } = useClient();
   const [online, setOnline] = useState(client.status === "open");
   useEffect(() => client.onStatus((status) => setOnline(status === "open")), [client]);
+  useEffect(() => {
+    if (!readOnly) return;
+    setMessageEditor(null);
+    if (chatId) client.cancelAutoAttach(chatId);
+  }, [chatId, client, readOnly]);
+  const selectBot = useCallback((bot: BotSummary) => {
+    const accessMode = bot.access_mode;
+    setBotOverride({ botId: bot.id, accessMode });
+    if (session && chatId && !botLocked) {
+      client.setBot(chatId, bot.id, accessMode);
+    }
+  }, [botLocked, chatId, client, session]);
+  useEffect(() => {
+    if (!createdBot) return;
+    if (!botLocked) selectBot(createdBot);
+  }, [botLocked, createdBot, selectBot]);
+  const botAccessScope = useMemo<WorkspaceScopePayload | null>(() => {
+    if (session && (botLocked || !botOverride)) return workspaceScope;
+    if (!selectedBot) return workspaceScope;
+    return {
+      ...(workspaceScope ?? { project_path: "" }),
+      access_mode: selectedBotAccessMode,
+      restrict_to_workspace: selectedBotAccessMode === "restricted",
+    };
+  }, [botLocked, botOverride, selectedBot, selectedBotAccessMode, session, workspaceScope]);
+  const changeWorkspaceAccess = useCallback((scope: WorkspaceScopePayload) => {
+    if (!selectedBot) {
+      onWorkspaceScopeChange?.(scope);
+      return;
+    }
+    if (!botLocked) setBotOverride({ botId: selectedBot.id, accessMode: scope.access_mode });
+    if (session && chatId) {
+      client.setBot(chatId, selectedBot.id, scope.access_mode);
+    }
+  }, [botLocked, chatId, client, onWorkspaceScopeChange, selectedBot, session]);
   const cancelGoal = useCallback(async () => {
     if (!chatId || client.status !== "open") throw new Error(t("thread.composer.cancelGoalOffline"));
     await client.sendSystemCommand(chatId, "/cancel_goal").catch(() => {
@@ -459,23 +559,6 @@ export function ThreadShell({
       throw new Error(t("thread.composer.cancelGoalFailed"));
     }
   }, [chatId, client, t]);
-  const favoriteWorkspaceProject = useCallback(
-    async (path: string, pinned: boolean) => {
-      const response = await client.requestMutation<{ favorite_projects: ProjectDirectory[] }>("workspace.favorite", { path, pinned });
-      return response.favorite_projects;
-    },
-    [client],
-  );
-  const resolveWorkspaceProject = useCallback(
-    (path: string) => client.requestMutation<ProjectDirectory>("workspace.resolve_project", { path }),
-    [client],
-  );
-  const loadWorkspaceProjects = useCallback(() => fetchWorkspaces(getToken()), [getToken]);
-  const browseWorkspaceDirectories = useCallback(
-    (path: string, query: string, showHidden: boolean, allowPartial = false) =>
-      fetchWorkspaceDirectories(getToken(), path, query, showHidden, allowPartial),
-    [getToken],
-  );
   const [booting, setBooting] = useState(false);
   const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([]);
   const [mentionCatalogRequestCount, setMentionCatalogRequestCount] = useState(0);
@@ -564,7 +647,6 @@ export function ThreadShell({
   const { width: filePreviewWidth, panelRef: previewPanelRef, startResize: handleFilePreviewResizeStart, cancelResize: cancelPreviewResize } = useFilePreviewResize(
     shellRef, previewOpen, previewState.width, setFilePreviewWidth,
   );
-  const [conversationElement, setConversationElement] = useState<HTMLDivElement | null>(null);
   const [composerSurface, setComposerSurface] = useState<HTMLDivElement | null>(null);
   const alignSidebar = useCallback(() => {
     if (!sidebarOpen || !inlineComposer || !contextSidebarHost || !composerSurface) return;
@@ -583,9 +665,16 @@ export function ThreadShell({
     return () => observer.disconnect();
   }, [alignSidebar, contextSidebarHost, sidebarOpen, inlineComposer, composerDestination, composerMount, composerSurface]);
   const filePreviewCloseTimerRef = useRef<number | null>(null);
-  const pendingFirstRef = useRef<(PendingFirstMessage & { draft?: ComposerDraft; draftKey: string }) | null>(null);
+  const pendingFirstRef = useRef<(PendingFirstMessage & {
+    draft?: ComposerDraft;
+    draftKey: string;
+    configuringModel?: boolean;
+  }) | null>(null);
   const [restoredFirstDraft, setRestoredFirstDraft] = useState<{ chatId: string; revision: number; error: string } | null>(null);
-  const [pendingFirstTargetChatId, setPendingFirstTargetChatId] = useState<string | null>(null);
+  const [pendingFirstTarget, setPendingFirstTarget] = useState<{
+    chatId: string;
+    modelPreset: string | null;
+  } | null>(null);
   const consumedPendingFirstMessageIdRef = useRef<string | null>(null);
   const viewportRef = useRef<ThreadViewportHandle | null>(null);
   const activeViewportTurnByChatIdRef = useRef<Map<string, string>>(new Map());
@@ -643,7 +732,7 @@ export function ThreadShell({
     dismissStreamError,
   } = useNanobotStream(
     chatId, undefined, false, handleTurnEnd, undefined, undefined,
-    { key: historyKey, cache: messageCacheRef.current, temporary },
+    { key: historyKey, cache: messageCacheRef.current, temporary, readOnly },
   );
   const displayMessages = useMemo(() => projectWebuiThreadMessages(messages), [messages]);
   const authoritySessionMemory = session?.sessionMemory ?? attachedSessionMemory ?? DEFAULT_SESSION_MEMORY_STATE;
@@ -853,9 +942,10 @@ export function ThreadShell({
 
   const showHeroComposer = displayMessages.length === 0 && !initialHistoryLoading;
   const composerVariant = showHeroComposer ? emptyComposerVariant : "thread";
-  // Only unpersisted drafts can choose a project; history pages do not own this state.
-  const projectLocked = !!session && session.projectLocked !== false;
   const sessionModelPreset = session?.modelPreset?.trim() || null;
+  const botModelPreset = selectedBot && !selectedBot.default_model_missing
+    ? selectedBot.default_model_preset?.trim() || null
+    : null;
   const [localModelPreset, setLocalModelPreset] = useState<string | null>(null);
   useEffect(() => {
     setLocalModelPreset(null);
@@ -870,6 +960,9 @@ export function ThreadShell({
       : null)
     || (sessionModelPreset && (!settings || configuredPresetNames.has(sessionModelPreset))
       ? sessionModelPreset
+      : null)
+    || (botModelPreset && (!settings || configuredPresetNames.has(botModelPreset))
+      ? botModelPreset
       : null)
     || settings?.agent.model_preset
     || "default"
@@ -894,7 +987,7 @@ export function ThreadShell({
   }, [dismissStreamError, imageRequestError, inspectImagePreset, showToast, t]);
   useEffect(() => {
     setModelFallback(null);
-    if (!chatId) return;
+    if (!chatId || readOnly) return;
     return client.onChat(chatId, (event) => {
       if (event.event !== "turn_model_updated") return;
       if (event.fallback !== true) {
@@ -918,7 +1011,7 @@ export function ThreadShell({
         return { chatId, model, reauthProvider, dismissed: false };
       });
     });
-  }, [activeModelPreset, chatId, client]);
+  }, [activeModelPreset, chatId, client, readOnly]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const { data: modelOptionsData, select: selectModelOptions, reset: resetModelOptions,
     sendValue: selectedModelOptions, moveToSession: moveModelOptionsToSession } = useSessionModelOptions({
@@ -952,14 +1045,15 @@ export function ThreadShell({
   const withWorkspaceScope = useCallback(
     (options?: SendOptions): SendOptions | undefined => {
       const modelOptions = selectedModelOptions();
-      if (!workspaceScope && !modelOptions) return options;
+      const messageWorkspaceScope = selectedBot ? null : workspaceScope;
+      if (!messageWorkspaceScope && !modelOptions) return options;
       return {
         ...(options ?? {}),
-        ...(workspaceScope ? { workspaceScope } : {}),
+        ...(messageWorkspaceScope ? { workspaceScope: messageWorkspaceScope } : {}),
         ...(modelOptions ? { modelOptions } : {}),
       };
     },
-    [selectedModelOptions, workspaceScope],
+    [selectedBot, selectedModelOptions, workspaceScope],
   );
 
   const refreshModelSettings = useCallback(async () => {
@@ -1055,14 +1149,22 @@ export function ThreadShell({
   // Only the chat created for that send may consume it; selecting another chat
   // while creation is pending must not leak the message there.
   useEffect(() => {
-    if (!chatId || pendingFirstTargetChatId !== chatId) return;
+    if (!chatId || pendingFirstTarget?.chatId !== chatId || readOnly || selectedBotUnavailable) return;
     const pending = pendingFirstRef.current;
     if (!pending) {
-      setPendingFirstTargetChatId(null);
+      setPendingFirstTarget(null);
+      return;
+    }
+    if (pendingFirstTarget.modelPreset) {
+      if (pending.configuringModel) return;
+      pending.configuringModel = true;
+      void client.sendSystemCommand(chatId, `/model ${pendingFirstTarget.modelPreset}`).catch(() => {}).then(() => {
+        setPendingFirstTarget((target) => target === pendingFirstTarget ? { chatId, modelPreset: null } : target);
+      });
       return;
     }
     pendingFirstRef.current = null;
-    setPendingFirstTargetChatId(null);
+    setPendingFirstTarget(null);
     const submitted = send(pending.content, pending.images, pending.options);
     if (submitted && !submitted.sideChannel) {
       activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
@@ -1098,11 +1200,13 @@ export function ThreadShell({
       });
     } else pending.finish?.(submitted !== null);
     setBooting(false);
-  }, [chatId, draftStore, pendingFirstTargetChatId, send, temporary]);
+  }, [chatId, client, draftStore, pendingFirstTarget, readOnly, selectedBotUnavailable, send, temporary]);
 
   useEffect(() => {
     if (
       !chatId
+      || readOnly
+      || selectedBotUnavailable
       || pendingFirstMessage?.chatId !== chatId
       || consumedPendingFirstMessageIdRef.current === pendingFirstMessage.id
     ) return;
@@ -1121,6 +1225,8 @@ export function ThreadShell({
     chatId,
     onPendingFirstMessageConsumed,
     pendingFirstMessage,
+    readOnly,
+    selectedBotUnavailable,
     send,
     withWorkspaceScope,
   ]);
@@ -1142,7 +1248,7 @@ export function ThreadShell({
 
   const handleWelcomeSend = useCallback(
     async (content: string, images?: SendAttachment[], options?: SendOptions) => {
-      if (booting) return false;
+      if (booting || readOnly || selectedBotUnavailable) return false;
       setBooting(true);
       let finish!: (accepted: boolean) => void;
       const delivery = new Promise<boolean>((resolve) => { finish = resolve; });
@@ -1150,22 +1256,26 @@ export function ThreadShell({
         content, images, options: withWorkspaceScope(options), finish,
         draftKey, draft: draftStore?.get(draftKey, persistDraft),
       };
-      setPendingFirstTargetChatId(null);
-      const newId = await onCreateChat?.(workspaceScope, content, localModelPreset);
+      setPendingFirstTarget(null);
+      const botSelection = selectedBot
+        ? { botId: selectedBot.id, accessMode: selectedBotAccessMode }
+        : undefined;
+      const newId = await onCreateChat?.(workspaceScope, content, localModelPreset, botSelection);
       if (!newId) {
         pendingFirstRef.current = null;
-        setPendingFirstTargetChatId(null);
+        setPendingFirstTarget(null);
         setBooting(false);
         return false;
       }
       moveModelOptionsToSession(`websocket:${newId}`, pendingFirstRef.current?.options?.modelOptions);
-      if (localModelPreset) {
-        await client.sendSystemCommand(newId, `/model ${localModelPreset}`).catch(() => {});
-      }
-      setPendingFirstTargetChatId(newId);
+      setPendingFirstTarget({ chatId: newId, modelPreset: localModelPreset });
       return delivery;
     },
-    [booting, client, draftKey, draftStore, localModelPreset, moveModelOptionsToSession, onCreateChat, persistDraft, withWorkspaceScope, workspaceScope],
+    [
+      booting, draftKey, draftStore, localModelPreset, moveModelOptionsToSession,
+      onCreateChat, persistDraft, readOnly, selectedBot, selectedBotAccessMode, selectedBotUnavailable, withWorkspaceScope,
+      workspaceScope,
+    ],
   );
 
   const inspectAttachment = useCallback(async (path: string) => {
@@ -1178,6 +1288,7 @@ export function ThreadShell({
 
   const handleThreadSend = useCallback(
     (content: string, images?: SendAttachment[], options?: SendOptions) => {
+      if (readOnly || selectedBotUnavailable) return false;
       if (content.trim() === "/cancel_goal" && options?.sideChannel) {
         return cancelGoal().then(() => true);
       }
@@ -1194,7 +1305,7 @@ export function ThreadShell({
       }
       return submitted?.delivery ? submitted.delivery.then(() => true) : submitted !== null;
     },
-    [cancelGoal, chatId, send, withWorkspaceScope],
+    [cancelGoal, chatId, readOnly, selectedBotUnavailable, send, withWorkspaceScope],
   );
 
   const loadTemporaryFilePreview = useCallback((path: string) =>
@@ -1290,20 +1401,20 @@ export function ThreadShell({
 
   const handleForkFromMessage = useCallback(
     async (beforeUserIndex: number, nodeId?: string, includeTarget?: boolean) => {
-      if (!chatId || !onForkChat) return;
+      if (readOnly || !chatId || !onForkChat) return;
       const forkedChatId = nodeId
         ? await onForkChat(chatId, beforeUserIndex, nodeId, includeTarget)
         : await onForkChat(chatId, beforeUserIndex);
       if (!forkedChatId) return;
       messageCacheRef.current.delete(forkedChatId);
     },
-    [chatId, onForkChat],
+    [chatId, onForkChat, readOnly],
   );
 
-  const messageOperationsDisabled = !online || !messagesReady || !chatId || isStreaming
+  const messageOperationsDisabled = readOnly || !online || !messagesReady || !chatId || isStreaming
     || conversationPathRevision == null || messageOperationChatId === chatId;
   const handleEditMessage = useCallback((message: UIMessage) => {
-    if (messageOperationsDisabled || !chatId || conversationPathRevision == null || message.readonly) return;
+    if (readOnly || messageOperationsDisabled || !chatId || conversationPathRevision == null || message.readonly) return;
     const node = conversationPathNodes?.find(({ node_id }) => node_id === message.nodeId);
     if (!node || node.readonly) return;
     setMessageEditor({
@@ -1313,7 +1424,7 @@ export function ThreadShell({
       expectedRevision: conversationPathRevision,
       attachmentRefs: node.attachment_refs ?? [],
     });
-  }, [chatId, conversationPathNodes, conversationPathRevision, messageOperationsDisabled]);
+  }, [chatId, conversationPathNodes, conversationPathRevision, messageOperationsDisabled, readOnly]);
   const runMessageOperation = useCallback(async (operation: () => Promise<unknown>) => {
     if (!chatId || messageOperationsDisabled) return;
     setMessageOperationChatId(chatId);
@@ -1327,15 +1438,38 @@ export function ThreadShell({
   }, [chatId, messageOperationsDisabled, showToast, t]);
   const handleRetryMessage = useCallback((message: UIMessage) => {
     const { nodeId, canRetry, readonly } = message;
-    if (!nodeId || !canRetry || readonly || conversationPathRevision == null) return;
+    if (readOnly || !nodeId || !canRetry || readonly || conversationPathRevision == null) return;
     void runMessageOperation(() => retryAssistantMessage({ nodeId, expectedRevision: conversationPathRevision }));
-  }, [conversationPathRevision, retryAssistantMessage, runMessageOperation]);
+  }, [conversationPathRevision, readOnly, retryAssistantMessage, runMessageOperation]);
   const handleSelectMessageVersion = useCallback((message: UIMessage, nodeId: string) => {
-    if (!message.versionIds?.includes(nodeId) || conversationPathRevision == null) return;
+    if (readOnly || !message.versionIds?.includes(nodeId) || conversationPathRevision == null) return;
     void runMessageOperation(() => selectConversationVersion({ nodeId, expectedRevision: conversationPathRevision }));
-  }, [conversationPathRevision, runMessageOperation, selectConversationVersion]);
+  }, [conversationPathRevision, readOnly, runMessageOperation, selectConversationVersion]);
 
-  const composer = (renderContextUsage: ComposerUsageControl | undefined) => (
+  const composer = (renderContextUsage: ComposerUsageControl | undefined) => {
+    if (readOnlyReason) {
+      return (
+        <div
+          role="status"
+          data-testid="thread-readonly-notice"
+          className="mx-3 mb-3 rounded-panel border border-border/70 bg-muted/55 px-3 py-2.5 text-[13px] leading-5 text-muted-foreground"
+        >
+          <div className="font-medium text-foreground">
+            {t("thread.readOnly.title")}
+          </div>
+          <p className="mt-0.5">
+            {readOnlyReason === "deletedBot"
+              ? t("thread.readOnly.deletedBot")
+              : readOnlyReason === "external"
+                ? t("thread.readOnly.external", {
+                    channel: sourceChannel ?? t("thread.readOnly.channelFallback"),
+                  })
+                : t("thread.readOnly.generic")}
+          </p>
+        </div>
+      );
+    }
+    return (
     <div className={composerVariant === "hero" ? "thread-composer-stack is-hero" : "thread-composer-stack"}>
       {modelFallback?.chatId === chatId && !modelFallback.dismissed ? (
         <ModelFallbackNotice
@@ -1376,6 +1510,11 @@ export function ThreadShell({
         <p role="alert" className="px-3 text-sm text-destructive">{restoredFirstDraft.error}</p>
       ) : null}
       <SubagentTaskDock inputKey={latestSubagentInputKey(displayMessages)} />
+      {selectedBotUnavailable ? (
+        <p role="alert" className="px-3 text-sm text-destructive">
+          {botT(i18n.resolvedLanguage ?? i18n.language, "bots.reselectBeforeSending")}
+        </p>
+      ) : null}
       {session ? (
         <ThreadComposer
           key={`${draftKey}:${restoredFirstDraft?.chatId === chatId ? restoredFirstDraft.revision : 0}`}
@@ -1386,6 +1525,7 @@ export function ThreadShell({
           imageInputBlocked={imageInputBlocked}
           onInspectImagePreset={inspectImagePreset}
           disabled={!chatId}
+          sendDisabled={selectedBotUnavailable}
           inputAriaLabel={composerInputAriaLabel}
           isStreaming={turnActive}
           activeTurnId={turnActive && chatId ? client.getRunTurnId(chatId) ?? historyActiveTurnId : null}
@@ -1416,19 +1556,16 @@ export function ThreadShell({
           onInspectAttachment={inspectAttachment}
           onTranscribeAudio={transcribeAudio}
           goalState={currentGoalState}
-          onFavoriteWorkspaceProject={favoriteWorkspaceProject}
-          onResolveWorkspaceProject={resolveWorkspaceProject}
-          onLoadWorkspaceProjects={loadWorkspaceProjects}
-          workspacePickerLayoutAnchor={conversationElement}
-          onBrowseWorkspaceDirectories={browseWorkspaceDirectories}
-          workspaceScope={workspaceScope}
-          workspaceControlsHidden={temporary}
-          workspaceDefaultScope={workspaceDefaultScope}
-          workspaceControls={workspaceControls}
+          bots={bots}
+          selectedBot={selectedBot}
+          botSelectionLocked={botLocked}
+          botSelectionDisabled={workspaceScopeDisabled}
+          botAvatarToken={token}
+          onBotSelect={selectBot}
+          onCreateBot={onCreateBot}
+          workspaceScope={botAccessScope}
           workspaceScopeDisabled={workspaceScopeDisabled}
-          workspaceProjectLocked={projectLocked}
-          workspaceError={workspaceError}
-          onWorkspaceScopeChange={onWorkspaceScopeChange}
+          onWorkspaceScopeChange={changeWorkspaceAccess}
           pendingQueueKey={temporary ? null : chatId}
           transcriptionProvider={settingsSnapshot?.transcription?.provider}
           ingressLimits={ingressLimits}
@@ -1449,6 +1586,7 @@ export function ThreadShell({
           imageInputBlocked={imageInputBlocked}
           onInspectImagePreset={inspectImagePreset}
           disabled={booting}
+          sendDisabled={selectedBotUnavailable}
           inputAriaLabel={composerInputAriaLabel}
           isStreaming={turnActive}
           placeholder={booting ? t("thread.composer.placeholderOpening") : undefined}
@@ -1476,19 +1614,16 @@ export function ThreadShell({
           onInspectAttachment={inspectAttachment}
           onTranscribeAudio={transcribeAudio}
           goalState={currentGoalState}
-          onFavoriteWorkspaceProject={favoriteWorkspaceProject}
-          onResolveWorkspaceProject={resolveWorkspaceProject}
-          onLoadWorkspaceProjects={loadWorkspaceProjects}
-          workspacePickerLayoutAnchor={conversationElement}
-          onBrowseWorkspaceDirectories={browseWorkspaceDirectories}
-          workspaceScope={workspaceScope}
-          workspaceControlsHidden={temporary}
-          workspaceDefaultScope={workspaceDefaultScope}
-          workspaceControls={workspaceControls}
+          bots={bots}
+          selectedBot={selectedBot}
+          botSelectionLocked={botLocked}
+          botSelectionDisabled={workspaceScopeDisabled}
+          botAvatarToken={token}
+          onBotSelect={selectBot}
+          onCreateBot={onCreateBot}
+          workspaceScope={botAccessScope}
           workspaceScopeDisabled={workspaceScopeDisabled}
-          workspaceProjectLocked={projectLocked}
-          workspaceError={workspaceError}
-          onWorkspaceScopeChange={onWorkspaceScopeChange}
+          onWorkspaceScopeChange={changeWorkspaceAccess}
           transcriptionProvider={settingsSnapshot?.transcription?.provider}
           ingressLimits={ingressLimits}
           quotedContext={quotedContext}
@@ -1499,17 +1634,27 @@ export function ThreadShell({
         />
       )}
     </div>
-  );
+    );
+  };
 
   const emptyState = initialHistoryLoading ? (
     <ThreadLoadingSkeleton />
   ) : (
     <>
       <h1 className="sr-only">{session ? title : t(temporary || temporaryChatEnabled ? "temporaryChat.title" : "sidebar.newChat")}</h1>
-      <ThreadWelcomeMark />
+      {selectedBot || botSession?.botName ? (
+        <BotWelcomeCard
+          bot={selectedBot}
+          fallbackName={botSession?.botName}
+          modelLabel={modelBadgeLabel ?? activeModelPreset}
+          token={token}
+        />
+      ) : (
+        <ThreadWelcomeMark />
+      )}
     </>
   );
-  const sessionInfoAction = historyKey ? (
+  const sessionInfoAction = historyKey && !readOnly ? (
     <SessionInfoPopover client={client} sessionKey={historyKey} token={token} />
   ) : undefined;
   const promptNavigatorAction = historyKey ? (
@@ -1525,7 +1670,7 @@ export function ThreadShell({
     <ThreadHeader
       className={previewOpen ? "h-10" : undefined}
       title={title}
-      goal={currentGoalState && (currentGoalState.active || currentGoalState.status === "blocked")
+      goal={!readOnly && currentGoalState && (currentGoalState.active || currentGoalState.status === "blocked")
         ? <GoalIsland key={historyKey} goal={currentGoalState} cancelDisabled={!online} onCancel={cancelGoal} /> : undefined}
       onToggleSidebar={onToggleSidebar}
       theme={theme}
@@ -1554,9 +1699,9 @@ export function ThreadShell({
       turnIds={visibleWindow?.key === historyKey ? visibleWindow.turnIds : []}
       windowReady={messagesReady && visibleWindow?.key === historyKey && (!initialHistoryLoading || visibleWindow.hasMessages)}
       active={composerActive}
-      enabled={!temporary && !!session?.key.startsWith("websocket:") && webuiCapabilities.includes("webui.subagents.v1")}>
+      enabled={!readOnly && !temporary && !!session?.key.startsWith("websocket:") && webuiCapabilities.includes("webui.subagents.v1")}>
     <section ref={setSidebarHost} style={{ "--sidebar-enter-width": `${sidebarEnterWidth}px`, "--sidebar-enter-mobile-width": sidebarEnterWidth ? "100%" : "0px" } as CSSProperties} data-preview-open={sidebarOpen || undefined} className="thread-preview-layout relative flex min-h-0 flex-1 overflow-hidden">
-      <div ref={setConversationElement} className={cn(
+      <div className={cn(
         "thread-conversation relative flex min-w-0 flex-1 flex-col overflow-hidden",
         headerPortalTarget === undefined && !hideHeader && "thread-workspace",
       )}>
@@ -1614,12 +1759,12 @@ export function ThreadShell({
             traceDetailScope={historyKey}
             onLoadTraceDetails={messagesReady ? loadTraceDetails : undefined}
             onOpenFilePreview={previewSessionKey ? openFilePreview : undefined}
-            onForkFromMessage={onForkChat ? handleForkFromMessage : undefined}
-            onEditMessage={handleEditMessage}
-            onRetryMessage={handleRetryMessage}
-            onSelectMessageVersion={handleSelectMessageVersion}
+            onForkFromMessage={!readOnly && onForkChat ? handleForkFromMessage : undefined}
+            onEditMessage={readOnly ? undefined : handleEditMessage}
+            onRetryMessage={readOnly ? undefined : handleRetryMessage}
+            onSelectMessageVersion={readOnly ? undefined : handleSelectMessageVersion}
             messageOperationsDisabled={messageOperationsDisabled}
-            onQuoteSelection={session ? handleQuoteSelection : undefined}
+            onQuoteSelection={!readOnly && session ? handleQuoteSelection : undefined}
           />
           </ExecSessionCommandsContext.Provider>
           </FileActionsProvider>

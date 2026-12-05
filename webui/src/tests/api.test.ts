@@ -55,10 +55,23 @@ import {
   searchMarketplaceSkills,
   startMcpOAuth,
   cancelChannelConnect,
+  createBot,
   pollChannelConnect,
+  deleteArchivedMemoryImports,
+  deleteBot,
+  duplicateBot,
+  fetchBot,
+  fetchBots,
+  fetchMemory,
+  fetchMemoryDocument,
+  fetchMemoryImport,
+  importMemoryFile,
   previewManagedAttachmentDeletion,
+  syncBotMemory,
   startChannelConnect,
   updateAutomation,
+  updateBot,
+  updateBotAvatar,
   updateImageGenerationSettings,
   updateModelCallOrder,
   updateModelConfiguration,
@@ -576,6 +589,108 @@ describe("webui API helpers", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("applies the memory scope to reads and mutations", async () => {
+    const scope = "bot:support";
+    await fetchMemory("tok", "", scope);
+    await fetchMemoryDocument("tok", "memory/MEMORY.md", "", scope);
+    await fetchMemoryImport("tok", "import-1", "", scope);
+
+    const urls = vi.mocked(fetch).mock.calls
+      .slice(0, 3)
+      .map(([url]) => new URL(String(url), "http://localhost"));
+    expect(urls[0].pathname).toBe("/api/memory");
+    expect(urls[1].pathname).toBe("/api/memory/document");
+    expect(urls[2].pathname).toBe("/api/memory/import");
+    expect(urls.map((url) => url.searchParams.get("scope"))).toEqual([scope, scope, scope]);
+    expect(urls[1].searchParams.get("path")).toBe("memory/MEMORY.md");
+    expect(urls[2].searchParams.get("id")).toBe("import-1");
+
+    await importMemoryFile(mutationTransport, "notes.md", "bm90ZXM=", scope);
+    await deleteArchivedMemoryImports(mutationTransport, ["import-1"], scope);
+    expect(requestMutation).toHaveBeenNthCalledWith(
+      1,
+      "memory.import",
+      { name: "notes.md", content_base64: "bm90ZXM=", scope },
+      20_000,
+    );
+    expect(requestMutation).toHaveBeenNthCalledWith(
+      2,
+      "memory.archive.delete",
+      { ids: ["import-1"], scope },
+      20_000,
+    );
+  });
+
+  it("reads and mutates bots through the shared bot contract", async () => {
+    await fetchBots("tok", "https://gateway.test");
+    await fetchBot("tok", "support", "https://gateway.test");
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      "https://gateway.test/api/bots",
+      expect.objectContaining({ headers: { Authorization: "Bearer tok" } }),
+    );
+    expect(fetch).toHaveBeenNthCalledWith(
+      2,
+      "https://gateway.test/api/bots/support",
+      expect.objectContaining({ headers: { Authorization: "Bearer tok" } }),
+    );
+
+    const input = {
+      name: "Support",
+      agents_md: "# Support\n",
+      avatar: { type: "svg" as const, seed: "support" },
+      default_model_preset: "primary",
+      access_mode: "restricted" as const,
+      memory: {
+        use_global: true,
+        contribute_global: false,
+        enable_local: true,
+      },
+    };
+    await createBot(mutationTransport, input);
+    await updateBot(mutationTransport, "support", input);
+    await duplicateBot(mutationTransport, "support", "Support copy");
+    await deleteBot(mutationTransport, "support", true);
+    await updateBotAvatar(
+      mutationTransport,
+      "support",
+      { type: "svg", seed: "updated" },
+    );
+    await syncBotMemory(mutationTransport, "support", "merge");
+
+    expect(requestMutation).toHaveBeenNthCalledWith(1, "bots.create", input, 20_000);
+    expect(requestMutation).toHaveBeenNthCalledWith(
+      2,
+      "bots.update",
+      { bot_id: "support", ...input },
+      20_000,
+    );
+    expect(requestMutation).toHaveBeenNthCalledWith(
+      3,
+      "bots.duplicate",
+      { source_bot_id: "support", name: "Support copy" },
+      20_000,
+    );
+    expect(requestMutation).toHaveBeenNthCalledWith(
+      4,
+      "bots.delete",
+      { bot_id: "support", delete_workspace_dir: true },
+      20_000,
+    );
+    expect(requestMutation).toHaveBeenNthCalledWith(
+      5,
+      "bots.avatar.update",
+      { bot_id: "support", avatar: { type: "svg", seed: "updated" } },
+      150_000,
+    );
+    expect(requestMutation).toHaveBeenNthCalledWith(
+      6,
+      "bots.sync_memory_to_global",
+      { bot_id: "support", mode: "merge" },
+      150_000,
+    );
+  });
+
   it("configures channels through the authenticated WebSocket", async () => {
     await configureChannel(
       mutationTransport,
@@ -594,6 +709,17 @@ describe("webui API helpers", () => {
       150_000,
     );
     expect(fetch).not.toHaveBeenCalled();
+
+    await configureChannel(mutationTransport, "discord", {}, { botId: "support" });
+    expect(requestMutation).toHaveBeenLastCalledWith(
+      "settings.channel.configure",
+      {
+        name: "discord",
+        values: {},
+        bot_id: "support",
+      },
+      150_000,
+    );
   });
 
   it("serializes channel QR connect request envelopes", async () => {
@@ -1474,7 +1600,7 @@ describe("webui API helpers", () => {
       json: async () => ({
         sessions: [
           {
-            key: "websocket:chat-1",
+            key: "telegram:-100:topic-1",
             created_at: "2026-05-01T10:00:00",
             updated_at: "2026-05-01T10:01:00",
             title: "优化 WebUI 标题",
@@ -1486,6 +1612,12 @@ describe("webui API helpers", () => {
               id: "handle_0123456789abcdef0123456789abcdef",
               name: "mira-0123456789",
             },
+            bot_id: "support",
+            bot_name: "Support Bot",
+            bot_deleted: false,
+            bot_locked: true,
+            read_only: true,
+            source_channel: "telegram",
           },
         ],
       }),
@@ -1493,7 +1625,7 @@ describe("webui API helpers", () => {
 
     await expect(listSessions("tok")).resolves.toMatchObject([
       {
-        key: "websocket:chat-1",
+        key: "telegram:-100:topic-1",
         title: "优化 WebUI 标题",
         projectLocked: true,
         preview: "",
@@ -1505,6 +1637,12 @@ describe("webui API helpers", () => {
           id: "handle_0123456789abcdef0123456789abcdef",
           name: "mira-0123456789",
         },
+        botId: "support",
+        botName: "Support Bot",
+        botDeleted: false,
+        botLocked: true,
+        readOnly: true,
+        sourceChannel: "telegram",
       },
     ]);
   });

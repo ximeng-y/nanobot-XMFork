@@ -8,6 +8,8 @@ import { DEFAULT_TRANSCRIPTION_SETTINGS } from "@/components/settings/capabiliti
 import { useSessions } from "@/hooks/useSessions";
 import { TOAST_ACTION_MS } from "@/components/ui/toast";
 import type { NanobotClientOptions, RunState } from "@/lib/nanobot-client";
+import type { BotSelection } from "@/lib/bot-session";
+import type { BotsPayload, BotSummary } from "@/lib/bots-types";
 import { activateReloadCache, clearReloadCache, writeReloadCache } from "@/lib/reload-cache";
 import type {
   ChatSummary,
@@ -46,7 +48,8 @@ const attachSpy = vi.fn();
 const setSidebarStateSpy = vi.fn();
 const requestMutationSpy = vi.fn();
 const discardTemporaryChatSpy = vi.fn();
-const newTemporaryChatSpy = vi.fn<() => Promise<string>>();
+const newTemporaryChatSpy = vi.fn<(timeoutMs?: number, bot?: BotSelection) => Promise<string>>();
+const setBotSpy = vi.fn();
 const sendMessageSpy = vi.fn();
 const sendSystemCommandSpy = vi.fn().mockResolvedValue(undefined);
 let mockDefaultChatId: string | null = null;
@@ -62,6 +65,7 @@ const sessionUpdateHandlers = new Set<(
 ) => void>();
 const sidebarStateUpdateHandlers = new Set<(state: SidebarStatePayload) => void>();
 const pairingChangeHandlers = new Set<() => void>();
+const botsUpdatedHandlers = new Set<() => void>();
 const readyHandlers = new Set<() => void>();
 let mockSessions: ChatSummary[] = [];
 
@@ -107,6 +111,45 @@ function mockFetchRoutes(routes: Record<string, unknown>): void {
 function currentMonthTimestamp(day: number, hour = 10, minute = 0): number {
   const now = new Date();
   return new Date(now.getFullYear(), now.getMonth(), day, hour, minute).getTime();
+}
+
+function botSummary(overrides: Partial<BotSummary> = {}): BotSummary {
+  return {
+    id: "default",
+    name: "Default Bot",
+    kind: "default",
+    channel_origin: null,
+    avatar: { type: "svg", file: "", seed: "seed", version: "v1" },
+    default_model_preset: "default",
+    default_model_missing: false,
+    access_mode: "restricted",
+    memory: { use_global: true, contribute_global: false, enable_local: false },
+    persona_summary: "",
+    bound_channels: [],
+    has_local_memory: false,
+    created_at: "2026-12-05T00:00:00Z",
+    updated_at: "2026-12-05T00:00:00Z",
+    deleted_at: null,
+    ...overrides,
+  };
+}
+
+function botsPayload(): BotsPayload {
+  return {
+    bots: [
+      botSummary({ persona_summary: "Your everyday assistant." }),
+      botSummary({
+        id: "research",
+        name: "Research Bot",
+        kind: "custom",
+        access_mode: "full",
+        persona_summary: "Helps investigate a topic.",
+      }),
+    ],
+    deleted_bots: [],
+    default_bot_id: "default",
+    default_agents_md: "# Default persona",
+  };
 }
 
 function baseSettingsPayload() {
@@ -195,6 +238,18 @@ function baseSettingsPayload() {
   };
 }
 
+function botChatRoutes(): Record<string, unknown> {
+  const settings = baseSettingsPayload();
+  return {
+    "/api/settings": {
+      ...settings,
+      model_presets: settings.model_presets.map((preset) => ({ ...preset, resolved_provider: "openai" })),
+      providers: [{ name: "openai", label: "OpenAI", configured: true }],
+    },
+    "/api/bots": botsPayload(),
+  };
+}
+
 vi.mock("@/hooks/useSessions", async (importOriginal) => {
   const React = await import("react");
   const actual = await importOriginal<typeof import("@/hooks/useSessions")>();
@@ -207,8 +262,12 @@ vi.mock("@/hooks/useSessions", async (importOriginal) => {
         loading: false,
         error: null,
         refresh: refreshSpy,
-        createChat: async (scope?: WorkspaceScopePayload | null) => {
-          const chatId = await createChatSpy(scope);
+        createChat: async (
+          scope?: WorkspaceScopePayload | null,
+          modelPreset?: string | null,
+          bot?: BotSelection,
+        ) => {
+          const chatId = await createChatSpy(scope, modelPreset, bot);
           const now = new Date().toISOString();
           setSessions((prev: ChatSummary[]) => [
             {
@@ -219,7 +278,10 @@ vi.mock("@/hooks/useSessions", async (importOriginal) => {
               updatedAt: now,
               title: "",
               preview: "",
+              modelPreset: modelPreset ?? null,
               workspaceScope: scope ?? null,
+              projectLocked: false,
+              ...(bot ? { botId: bot.botId } : {}),
             },
             ...prev.filter((session) => session.chatId !== chatId),
           ]);
@@ -288,9 +350,14 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
       return () => statusHandlers.delete(handler);
     };
     onRuntimeModelUpdate = () => () => {};
+    onExternalSessionUpdate = () => () => {};
     onPairingChange = (handler: () => void) => {
       pairingChangeHandlers.add(handler);
       return () => pairingChangeHandlers.delete(handler);
+    };
+    onBotsUpdated = (handler: () => void) => {
+      botsUpdatedHandlers.add(handler);
+      return () => botsUpdatedHandlers.delete(handler);
     };
     onReady = (handler: () => void) => {
       readyHandlers.add(handler);
@@ -329,6 +396,7 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
     sendMessage = sendMessageSpy;
     newChat = vi.fn();
     newTemporaryChat = newTemporaryChatSpy;
+    setBot = setBotSpy;
     attach = attachSpy;
     setSidebarState = setSidebarStateSpy;
     requestMutation = requestMutationSpy;
@@ -363,7 +431,7 @@ describe("App layout", () => {
     clientOptions = undefined;
     updateUrlSpy.mockClear();
     refreshSpy.mockReset();
-    createChatSpy.mockClear();
+    createChatSpy.mockReset().mockResolvedValue("chat-1");
     deleteChatSpy.mockReset();
     getSessionAutomationsSpy.mockReset().mockResolvedValue([]);
     toggleThemeSpy.mockReset();
@@ -373,8 +441,9 @@ describe("App layout", () => {
     );
     requestMutationSpy.mockReset();
     discardTemporaryChatSpy.mockReset();
+    setBotSpy.mockReset();
     let temporaryChatCounter = 0;
-    newTemporaryChatSpy.mockImplementation(async () => (
+    newTemporaryChatSpy.mockReset().mockImplementation(async () => (
       `00000000-0000-4000-8000-${String(++temporaryChatCounter).padStart(12, "0")}`
     ));
     sendMessageSpy.mockReset();
@@ -385,6 +454,7 @@ describe("App layout", () => {
     sessionUpdateHandlers.clear();
     sidebarStateUpdateHandlers.clear();
     pairingChangeHandlers.clear();
+    botsUpdatedHandlers.clear();
     readyHandlers.clear();
     window.history.replaceState(null, "", "/");
     sessionStorage.removeItem("nanobot.remote-instance");
@@ -793,6 +863,34 @@ describe("App layout", () => {
     const sections = await screen.findByRole("group", { name: "Apps" });
     expect(within(sections).getAllByRole("button").map((button) => button.textContent)).toEqual(["Tools", "Skills", "Channels"]);
     expect(within(sections).getByRole("button", { name: "Tools" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("opens Bot management and refreshes the catalog and sessions on bots_updated", async () => {
+    const bot = botSummary();
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/bots": {
+        bots: [bot],
+        deleted_bots: [],
+        default_bot_id: "default",
+        default_agents_md: "# Default persona",
+      },
+      "/api/bots/default": { ...bot, agents_md: "# Default persona" },
+    });
+    render(<App />);
+
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url) === "/api/bots");
+    await waitFor(() => expect(reads()).toHaveLength(1));
+    const sidebar = await screen.findByRole("navigation", { name: "Sidebar navigation" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "Bots" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Bot management" });
+    await waitFor(() => expect(within(dialog).getAllByText("Default Bot").length).toBeGreaterThan(0));
+    const sessionRefreshes = refreshSpy.mock.calls.length;
+    act(() => { botsUpdatedHandlers.forEach((handler) => handler()); });
+    await waitFor(() => expect(reads()).toHaveLength(2));
+    expect(refreshSpy).toHaveBeenCalledTimes(sessionRefreshes + 1);
   });
 
   it("keeps focus and independent searches when navigating among Apps sections", async () => {
@@ -1224,13 +1322,8 @@ describe("App layout", () => {
     expect(screen.queryByText("connection-sensitive message")).not.toBeInTheDocument();
   });
 
-  it("keeps the context-menu project through navigation and first-message creation", async () => {
-    const projectScope = {
-      project_path: "/tmp/selected-project",
-      project_name: "selected-project",
-      access_mode: "full" as const,
-      restrict_to_workspace: false,
-    };
+  it("switches the draft Bot after navigation and sends its first message", async () => {
+    const user = userEvent.setup();
     mockSessions = [{
       key: "websocket:existing-chat",
       channel: "websocket",
@@ -1238,139 +1331,135 @@ describe("App layout", () => {
       createdAt: null,
       updatedAt: null,
       preview: "Existing topic",
-      workspaceScope: projectScope,
     }];
-    mockFetchRoutes({
-      "/api/workspaces": {
-        schema_version: 1,
-        default_access_mode: "full",
-        default_scope: { ...projectScope, project_path: "/tmp/workspace", project_name: "workspace" },
-        controls: { can_change_project: true },
-      },
-    });
+    mockFetchRoutes(botChatRoutes());
     window.history.replaceState(null, "", "/#/chat/websocket%3Aexisting-chat");
     render(<App />);
     await waitFor(() => expect(connectSpy).toHaveBeenCalled());
-    await screen.findByRole("button", { name: "Workspace access mode: Full Access" });
-    const projectSection = screen.getByRole("region", { name: "selected-project" });
-    fireEvent.contextMenu(within(projectSection).getByRole("button", { name: "selected-project" }));
-    await userEvent.setup().click(await screen.findByRole("menuitem", { name: "New topic" }));
+    await screen.findByRole("button", { name: "Current Bot: Default Bot" }, { timeout: 10_000 });
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const globalNewTopic = within(sidebar).getByLabelText("New topic", {
+      selector: "button[aria-keyshortcuts]",
+    });
+    await user.click(globalNewTopic);
     await waitFor(() => expect(window.location.hash).toBe("#/new"));
-    expect(await screen.findByRole("button", { name: "Switch directory" })).toHaveTextContent("selected-project");
+    const welcome = await screen.findByTestId("bot-welcome-card");
+    expect(within(welcome).getByRole("heading", { name: "Default Bot" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Research Bot/ }));
+    expect(within(welcome).getByRole("heading", { name: "Research Bot" })).toBeInTheDocument();
+    expect(within(welcome).getByText("Helps investigate a topic.")).toBeInTheDocument();
+    expect(within(welcome).getByText("Model: Default")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Workspace access mode: Full Access" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Attach files" })).toBeEnabled();
+    expect(createChatSpy).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText("Message input"), {
-      target: { value: "project topic" },
+      target: { value: "research topic" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-    await waitFor(() => expect(createChatSpy).toHaveBeenCalledWith(projectScope));
-  });
-
-  it("uses the restricted default scope without offering project selection", async () => {
-    mockFetchRoutes({
-      "/api/workspaces": {
-        schema_version: 1,
-        default_access_mode: "full",
-        default_scope: {
-          project_path: "/tmp/workspace",
-          project_name: "workspace",
-          access_mode: "full",
-          restrict_to_workspace: false,
-        },
-        controls: { can_change_project: true },
-      },
-    });
-    render(<App />);
-
-    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
-    expect(await screen.findByRole("button", { name: "Switch directory" })).toBeInTheDocument();
-    act(() => {
-      sessionUpdateHandlers.forEach((handler) => handler("selected-chat", "metadata", {
-        project_path: "/tmp/selected-project",
-        project_name: "selected-project",
-        access_mode: "full",
-        restrict_to_workspace: false,
-      }));
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Temporary chat" }));
-
-    expect(screen.queryByRole("button", { name: "Switch directory" })).not.toBeInTheDocument();
-    expect(screen.queryByText("Full Access")).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Message input"), {
-      target: { value: "temporary project check" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-    await waitFor(() => expect(sendMessageSpy).toHaveBeenCalled());
-    const options = sendMessageSpy.mock.calls.at(-1)?.[3];
-    expect(options?.workspaceScope).toMatchObject({
-      project_path: "/tmp/workspace",
-      access_mode: "restricted",
-      restrict_to_workspace: true,
-    });
-  });
-
-  it("preserves the first message when the gateway rejects a project", async () => {
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    const projectPath = "C:\\missing-project";
-    const directory = (path: string) => ({
-      path, parent: null, entries: [], partial: false,
-      truncated: false, host: "test-host", platform: "Windows",
-    });
-    const directoryUrl = (path: string) => `/api/workspaces/directories?${new URLSearchParams({ path, q: "", hidden: "0", partial: "1" })}`;
-    requestMutationSpy.mockResolvedValue({ path: projectPath, name: "missing-project" });
-    createChatSpy.mockRejectedValueOnce(
-      new Error("workspace_scope_rejected:project_path must be an existing directory"),
-    );
-    mockFetchRoutes({
-      "/api/workspaces": {
-        schema_version: 1,
-        default_access_mode: "default",
-        default_scope: {
-          project_path: "C:\\workspace",
-          project_name: "workspace",
-          access_mode: "restricted",
-          restrict_to_workspace: true,
-        },
-        controls: { can_change_project: true, can_browse_directories: true, can_resolve_project: true },
-      },
-      [directoryUrl("C:\\workspace")]: directory("C:\\workspace"),
-      [directoryUrl("C:\\workspace\\")]: directory("C:\\workspace"),
-      [directoryUrl(projectPath)]: directory(projectPath),
-      [directoryUrl(`${projectPath}\\`)]: directory(projectPath),
-    });
-
-    render(<App />);
-
-    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
-    fireEvent.click(await screen.findByRole("button", { name: "Switch directory" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Edit path:/ }));
-    fireEvent.change(await screen.findByRole("combobox"), {
-      target: { value: projectPath },
-    });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-
-    const message = screen.getByLabelText("Message input");
-    fireEvent.change(message, { target: { value: "keep this first message" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-
     await waitFor(() => expect(createChatSpy).toHaveBeenCalledTimes(1));
-    expect(message).toHaveValue("keep this first message");
-    const projectButton = screen.getByRole("button", { name: "Switch directory" });
-    await waitFor(() => expect(projectButton).toHaveFocus());
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "The gateway rejected this project or access mode. Choose an existing project or a different access mode, then try again.",
+    expect(createChatSpy.mock.calls[0]?.slice(1)).toEqual([
+      null, { botId: "research", accessMode: "full" },
+    ]);
+    await waitFor(() => expect(sendMessageSpy).toHaveBeenCalledTimes(1));
+    expect(sendMessageSpy.mock.calls[0]?.slice(0, 3)).toEqual(["chat-1", "research topic", undefined]);
+    expect(sendMessageSpy.mock.calls[0]?.[3]?.workspaceScope).toBeUndefined();
+    expect(window.location.hash).toBe("#/chat/websocket%3Achat-1");
+  });
+
+  it("uses the default Bot for a legacy chat and keeps its access menu", async () => {
+    const user = userEvent.setup();
+    mockSessions = [{
+      key: "websocket:legacy-chat",
+      channel: "websocket",
+      chatId: "legacy-chat",
+      createdAt: null,
+      updatedAt: null,
+      preview: "Legacy topic",
+    }];
+    window.history.replaceState(null, "", "/#/chat/websocket%3Alegacy-chat");
+    mockFetchRoutes(botChatRoutes());
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    expect(await screen.findByRole("button", { name: "Current Bot: Default Bot" }, { timeout: 10_000 })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Workspace access mode: Default Permission" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Full Access" }));
+    expect(setBotSpy).toHaveBeenCalledWith("legacy-chat", "default", "full");
+    expect(screen.getByRole("button", { name: "Workspace access mode: Full Access" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Current Bot: Default Bot" })).toBeDisabled();
+  });
+
+  it.each([
+    { botId: "default", name: "Default Bot", accessMode: "restricted", permission: "Default Permission" },
+    { botId: "research", name: "Research Bot", accessMode: "full", permission: "Full Access" },
+  ])("uses the $name and its permissions for a temporary first message", async ({ botId, name, accessMode, permission }) => {
+    const user = userEvent.setup();
+    mockFetchRoutes(botChatRoutes());
+    render(<App />);
+    await screen.findByRole("button", { name: "Choose Bot. Current: Default Bot" }, { timeout: 10_000 });
+    fireEvent.click(screen.getByRole("button", { name: "Temporary chat" }));
+    if (botId !== "default") {
+      await user.click(screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" }));
+      await user.click(await screen.findByRole("menuitemradio", { name: new RegExp(name) }));
+    }
+    const welcome = screen.getByTestId("bot-welcome-card");
+    expect(within(welcome).getByRole("heading", { name })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: `Workspace access mode: ${permission}` })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Attach files" })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("Message input"), {
+      target: { value: "temporary Bot check" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(newTemporaryChatSpy).toHaveBeenCalledTimes(1));
+    expect(newTemporaryChatSpy).toHaveBeenCalledWith(
+      5_000, { botId, accessMode },
     );
-    fireEvent.click(projectButton);
-    fireEvent.click(screen.getByRole("button", { name: /^Edit path:/ }));
-    const pathInput = await screen.findByRole("combobox");
-    expect(pathInput).toHaveValue(`${projectPath}\\`);
-    expect(pathInput).toHaveAttribute("aria-invalid", "true");
-    expect(pathInput).toHaveFocus();
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "The gateway rejected this project or access mode. Choose an existing project or a different access mode, then try again.",
+    await waitFor(() => expect(sendMessageSpy).toHaveBeenCalledTimes(1));
+    expect(sendMessageSpy.mock.calls[0]?.slice(0, 3)).toEqual([
+      "00000000-0000-4000-8000-000000000001", "temporary Bot check", undefined,
+    ]);
+    expect(sendMessageSpy.mock.calls[0]?.[3]?.workspaceScope).toBeUndefined();
+    expect(createChatSpy).not.toHaveBeenCalled();
+    expect(window.location.hash).toBe("#/temporary/00000000-0000-4000-8000-000000000001");
+  });
+
+  it("preserves the first message and selected Bot when the gateway rejects creation", async () => {
+    const user = userEvent.setup();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    createChatSpy.mockRejectedValueOnce(
+      new Error("bot_not_found:Bot is no longer available"),
     );
-    expect(window.location.hash).toBe("");
-    consoleError.mockRestore();
+    mockFetchRoutes(botChatRoutes());
+    try {
+      render(<App />);
+      await user.click(await screen.findByRole("button", { name: "Choose Bot. Current: Default Bot" }, { timeout: 10_000 }));
+      await user.click(await screen.findByRole("menuitemradio", { name: /Research Bot/ }));
+      const message = screen.getByLabelText("Message input");
+      fireEvent.change(message, { target: { value: "keep this first message" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(createChatSpy).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled());
+      expect(message).toHaveValue("keep this first message");
+      expect(screen.getByRole("button", { name: "Choose Bot. Current: Research Bot" })).toBeEnabled();
+      expect(within(screen.getByTestId("bot-welcome-card")).getByRole("heading", { name: "Research Bot" })).toBeInTheDocument();
+      expect(createChatSpy.mock.calls[0]?.slice(1)).toEqual([
+        null, { botId: "research", accessMode: "full" },
+      ]);
+      expect(sendMessageSpy).not.toHaveBeenCalled();
+      expect(window.location.hash).toBe("");
+
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(createChatSpy).toHaveBeenCalledTimes(2));
+      expect(createChatSpy.mock.calls[1]?.slice(1)).toEqual([
+        null, { botId: "research", accessMode: "full" },
+      ]);
+      await waitFor(() => expect(sendMessageSpy).toHaveBeenCalledTimes(1));
+      expect(sendMessageSpy.mock.calls[0]?.slice(0, 3)).toEqual(["chat-1", "keep this first message", undefined]);
+      expect(sendMessageSpy.mock.calls[0]?.[3]?.workspaceScope).toBeUndefined();
+      expect(window.location.hash).toBe("#/chat/websocket%3Achat-1");
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("restores the standalone Channels page from a legacy restart route", async () => {

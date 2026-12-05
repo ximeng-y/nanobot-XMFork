@@ -443,6 +443,7 @@
     "collapse": "收合側邊欄",
     "newChat": "新增話題",
     "searchAria": "搜尋",
+    "bots": "Bot",
     "searchPlaceholder": "搜尋已載入內容",
     "searchResults": "搜尋結果",
     "noSearchResults": "沒有符合的話題。",
@@ -1473,7 +1474,14 @@
       "install": "安裝",
       "installChannel": "安裝 {{name}}",
       "noInstallNeeded": "無需安裝",
-      "installNeeded": "需要額外相依套件"
+      "installNeeded": "需要額外相依套件",
+      "botBinding": {
+        "title": "對話 Bot",
+        "auto": "啟用時自動建立專屬 Bot",
+        "unbound": "尚未綁定 Bot。啟用此頻道時會自動建立並綁定專屬 Bot。",
+        "bound": "後續新訊息會使用這個 Bot 的人設、模型與記憶。",
+        "saveError": "無法儲存 Bot 綁定：{{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "已啟用",
@@ -1883,6 +1891,13 @@
     "messageEditCancel": "取消",
     "messageEditSave": "儲存變更",
     "messageOperationFailed": "無法更新這則訊息，請重試或重新整理對話。",
+    "readOnly": {
+      "title": "唯讀歷史",
+      "external": "這個對話來自 {{channel}} 頻道，只能在這裡查看歷史記錄；回覆請回到原頻道。",
+      "deletedBot": "這個 Bot 已刪除，歷史記錄仍可查看，但不能繼續傳送訊息或修改對話。",
+      "generic": "這個對話只能查看，不能繼續傳送訊息或修改對話。",
+      "channelFallback": "外部"
+    },
     "subagents": {
       "stopFailed": "無法停止此任務。",
       "stopTask": "停止 {{label}}",
@@ -2255,7 +2270,18 @@
         "fullShort": "完整",
         "defaultDescription": "僅在當前工作目錄內讀寫和執行命令",
         "fullDescription": "可讀寫目錄外檔案並執行命令"
+      },
+      "bot": {
+        "selectorAria": "選擇 Bot，目前為 {{name}}",
+        "currentAria": "目前 Bot：{{name}}",
+        "menuAria": "Bot 選擇",
+        "locked": "對話開始後 Bot 已鎖定，如需更換請建立新對話。",
+        "new": "新增 Bot",
+        "empty": "選擇 Bot"
       }
+    },
+    "botWelcome": {
+      "model": "模型：{{model}}"
     },
     "scrollToBottom": "捲動到底部",
     "loadEarlier": "載入更早訊息",
@@ -2625,6 +2651,7 @@
     "layout": "佈局",
     "addPane": "新增窗格",
     "paneLimit": "最多 {{count}} 個窗格",
+    "readOnlyPane": "唯讀歷史不能新增對話窗格",
     "deleteConversations": "整組刪除",
     "movePane": "移動 {{title}} 窗格",
     "movePaneHint": "拖曳換位，也可以使用方向鍵",
@@ -2734,6 +2761,11 @@
     "title": "記憶",
     "description": "瀏覽目前 Agent 的常駐記憶與 Wiki，也可以匯入 Markdown 交由 Dream 整理。",
     "scope": "目前 Agent 工作區",
+    "scopeSelect": {
+      "label": "記憶範圍",
+      "global": "全域記憶",
+      "bot": "{{name}} 的記憶"
+    },
     "refresh": "重新整理",
     "refreshing": "正在重新整理…",
     "tabs": {

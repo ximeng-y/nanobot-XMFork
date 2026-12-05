@@ -15,6 +15,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { ChannelPairing } from "@/components/pairing/ChannelPairing";
 import { StarPrompt } from "@/components/StarPrompt";
 import { Sidebar } from "@/components/Sidebar";
+import { BotsManagerDialog } from "@/components/bots/BotsManagerDialog";
 import { RemoteInstances } from "@/components/remote/RemoteInstances";
 import { useRemoteConnections } from "@/components/remote/remote-context";
 import { LazyRemoteConnectionsPage } from "@/components/remote/LazyRemoteConnectionsPage";
@@ -68,6 +69,7 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 
 import { useLocalGateway } from "@/hooks/useLocalGateway";
 import { useSessions } from "@/hooks/useSessions";
+import { useBots } from "@/hooks/useBots";
 import { useReconnectRuns } from "@/hooks/useReconnectRuns";
 import { useDeferredTitleRefresh } from "@/hooks/useDeferredTitleRefresh";
 import { useSidebarState } from "@/hooks/useSidebarState";
@@ -96,6 +98,8 @@ import type {
   WorkspaceScopePayload,
   WorkspacesPayload,
 } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
+import type { BotSelection, BotSessionFields } from "@/lib/bot-session";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -465,19 +469,38 @@ function Shell({
   }, [reportManagementSurface, theme]);
   const remoteConnectionsRef = useRef(remoteConnections);
   remoteConnectionsRef.current = remoteConnections;
-  const { client, getToken } = useClient();
+  const { client, getToken, token: authenticatedToken } = useClient();
   useReconnectRuns(client, getToken);
   const {
     sessions,
     loading,
     initialLoading: sessionsInitialLoading,
     error: sessionsError,
-    refresh,
+    refresh: refreshSessions,
     createChat,
     forkChat,
     deleteChat,
     getSessionAutomations,
   } = useSessions();
+  const { catalog: botsCatalog, refresh: refreshBots } = useBots(
+    client,
+    authenticatedToken,
+    refreshSessions,
+  );
+  const mergedBotCatalog = useMemo(() => [
+    ...(botsCatalog?.bots ?? []),
+    ...(botsCatalog?.deleted_bots ?? []),
+  ], [botsCatalog]);
+  const deletedBotIds = useMemo(
+    () => new Set((botsCatalog?.deleted_bots ?? []).map((bot) => bot.id)),
+    [botsCatalog],
+  );
+  const isSessionReadOnly = useCallback((session: ChatSummary) => {
+    const botId = session.botId?.trim();
+    return session.readOnly === true
+      || session.botDeleted === true
+      || Boolean(botId && deletedBotIds.has(botId));
+  }, [deletedBotIds]);
   // Failed reads retain an empty list or partial reload cache, not proof of deletion.
   const sessionsLoaded = !loading && sessionsError === null;
   const {
@@ -513,9 +536,16 @@ function Shell({
   const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
   const [sidebarDragging, setSidebarDragging] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [botsManagerOpen, setBotsManagerOpen] = useState(false);
+  const [botsManagerCreateFromSelector, setBotsManagerCreateFromSelector] = useState(false);
+  const [createdBotForSelector, setCreatedBotForSelector] = useState<BotSummary | null>(null);
+  const [draftBotSelection, setDraftBotSelection] = useState<BotSelection | null>(null);
   useEffect(() => {
-    // The drawer portals outside the local host panel; don't leave it over a remote view.
-    if (!localActive || managingConnections) setMobileSidebarOpen(false);
+    // These portals sit outside the local host panel; don't leave them over a remote view.
+    if (!localActive || managingConnections) {
+      setMobileSidebarOpen(false);
+      setBotsManagerOpen(false);
+    }
   }, [localActive, managingConnections]);
   const mobileSidebarRef = useRef<HTMLDivElement>(null);
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
@@ -784,16 +814,23 @@ function Shell({
     if (!activeTabKey || !activeKey || !activeTabState?.paneKeys.includes(activeKey)) return;
     lastActivePaneByTabRef.current.set(activeTabKey, activeKey);
   }, [activeKey, activeTabKey, activeTabState]);
-  const runningChatIdList = useMemo(() => Array.from(runningChatIds), [runningChatIds]);
+  const readOnlyChatIds = useMemo(
+    () => new Set(sessions.filter(isSessionReadOnly).map((session) => session.chatId)),
+    [isSessionReadOnly, sessions],
+  );
+  const runningChatIdList = useMemo(
+    () => Array.from(runningChatIds).filter((chatId) => !readOnlyChatIds.has(chatId)),
+    [readOnlyChatIds, runningChatIds],
+  );
   const updatedChatIdList = useMemo(() => Array.from(updatedChatIds), [updatedChatIds]);
   const recoveryChatIdList = useMemo(
     () => sessions
-      .filter((session) => (
+      .filter((session) => !isSessionReadOnly(session) && (
         session.recoveryState?.status === "awaiting_user"
         || session.recoveryState?.status === "failed"
       ))
       .map((session) => session.chatId),
-    [sessions],
+    [isSessionReadOnly, sessions],
   );
   const activeChatId = activePaneSession?.chatId ?? null;
   useEffect(() => {
@@ -827,7 +864,12 @@ function Shell({
     workspaceOverrides,
     workspaces?.default_scope,
   ]);
-  const activeChatRunning = activeChatId ? runningChatIds.has(activeChatId) : false;
+  const activeSessionReadOnly = activePaneSession
+    ? isSessionReadOnly(activePaneSession)
+    : false;
+  const activeChatRunning = activeChatId && !activeSessionReadOnly
+    ? runningChatIds.has(activeChatId)
+    : false;
 
   const refreshWorkspaces = useCallback(async () => {
     try {
@@ -939,14 +981,16 @@ function Shell({
   useEffect(() => {
     if (loading) return;
     const activeRunIds = sessions
-      .filter((session) => typeof session.runStartedAt === "number")
+      .filter((session) => (
+        typeof session.runStartedAt === "number" && !isSessionReadOnly(session)
+      ))
       .map((session) => session.chatId);
     if (activeRunIds.length === 0) return;
 
     for (const chatId of activeRunIds) {
       client.attach(chatId);
     }
-  }, [client, loading, sessions]);
+  }, [client, isSessionReadOnly, loading, sessions]);
 
   const openHostSidebar = useCallback(() => {
     setHostSidebarOpen(true);
@@ -994,10 +1038,11 @@ function Shell({
     workspaceScope?: WorkspaceScopePayload | null,
     _initialMessage?: string,
     modelPreset?: string | null,
+    bot?: BotSelection,
   ) => {
     try {
       const scope = workspaceScope ?? activeWorkspaceScope;
-      const chatId = await createChat(scope, modelPreset);
+      const chatId = await createChat(scope, modelPreset, bot);
       const key = `websocket:${chatId}`;
       pendingCreatedSessionKeyRef.current = key;
       navigate({
@@ -1053,17 +1098,24 @@ function Shell({
       workspaceScope?: WorkspaceScopePayload | null,
       initialMessage?: string,
       modelPreset?: string | null,
+      bot?: BotSelection,
     ) => {
       try {
-        const chatId = await client.newTemporaryChat();
+        const chatId = await client.newTemporaryChat(5_000, bot);
         const session = createTemporaryChatSession(chatId);
         const restrictedScope = workspaceScope
-          ? normalizeWorkspaceScope(scopeWithAccessMode(workspaceScope, "restricted"))
+          ? normalizeWorkspaceScope(scopeWithAccessMode(
+              workspaceScope,
+              bot?.accessMode ?? "restricted",
+            ))
           : null;
-        const nextSession: ChatSummary = {
+        const nextSession: ChatSummary & BotSessionFields = {
           ...session,
           preview: initialMessage ?? "",
           modelPreset: modelPreset ?? null,
+          botId: bot?.botId ?? botsCatalog?.default_bot_id ?? "default",
+          botLocked: false,
+          projectLocked: false,
           ...(restrictedScope ? { workspaceScope: restrictedScope } : {}),
         };
         setTemporarySessions((current) => ({
@@ -1086,7 +1138,7 @@ function Shell({
         return null;
       }
     },
-    [client, navigate],
+    [botsCatalog?.default_bot_id, client, navigate],
   );
 
   const onForkChat = useCallback(async (
@@ -1119,6 +1171,7 @@ function Shell({
 
   const onNewChat = useCallback(() => {
     navigate(defaultShellRoute());
+    setDraftBotSelection(null);
     setTemporaryChatEnabled(false);
     setDraftWorkspaceScope(null);
     setWorkspaceError(null);
@@ -1142,6 +1195,7 @@ function Shell({
         return;
       }
       setTemporaryChatEnabled(false);
+      setDraftBotSelection(null);
       navigate(defaultShellRoute());
       setDraftWorkspaceScope(normalizeWorkspaceScope({
         project_path: trimmed,
@@ -1154,6 +1208,16 @@ function Shell({
     },
     [activeWorkspaceScope, navigate, onNewChat, workspaces?.default_scope],
   );
+
+  const onNewChatWithBot = useCallback((botId: string) => {
+    const bot = botsCatalog?.bots.find((candidate) => candidate.id === botId);
+    if (!bot) return;
+    onNewChat();
+    setDraftBotSelection({
+      botId: bot.id,
+      accessMode: bot.access_mode,
+    });
+  }, [botsCatalog?.bots, onNewChat]);
 
   const onSelectChat = useCallback(
     (key: string) => {
@@ -1400,12 +1464,43 @@ function Shell({
     setSessionSearchOpen(true);
   }, []);
 
+  const onOpenBots = useCallback(() => {
+    setSessionSearchOpen(false);
+    setMobileSidebarOpen(false);
+    setBotsManagerCreateFromSelector(false);
+    setBotsManagerOpen(true);
+  }, []);
+
+  const onBotCatalogChanged = useCallback(() => {
+    void refreshBots();
+  }, [refreshBots]);
+
+  const onCreateBotFromComposer = useCallback(() => {
+    setBotsManagerCreateFromSelector(true);
+    setBotsManagerOpen(true);
+  }, []);
+
+  const onBotsManagerOpenChange = useCallback((open: boolean) => {
+    setBotsManagerOpen(open);
+    if (!open) setBotsManagerCreateFromSelector(false);
+  }, []);
+
+  const onBotCreated = useCallback(async (bot: BotSummary) => {
+    if (botsManagerCreateFromSelector) {
+      setCreatedBotForSelector(bot);
+      setBotsManagerCreateFromSelector(false);
+    }
+    await refreshBots();
+    setCreatedBotForSelector(null);
+  }, [botsManagerCreateFromSelector, refreshBots]);
+
   const onAddPane = useCallback(async () => {
     const tabKey = activeTabKey;
     if (
       !tabKey
       || !activeKey
       || !activeSession
+      || isSessionReadOnly(activeSession)
       || creatingPane
       || (activeTabState?.paneKeys.length ?? 0) >= MAX_WORKBENCH_PANES
       || temporarySessionsRef.current[activeKey]
@@ -1415,7 +1510,14 @@ function Shell({
     setCreatingPane(true);
     try {
       const scope = activeWorkspaceScope;
-      const chatId = await createChat(scope);
+      const activeBotId = (activeSession as ChatSummary & BotSessionFields).botId
+        ?? botsCatalog?.default_bot_id
+        ?? "default";
+      const activeBot = botsCatalog?.bots.find((bot) => bot.id === activeBotId);
+      const chatId = await createChat(scope, null, {
+        botId: activeBotId,
+        ...(activeBot ? { accessMode: activeBot.access_mode } : {}),
+      });
       const paneKey = `websocket:${chatId}`;
       pendingCreatedSessionKeyRef.current = paneKey;
       updateWorkbenchState((current) => addWorkbenchPane(current, activeKey, paneKey));
@@ -1444,8 +1546,10 @@ function Shell({
     activeTabKey,
     activeTabState,
     activeWorkspaceScope,
+    botsCatalog,
     createChat,
     creatingPane,
+    isSessionReadOnly,
     navigate,
     t,
     updateWorkbenchState,
@@ -1672,7 +1776,7 @@ function Shell({
 
   const onTurnEnd = useDeferredTitleRefresh(
     temporaryChatActive ? null : activePaneSession,
-    refresh,
+    refreshSessions,
   );
 
   const deleteContextRef = useRef({ topicSessions, activeKey, activeTabState, view });
@@ -2163,6 +2267,9 @@ function Shell({
     onToggleGroup,
     onRequestRenameProject,
     onNewChatInProject,
+    onNewChatWithBot,
+    bots: mergedBotCatalog,
+    botAvatarToken: getToken(),
     onOpenSettings,
     onOpenUpdates: () => onOpenSettings("about"),
     availableUpdate: localActive && !isNativeRuntime(effectiveRuntimeSurface)
@@ -2176,6 +2283,7 @@ function Shell({
     onOpenMemory,
     onSettingsIntent,
     onOpenSearch: onOpenSessionSearch,
+    onOpenBots,
     activeUtility: !managingConnections && (view === "apps" || view === "automations" || view === "memory")
       ? view
       : null,
@@ -2327,10 +2435,24 @@ function Shell({
                 loading={loading}
                 titleOverrides={sidebarState.title_overrides}
                 messageCache={threadMessageCache}
+                bots={mergedBotCatalog}
+                botAvatarToken={getToken()}
                 onSelect={onSelectSearchResult}
               />
             </Suspense>
           ) : null}
+          <BotsManagerDialog
+            open={botsManagerOpen}
+            onOpenChange={onBotsManagerOpenChange}
+            bots={botsCatalog?.bots ?? []}
+            defaultAgentsMd={botsCatalog?.default_agents_md ?? ""}
+            modelPresets={settingsSnapshot?.model_presets ?? []}
+            transport={client}
+            token={getToken()}
+            onChanged={onBotCatalogChanged}
+            onCreated={onBotCreated}
+            initialCreate={botsManagerCreateFromSelector}
+          />
         <main ref={managementMain}
           data-theme-surface
           aria-hidden={managingConnections && remoteConnections?.embeddedManagement || undefined}
@@ -2356,12 +2478,18 @@ function Shell({
                     splitRatios={renderedWorkbenchSplitRatios}
                     chrome={paneChromeEnabled}
                     showLayoutControl={activeTabVisible}
-                    addPaneDisabled={creatingPane || activePaneLimitReached}
-                    addPaneDisabledLabel={activePaneLimitReached
-                      ? t("workbench.paneLimit", {
-                          count: MAX_WORKBENCH_PANES,
-                        })
-                      : undefined}
+                    addPaneDisabled={
+                      creatingPane || activePaneLimitReached || activeSessionReadOnly
+                    }
+                    addPaneDisabledLabel={
+                      activeSessionReadOnly
+                        ? t("workbench.readOnlyPane")
+                        : activePaneLimitReached
+                          ? t("workbench.paneLimit", {
+                              count: MAX_WORKBENCH_PANES,
+                            })
+                          : undefined
+                    }
                     onActivatePane={onActivateWorkbenchPane}
                     onAddPane={onAddPane}
                     onLayoutChange={(layout) => {
@@ -2423,6 +2551,12 @@ function Shell({
                             onInspectImagePreset={onInspectImagePreset}
                             onOpenSandboxSettings={onOpenSandboxSettings}
                             skills={skills}
+                            bots={botsCatalog?.bots ?? []}
+                            defaultBotId={botsCatalog?.default_bot_id ?? "default"}
+                            createdBot={context.active ? createdBotForSelector : null}
+                            onCreateBot={context.active ? onCreateBotFromComposer : undefined}
+                            draftBot={draftBotSelection}
+                            deletedBotIds={deletedBotIds}
                           />
                         );
                       }
@@ -2435,7 +2569,9 @@ function Shell({
                         ?? paneSession.workspaceScope
                         ?? workspaces?.default_scope
                         ?? null;
-                      const paneRunning = runningChatIds.has(paneSession.chatId);
+                      const paneReadOnly = isSessionReadOnly(paneSession);
+                      const paneRunning = !paneReadOnly
+                        && runningChatIds.has(paneSession.chatId);
                       return (
                         <ThreadShell
                           session={paneSession}
@@ -2451,7 +2587,7 @@ function Shell({
                           pendingFirstMessage={pendingAutomationMessage}
                           onPendingFirstMessageConsumed={onPendingAutomationMessageConsumed}
                           onForkChat={onForkChat}
-                          onTurnEnd={context.active ? onTurnEnd : () => void refresh()}
+                          onTurnEnd={context.active ? onTurnEnd : () => void refreshSessions()}
                           theme={theme}
                           onToggleTheme={toggle}
                           hideSidebarToggle={!context.active}
@@ -2491,6 +2627,12 @@ function Shell({
                           onInspectImagePreset={onInspectImagePreset}
                           onOpenSandboxSettings={onOpenSandboxSettings}
                           skills={skills}
+                          bots={botsCatalog?.bots ?? []}
+                          defaultBotId={botsCatalog?.default_bot_id ?? "default"}
+                          createdBot={context.active ? createdBotForSelector : null}
+                          onCreateBot={context.active ? onCreateBotFromComposer : undefined}
+                          draftBot={draftBotSelection}
+                          deletedBotIds={deletedBotIds}
                         />
                       );
                     }}
@@ -2509,6 +2651,7 @@ function Shell({
                     mainNavigationExpanded={showMainSidebar && hostSidebarOpen}
                     hostChromeInset={showHostChrome}
                     onBackToChat={onBackToChat}
+                    bots={botsCatalog?.bots ?? []}
                   />
                 </Suspense> : <Suspense fallback={<StartupShell embedded surface={view === "apps" && isAppsSection(settingsInitialSection) ? settingsInitialSection : view} sidebarExpanded={hostSidebarOpen} />}>
                   <SettingsView
@@ -2529,6 +2672,7 @@ function Shell({
                     onStartAutomationChat={onStartAutomationChat}
                     titleOverrides={sidebarState.title_overrides}
                     sessions={topicSessions}
+                    bots={botsCatalog?.bots ?? []}
                     onSectionChange={onSettingsSectionChange}
                     onLogout={onLogout}
                     onRestart={onRestart}

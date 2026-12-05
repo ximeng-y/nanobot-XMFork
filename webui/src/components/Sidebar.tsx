@@ -8,7 +8,7 @@ import {
   AppsIcon,
 } from "@/components/icons/product-icons";
 import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { Bot, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -28,6 +28,7 @@ import type {
   ChatSummary,
   SidebarViewState,
 } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
 import { cn } from "@/lib/utils";
 import type { UpdateMethod } from "@/lib/api";
 import { sidebarShortcutAria, sidebarShortcutLabel } from "@/lib/sidebar-shortcuts";
@@ -61,12 +62,16 @@ interface SidebarProps {
   onToggleGroup: (groupId: string) => void;
   onRequestRenameProject: (projectKey: string, label: string) => void;
   onNewChatInProject: (projectPath: string, projectName: string) => void;
+  onNewChatWithBot?: (botId: string) => void;
+  bots?: readonly BotSummary[];
+  botAvatarToken?: string;
   onOpenSettings: () => void;
   onOpenUpdates?: () => void;
   availableUpdate?: { version: string; onDismiss: () => void; onRequestUpdate?: () => void; installationMethod?: UpdateMethod | null };
   onOpenApps: () => void;
   onOpenAutomations: () => void;
   onOpenMemory: () => void;
+  onOpenBots: () => void;
   onSettingsIntent?: () => void;
   onOpenSearch: () => void;
   activeUtility?: "apps" | "automations" | "memory" | null;
@@ -125,7 +130,7 @@ export function Sidebar(props: SidebarProps) {
   const collapseLabel = t("sidebar.collapse");
   const apple = isApplePlatform();
   const activeUtilityId = props.activeUtility ? `utility:${props.activeUtility}` : null;
-  const { archivedCount, desktopDock, onOpenSearch, onToggleArchived, showArchived } = props;
+  const { archivedCount, desktopDock, onOpenBots, onOpenSearch, onToggleArchived, showArchived } = props;
   const footerActionProps = { collapsed, dockLabel: desktopDock, onIntent: props.onSettingsIntent, tooltipSide: "top" } as const;
   const actionInset = desktopDock || collapsed ? "px-3" : "px-2";
 
@@ -140,6 +145,13 @@ export function Sidebar(props: SidebarProps) {
         onClick={onOpenSearch}
         icon={<SearchIcon className="h-4 w-4" />}
       />
+      <SidebarActionButton
+        collapsed={collapsed}
+        dockLabel={desktopDock}
+        label={t("sidebar.bots")}
+        onClick={onOpenBots}
+        icon={<Bot className="h-4 w-4" />}
+      />
       {archivedCount ? (
         <SidebarActionButton
           collapsed={collapsed}
@@ -150,7 +162,18 @@ export function Sidebar(props: SidebarProps) {
         />
       ) : null}
     </div>
-  ), [actionInset, apple, archivedCount, collapsed, desktopDock, onOpenSearch, onToggleArchived, showArchived, t]);
+  ), [
+    actionInset,
+    apple,
+    archivedCount,
+    collapsed,
+    desktopDock,
+    onOpenBots,
+    onOpenSearch,
+    onToggleArchived,
+    showArchived,
+    t,
+  ]);
 
   return (
     <nav
@@ -280,6 +303,9 @@ export function Sidebar(props: SidebarProps) {
             onToggleGroup={props.onToggleGroup}
             onRequestRenameProject={props.onRequestRenameProject}
             onNewChatInProject={props.onNewChatInProject}
+            onNewChatWithBot={props.onNewChatWithBot}
+            bots={props.bots}
+            botAvatarToken={props.botAvatarToken}
             pinnedKeys={props.pinnedKeys}
             archivedKeys={props.archivedKeys}
             pinnedPaneKeys={props.pinnedPaneKeys}

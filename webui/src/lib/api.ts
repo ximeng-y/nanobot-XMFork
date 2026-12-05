@@ -1,6 +1,15 @@
 import { isContextGraph, isContextInspection } from "@/lib/context-graph";
 import { isCompactionPhase, isCompactionReason } from "../../../packages/client-events/notifications";
 import type {
+  BotAvatarInput,
+  BotDetail,
+  BotMutationInput,
+  BotMutationPayload,
+  BotsPayload,
+  BotSyncMemoryMode,
+  BotSyncMemoryPayload,
+} from "./bots-types";
+import type {
   AutomationChatsPayload,
   AutomationChatUpdate,
   AutomationsPayload,
@@ -64,6 +73,7 @@ import type {
   WebuiThreadTraceDetailPayload,
   WorkspaceScopePayload,
 } from "./types";
+import { readBotSessionFields, type BotSessionFields } from "./bot-session";
 import { fetchWithTimeout } from "./http";
 import { isSubagentTask } from "./subagent-tasks";
 
@@ -120,6 +130,8 @@ export interface MemoryPayload {
   imports: MemoryImportEntry[];
   max_import_bytes: number;
 }
+
+export type MemoryScope = "global" | `bot:${string}`;
 
 export interface MemoryDocumentPayload {
   path: string;
@@ -268,7 +280,7 @@ function parseSessionMemoryState(value: unknown): SessionMemoryState | undefined
 export async function listSessions(
   token: string,
   base: string = "",
-): Promise<ChatSummary[]> {
+): Promise<Array<ChatSummary & BotSessionFields>> {
   type Row = {
     key: string;
     created_at: string | null;
@@ -282,6 +294,12 @@ export async function listSessions(
     workspace_scope?: WorkspaceScopePayload | null;
     project_locked?: boolean;
     handle?: SessionHandle | null;
+    bot_id?: string | null;
+    bot_name?: string | null;
+    bot_deleted?: boolean;
+    bot_locked?: boolean;
+    read_only?: boolean;
+    source_channel?: string;
     session_memory?: SessionMemoryState;
   };
   const body = await request<{ sessions: Row[] }>(
@@ -307,6 +325,7 @@ export async function listSessions(
       workspaceScope: s.workspace_scope ?? null,
       projectLocked: s.project_locked ?? true,
       handle,
+      ...readBotSessionFields(s),
       ...(sessionMemory ? { sessionMemory } : {}),
     };
   });
@@ -1009,9 +1028,11 @@ export function deleteManagedAttachments(
 export function fetchMemory(
   token: string,
   base: string = "",
+  scope: MemoryScope = "global",
 ): Promise<MemoryPayload> {
+  const params = new URLSearchParams({ scope });
   return request<MemoryPayload>(
-    `${base}/api/memory`,
+    `${base}/api/memory?${params}`,
     token,
     undefined,
     API_READ_TIMEOUT_MS,
@@ -1022,8 +1043,9 @@ export function fetchMemoryDocument(
   token: string,
   path: string,
   base: string = "",
+  scope: MemoryScope = "global",
 ): Promise<MemoryDocumentPayload> {
-  const params = new URLSearchParams({ path });
+  const params = new URLSearchParams({ path, scope });
   return request<MemoryDocumentPayload>(
     `${base}/api/memory/document?${params}`,
     token,
@@ -1036,8 +1058,9 @@ export function fetchMemoryImport(
   token: string,
   id: string,
   base: string = "",
+  scope: MemoryScope = "global",
 ): Promise<MemoryImportPreviewPayload> {
-  const params = new URLSearchParams({ id });
+  const params = new URLSearchParams({ id, scope });
   return request<MemoryImportPreviewPayload>(
     `${base}/api/memory/import?${params}`,
     token,
@@ -1050,24 +1073,188 @@ export function importMemoryFile(
   transport: WebUIMutationTransport,
   name: string,
   contentBase64: string,
+  scope: MemoryScope = "global",
 ): Promise<MemoryImportPayload> {
   return mutation<MemoryImportPayload>(
     transport,
     "memory.import",
-    { name, content_base64: contentBase64 },
+    { name, content_base64: contentBase64, scope },
   );
 }
 
 export function deleteArchivedMemoryImports(
   transport: WebUIMutationTransport,
   ids: string[],
+  scope: MemoryScope = "global",
 ): Promise<MemoryArchiveDeletePayload> {
   return mutation<MemoryArchiveDeletePayload>(
     transport,
     "memory.archive.delete",
-    { ids },
+    { ids, scope },
   );
 }
+
+export function fetchBots(
+  token: string,
+  base: string = "",
+): Promise<BotsPayload> {
+  return request<BotsPayload>(
+    `${base}/api/bots`,
+    token,
+    undefined,
+    API_READ_TIMEOUT_MS,
+  );
+}
+
+export function fetchBot(
+  token: string,
+  id: string,
+  base: string = "",
+): Promise<BotDetail> {
+  return request<BotDetail>(
+    `${base}/api/bots/${encodeURIComponent(id)}`,
+    token,
+    undefined,
+    API_READ_TIMEOUT_MS,
+  );
+}
+
+export async function fetchBotAvatarBlob(
+  token: string,
+  botId: string,
+  version: string,
+  base: string = "",
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const query = new URLSearchParams({ v: version });
+  const res = await fetchWithTimeout(
+    `${base}/api/bots/${encodeURIComponent(botId)}/avatar?${query}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      credentials: "same-origin",
+      signal,
+    },
+    API_READ_TIMEOUT_MS,
+  );
+  if (!res.ok) {
+    const text = typeof res.text === "function" ? (await res.text()).trim() : "";
+    throw new ApiError(res.status, text || `HTTP ${res.status}`);
+  }
+  const contentType = (res.headers?.get?.("content-type") ?? "").toLowerCase();
+  if (contentType && !contentType.startsWith("image/")) {
+    throw new ApiError(res.status, "Gateway returned a non-image avatar response.");
+  }
+  return await res.blob();
+}
+
+export async function fetchBotAvatarPreviewBlob(
+  token: string,
+  seed: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const query = new URLSearchParams({ seed });
+  const res = await fetchWithTimeout(
+    `/api/bots/avatar-preview?${query}`,
+    { headers: { Authorization: `Bearer ${token}` }, credentials: "same-origin", signal },
+    API_READ_TIMEOUT_MS,
+  );
+  if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`);
+  if (!(res.headers.get("content-type") ?? "").toLowerCase().startsWith("image/svg+xml")) {
+    throw new ApiError(res.status, "Gateway returned a non-SVG avatar preview.");
+  }
+  return res.blob();
+}
+
+export function createBot(
+  transport: WebUIMutationTransport,
+  input: BotMutationInput,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.create",
+    { ...input },
+    API_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function updateBot(
+  transport: WebUIMutationTransport,
+  botId: string,
+  input: Omit<BotMutationInput, "avatar"> & { avatar?: BotAvatarInput },
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.update",
+    { bot_id: botId, ...input },
+    API_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function duplicateBot(
+  transport: WebUIMutationTransport,
+  sourceBotId: string,
+  name?: string,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.duplicate",
+    {
+      source_bot_id: sourceBotId,
+      ...(name === undefined ? {} : { name }),
+    },
+    API_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function deleteBot(
+  transport: WebUIMutationTransport,
+  botId: string,
+  deleteWorkspaceDir: boolean = false,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.delete",
+    { bot_id: botId, delete_workspace_dir: deleteWorkspaceDir },
+    API_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function updateBotAvatar(
+  transport: WebUIMutationTransport,
+  botId: string,
+  avatar: BotAvatarInput,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.avatar.update",
+    { bot_id: botId, avatar },
+    PACKAGE_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function syncBotMemory(
+  transport: WebUIMutationTransport,
+  botId: string,
+  mode: BotSyncMemoryMode,
+): Promise<BotSyncMemoryPayload> {
+  return mutation<BotSyncMemoryPayload>(
+    transport,
+    "bots.sync_memory_to_global",
+    { bot_id: botId, mode },
+    PACKAGE_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export type {
+  BotAvatarInput,
+  BotDetail,
+  BotMutationInput,
+  BotMutationPayload,
+  BotsPayload,
+  BotSummary,
+  BotSyncMemoryMode,
+  BotSyncMemoryPayload,
+} from "./bots-types";
 
 export function updateManagedAttachmentSettings(
   transport: WebUIMutationTransport,
@@ -1412,7 +1599,7 @@ export async function configureChannel(
   transport: WebUIMutationTransport,
   name: string,
   values: Record<string, string | null>,
-  options: { enable?: boolean; instanceId?: string } = {},
+  options: { enable?: boolean; instanceId?: string; botId?: string } = {},
 ): Promise<ChannelConfigurePayload> {
   return mutation<ChannelConfigurePayload>(
     transport,
@@ -1422,6 +1609,7 @@ export async function configureChannel(
       values,
       ...(options.enable !== undefined ? { enable: options.enable } : {}),
       ...(options.instanceId ? { instance_id: options.instanceId } : {}),
+      ...(options.botId ? { bot_id: options.botId } : {}),
     },
     PACKAGE_MUTATION_TIMEOUT_MS,
   );

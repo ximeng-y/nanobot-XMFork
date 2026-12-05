@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { Profiler, StrictMode, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -10,13 +11,16 @@ import { ToastProvider } from "@/components/ui/toast";
 import i18n from "@/i18n";
 import { ComposerDraftStore, clearStoredComposerDrafts } from "@/lib/composer-draft";
 import { CLI_APPS_CHANGED_EVENT } from "@/lib/cli-app-events";
-import type { CanonicalRunSnapshot, StreamError } from "@/lib/nanobot-client";
+import type { BotSessionFields } from "@/lib/bot-session";
+import type { BotSummary } from "@/lib/bots-types";
+import { NanobotClient, type CanonicalRunSnapshot, type StreamError } from "@/lib/nanobot-client";
 import { webuiThreadCache } from "@/lib/webui-thread-cache";
 import { ThreadMessageCache } from "@/lib/thread-message-cache";
 import { ThreadTranscript } from "@/lib/thread-transcript";
 import { persistedCanonicalRunState } from "@/lib/canonical-run-snapshot";
 import { ClientProvider } from "@/providers/ClientProvider";
 import type {
+  ChatSummary,
   CliAppsPayload,
   ConnectionStatus,
   SettingsPayload,
@@ -48,8 +52,9 @@ async function openMessageActions(text: string): Promise<HTMLElement> {
   return screen.findByRole("dialog", { name: "Message actions" });
 }
 
-function makeClient() {
+function makeClient(observeAutoAttach = false) {
   const { client: lifecycle, receive } = createStreamClient();
+  const attach = observeAutoAttach ? vi.spyOn(lifecycle, "attach") : vi.fn();
   const errorHandlers = new Set<(err: StreamError) => void>();
   const statusHandlers = new Set<(status: ConnectionStatus) => void>();
   const runtimeModelHandlers = new Set<
@@ -111,6 +116,7 @@ function makeClient() {
     fenceCanonicalCompletedTurns: lifecycle.fenceCanonicalCompletedTurns.bind(lifecycle),
     getGoalState: lifecycle.getGoalState.bind(lifecycle),
     onTranscript: lifecycle.onTranscript.bind(lifecycle),
+    onExternalSessionUpdate: lifecycle.onExternalSessionUpdate.bind(lifecycle),
     onChat: lifecycle.onChat.bind(lifecycle),
     onError: (handler: (err: StreamError) => void) => {
       errorHandlers.add(handler);
@@ -135,6 +141,9 @@ function makeClient() {
       for (const h of statusHandlers) h(status);
     },
     _emitChat(_chatId: string, ev: import("@/lib/types").InboundEvent) { receive(ev); },
+    _emitExternalSessionUpdate(sessionKey: string) {
+      receive({ event: "session_updated", session_key: sessionKey } as unknown as import("@/lib/types").InboundEvent);
+    },
     _emitRuntimeModelUpdate(modelName: string | null, modelPreset?: string | null) {
       for (const h of runtimeModelHandlers) h(modelName, modelPreset);
     },
@@ -142,10 +151,13 @@ function makeClient() {
       for (const h of sessionUpdateHandlers) h(chatId, scope);
     },
     sendMessage,
+    sendUserShellCommand: vi.fn(lifecycle.sendUserShellCommand.bind(lifecycle)),
+    setBot: vi.fn(),
     sendSystemCommand: vi.fn().mockResolvedValue(undefined),
     newChat: vi.fn(),
     forkChat: vi.fn(),
-    attach: vi.fn(),
+    attach,
+    cancelAutoAttach: vi.fn((chatId: string) => lifecycle.cancelAutoAttach(chatId)),
     connect: vi.fn(),
     close: vi.fn(),
     updateUrl: vi.fn(),
@@ -196,6 +208,35 @@ function session(chatId: string, modelPreset?: string | null) {
     preview: "",
     modelPreset,
   };
+}
+
+function botSummary(overrides: Partial<BotSummary> = {}): BotSummary {
+  return {
+    id: "default",
+    name: "Default Bot",
+    kind: "default",
+    channel_origin: null,
+    avatar: { type: "svg", file: "", seed: "default", version: "v1" },
+    default_model_preset: null,
+    default_model_missing: false,
+    access_mode: "restricted",
+    memory: { use_global: true, contribute_global: false, enable_local: false },
+    persona_summary: "",
+    bound_channels: [],
+    has_local_memory: false,
+    created_at: "2026-12-05T00:00:00Z",
+    updated_at: "2026-12-05T00:00:00Z",
+    deleted_at: null,
+    ...overrides,
+  };
+}
+
+function botSession(
+  chatId: string,
+  fields: BotSessionFields & Partial<ChatSummary>,
+  modelPreset?: string | null,
+): ChatSummary & BotSessionFields {
+  return { ...session(chatId, modelPreset), ...fields } as ChatSummary & BotSessionFields;
 }
 
 function transcriptFromSimpleMessages(
@@ -499,6 +540,520 @@ describe("ThreadShell", () => {
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Switch model" }), { key: "Escape" });
   }
 
+  it("shows the default Bot welcome and keeps a manual draft model ahead of Bot defaults", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const settings = settingsWithFastPreset();
+    const flashBot = botSummary({
+      id: "default",
+      name: "Flash Bot",
+      default_model_preset: "fast",
+      persona_summary: "Answers quickly.",
+    });
+    const baselineBot = botSummary({
+      id: "baseline",
+      name: "Baseline Bot",
+      default_model_preset: "default",
+    });
+    const coldBot = botSummary({
+      id: "cold",
+      name: "Cold Bot",
+      default_model_preset: "default",
+    });
+    render(wrap(client, (
+      <ThreadShell
+        session={null}
+        title="New chat"
+        onToggleSidebar={() => {}}
+        bots={[flashBot, baselineBot, coldBot]}
+        defaultBotId="default"
+        settingsSnapshot={settings}
+      />
+    )));
+
+    const welcome = await screen.findByTestId("bot-welcome-card");
+    expect(within(welcome).getByRole("heading", { name: "Flash Bot" })).toBeInTheDocument();
+    expect(within(welcome).getByText("Answers quickly.")).toBeInTheDocument();
+    expect(within(welcome).getByText("Model: fast")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Choose Bot. Current: Flash Bot" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Baseline Bot/ }));
+    await waitFor(() => expect(within(welcome).getByText("Model: Default")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: "Default" }));
+    await user.click(await screen.findByRole("option", { name: /^fast\b/i }));
+    await waitFor(() => expect(within(welcome).getByText("Model: fast")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: "Choose Bot. Current: Baseline Bot" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Cold Bot/ }));
+    expect(within(welcome).getByRole("heading", { name: "Cold Bot" })).toBeInTheDocument();
+    expect(within(welcome).getByText("Model: fast")).toBeInTheDocument();
+  });
+
+  it("keeps an explicit session model ahead of the Bot default", async () => {
+    const client = makeClient();
+    const settings = settingsWithFastPreset();
+    const bot = botSummary({ id: "default", name: "Flash Bot", default_model_preset: "fast" });
+    render(wrap(client, (
+      <ThreadShell
+        session={botSession("explicit-model", { botId: "default", botLocked: true }, "default")}
+        title="Existing chat"
+        onToggleSidebar={() => {}}
+        bots={[bot]}
+        defaultBotId="default"
+        settingsSnapshot={settings}
+      />
+    )));
+
+    const welcome = await screen.findByTestId("bot-welcome-card");
+    expect(within(welcome).getByText("Model: Default")).toBeInTheDocument();
+  });
+
+  it("passes the draft Bot selection into first-message creation", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const onCreateChat = vi.fn().mockResolvedValue("chat-new");
+    const defaultBot = botSummary();
+    const researchBot = botSummary({
+      id: "research",
+      name: "Research Bot",
+      access_mode: "full",
+    });
+    render(wrap(client, (
+      <ThreadShell
+        session={null}
+        title="New chat"
+        onToggleSidebar={() => {}}
+        bots={[defaultBot, researchBot]}
+        defaultBotId="default"
+        onCreateChat={onCreateChat}
+      />
+    )));
+
+    await user.click(screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Research Bot/ }));
+    fireEvent.change(screen.getByLabelText("Message input"), {
+      target: { value: "research this" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    await waitFor(() => expect(onCreateChat).toHaveBeenCalledWith(
+      null,
+      "research this",
+      null,
+      { botId: "research", accessMode: "full" },
+    ));
+  });
+
+  it.each(["research this", "!echo do-not-run"])("review regression: blocks a vanished draft Bot for Enter and special sends, preserving %s", async (content) => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const onCreateChat = vi.fn().mockResolvedValue(null);
+    const defaultBot = botSummary();
+    const researchBot = botSummary({ id: "research", name: "Research Bot", kind: "custom" });
+    const view = (bots: BotSummary[], currentSession: ChatSummary | null = null) => wrap(client, <ThreadShell
+      session={currentSession} title="New chat" onToggleSidebar={() => {}}
+      bots={bots} defaultBotId="default" onCreateChat={onCreateChat}
+    />);
+    const { rerender } = render(view([defaultBot, researchBot]));
+    await user.click(screen.getByTestId("bot-selector"));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Research Bot/ }));
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: content } });
+    rerender(view([defaultBot]));
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose another Bot before sending");
+    const sendLabel = content.startsWith("!") ? "Run Shell command" : "Send message";
+    expect(screen.getByRole("button", { name: sendLabel })).toBeDisabled();
+    fireEvent.keyDown(screen.getByLabelText("Message input"), { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: sendLabel }));
+    expect(onCreateChat).not.toHaveBeenCalled();
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    expect(client.sendUserShellCommand).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Message input")).toHaveValue(content);
+    expect(screen.getByTestId("bot-selector")).not.toBeDisabled();
+    await user.click(screen.getByTestId("bot-selector"));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Default Bot/ }));
+    expect(screen.queryByText(/Choose another Bot before sending/)).not.toBeInTheDocument();
+    onCreateChat.mockResolvedValue("valid-new");
+    fireEvent.keyDown(screen.getByLabelText("Message input"), { key: "Enter" });
+    await waitFor(() => expect(onCreateChat).toHaveBeenCalledWith(
+      null, content, null, { botId: "default", accessMode: "restricted" },
+    ));
+    rerender(view([defaultBot], session("valid-new")));
+    if (content.startsWith("!")) {
+      await waitFor(() => expect(client.sendUserShellCommand).toHaveBeenCalledWith(
+        "valid-new", content,
+        expect.objectContaining({ userShell: true, startsNewRun: false, turnId: expect.any(String) }),
+      ));
+      expect(client.sendUserShellCommand).toHaveBeenCalledOnce();
+      await act(async () => {
+        client._emitChat("valid-new", {
+          event: "message_accepted", chat_id: "valid-new",
+          turn_id: client.sendUserShellCommand.mock.calls[0][2]!.turnId!,
+          starts_turn: false,
+        });
+        await client.sendUserShellCommand.mock.results[0].value;
+      });
+      expect(client.sendMessage).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expectSendMessageWithTurn(client, "valid-new", content));
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("review regression: holds the landing first send when its Bot disappears during topic creation", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    let finishCreate!: (chatId: string) => void;
+    const onCreateChat = vi.fn(() => new Promise<string>((resolve) => { finishCreate = resolve; }));
+    const defaultBot = botSummary();
+    const customBot = botSummary({ id: "research", name: "Research Bot", kind: "custom" });
+    const settings = settingsWithFastPreset();
+    const newChat = botSession("pending-landing", { botId: "research", projectLocked: false });
+    const view = (currentSession: ChatSummary | null, deleted: boolean) => wrap(client, <ThreadShell
+      session={currentSession} title="New topic" onToggleSidebar={() => {}}
+      bots={deleted ? [defaultBot] : [defaultBot, customBot]}
+      deletedBotIds={new Set(deleted ? ["research"] : [])}
+      draftBot={{ botId: "research" }} onCreateChat={onCreateChat}
+      settingsSnapshot={settings}
+    />);
+    const { rerender } = render(view(null, false));
+    fireEvent.click(await screen.findByRole("button", { name: "Default" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^fast\b/i }));
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "Pending first draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onCreateChat).toHaveBeenCalledWith(
+      null, "Pending first draft", "fast", { botId: "research", accessMode: "restricted" },
+    );
+    await act(async () => {
+      rerender(view(newChat, true));
+      finishCreate("pending-landing");
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose another Bot before sending");
+    expect(client.sendSystemCommand).not.toHaveBeenCalled();
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    await user.click(screen.getByTestId("bot-selector"));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Default Bot/ }));
+    await waitFor(() => expectSendMessageWithTurn(client, "pending-landing", "Pending first draft"));
+    expect(client.setBot).toHaveBeenCalledWith("pending-landing", "default", "restricted");
+    expect(client.sendSystemCommand).toHaveBeenCalledWith("pending-landing", "/model fast");
+    expect(client.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows a locked writable chat to send when the Bot directory is not loaded and deletion is not explicit", async () => {
+    const client = makeClient();
+    const lockedSession = botSession("locked-writable", {
+      botId: "research",
+      botLocked: true,
+      botDeleted: false,
+      readOnly: false,
+    });
+    render(wrap(client, <ThreadShell
+      session={lockedSession} title="Locked writable" onToggleSidebar={() => {}}
+      bots={[]} defaultBotId="default"
+    />));
+
+    const input = await screen.findByLabelText("Message input");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "still writable" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expectSendMessageWithTurn(client, "locked-writable", "still writable"));
+  });
+
+  it("review regression: retains an unconsumed pending special send until the missing Bot is reselected", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const consumed = vi.fn();
+    const pending = {
+      id: "pending-bot-reselection", chatId: "pending-chat", content: "Create a reminder",
+      options: { intent: "create_automation" as const },
+    };
+    render(wrap(client, <ThreadShell
+      session={botSession("pending-chat", { botId: "missing", botLocked: false, projectLocked: false })}
+      title="Pending chat" onToggleSidebar={() => {}}
+      bots={[botSummary()]} defaultBotId="default" deletedBotIds={new Set(["missing"])}
+      pendingFirstMessage={pending} onPendingFirstMessageConsumed={consumed}
+    />));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Choose another Bot before sending");
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    expect(consumed).not.toHaveBeenCalled();
+    await user.click(screen.getByTestId("bot-selector"));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Default Bot/ }));
+    await waitFor(() => expect(client.sendMessage).toHaveBeenCalledWith(
+      "pending-chat", pending.content, undefined, expect.objectContaining({ intent: "create_automation" }),
+    ));
+    expect(client.setBot).toHaveBeenCalledWith("pending-chat", "default", "restricted");
+    expect(consumed).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["full", "restricted", "Full Access"],
+    ["restricted", "full", "Default Permission"],
+  ] as const)("review regression: existing scope %s overrides Bot default %s", async (actualMode, botDefault, label) => {
+    const client = makeClient();
+    const bot = botSummary({ access_mode: botDefault });
+    render(wrap(client, <ThreadShell
+      session={botSession("scope-chat", { botId: "default" })}
+      title="Scope chat" onToggleSidebar={() => {}} bots={[bot]} defaultBotId="default"
+      workspaceScope={{ project_path: "/bots/default", access_mode: actualMode, restrict_to_workspace: actualMode === "restricted" }}
+    />));
+    expect(await screen.findByRole("button", { name: `Workspace access mode: ${label}` })).toBeInTheDocument();
+  });
+
+  it("review regression: keeps explicit draft permission ahead of refreshed Bot defaults", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const onCreateChat = vi.fn().mockResolvedValue(null);
+    const bot = botSummary({ access_mode: "full" });
+    const view = () => wrap(client, <ThreadShell session={null} title="New chat"
+      onToggleSidebar={() => {}} bots={[{ ...bot }]} defaultBotId="default" onCreateChat={onCreateChat}
+    />);
+    const { rerender } = render(view());
+    await user.click(screen.getByRole("button", { name: "Workspace access mode: Full Access" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Default Permission" }));
+    rerender(view());
+    expect(screen.getByRole("button", { name: "Workspace access mode: Default Permission" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "restricted draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(onCreateChat).toHaveBeenCalledWith(
+      null, "restricted draft", null, { botId: "default", accessMode: "restricted" },
+    ));
+  });
+
+  it.each([
+    ["weixin:account:group-1", true],
+    ["websocket:deleted-chat", false],
+  ])("review regression: real onChat never attaches read-only %s while HTTP paging and refresh remain usable", async (key, external) => {
+    const client = makeClient(true);
+    const reads: URL[] = [];
+    let latestReads = 0;
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (!url.pathname.endsWith("/webui-thread")) return new Response(null, { status: 404 });
+      reads.push(url);
+      const older = url.searchParams.get("before") === "older";
+      const content = older ? "Older read-only history" : ++latestReads === 1 ? "Latest read-only history" : "Refreshed read-only history";
+      return httpJson({
+        ...transcriptFromSimpleMessages([{ role: "assistant", content, turnId: older ? "older-turn" : "latest-turn" }]),
+        page: { before_cursor: older ? null : "older", has_more_before: !older },
+      });
+    });
+    const readonlySession: ChatSummary = {
+      ...session(external ? key : "deleted-chat"), key,
+      channel: external ? "weixin" : "websocket", sourceChannel: external ? "weixin" : "websocket",
+      readOnly: true, botDeleted: !external,
+    };
+    const { container, rerender } = render(wrap(client, <ThreadShell
+      session={readonlySession} title="Read-only" onToggleSidebar={() => {}}
+    />));
+    await screen.findByText("Latest read-only history");
+    expect(client.attach).not.toHaveBeenCalled();
+    const scroller = container.querySelector(".thread-message-viewport")!;
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 2400 }, clientHeight: { configurable: true, value: 600 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    fireEvent.keyDown(scroller, { key: "Home" });
+    await screen.findByText("Older read-only history");
+    await act(async () => client._emitExternalSessionUpdate(`${key}:unrelated`));
+    expect(latestReads).toBe(1);
+    await act(async () => client._emitExternalSessionUpdate(key));
+    await screen.findByText("Refreshed read-only history");
+    expect(reads.every((url) => url.pathname === `/api/sessions/${encodeURIComponent(key)}/webui-thread`)).toBe(true);
+    expect(client.attach).not.toHaveBeenCalled();
+    rerender(wrap(client, <ThreadShell session={session("writable-chat")}
+      title="Writable" onToggleSidebar={() => {}}
+    />));
+    await screen.findByLabelText("Message input");
+    expect(client.attach).toHaveBeenCalledWith("writable-chat");
+  });
+
+  it.each([
+    {
+      label: "session row",
+      readOnly: true,
+      botDeleted: true,
+      deletedBotIds: [] as string[],
+    },
+    {
+      label: "deleted Bot directory",
+      readOnly: false,
+      botDeleted: false,
+      deletedBotIds: ["research"],
+    },
+  ])("stops reattaching a chat made read-only by its $label while keeping other live chats", async ({
+    readOnly,
+    botDeleted,
+    deletedBotIds,
+  }) => {
+    class ReconnectingSocket {
+      readyState = 0;
+      sent: string[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((event?: { code?: number }) => void) | null = null;
+
+      send(data: string) {
+        this.sent.push(data);
+      }
+
+      close() {
+        this.readyState = 3;
+        this.onclose?.();
+      }
+
+      open() {
+        this.readyState = 1;
+        this.onopen?.();
+      }
+
+      drop() {
+        this.readyState = 3;
+        this.onclose?.({ code: 1006 });
+      }
+
+      receive(payload: unknown) {
+        this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+      }
+    }
+
+    const sockets: ReconnectingSocket[] = [];
+    const client = new NanobotClient({
+      url: "ws://test",
+      reconnect: true,
+      maxBackoffMs: 5,
+      socketFactory: () => {
+        const socket = new ReconnectingSocket();
+        sockets.push(socket);
+        return socket as unknown as WebSocket;
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({}),
+    } as Response);
+    client.connect();
+    const firstSocket = sockets[0]!;
+    firstSocket.open();
+
+    const writableSession = botSession("converted-chat", {
+      botId: "research",
+      botLocked: true,
+    });
+    const readonlySession = {
+      ...writableSession,
+      readOnly,
+      botDeleted,
+    };
+    try {
+      const view = (session: typeof writableSession, deletedIds: ReadonlySet<string>) => (
+        <ClientProvider client={client} token="tok" modelName={null}
+          ingressLimits={INGRESS_LIMITS} webuiCapabilities={[]}>
+          <ThreadShell session={session} title="Converted" onToggleSidebar={() => {}}
+            deletedBotIds={deletedIds} />
+        </ClientProvider>
+      );
+      const backgroundHandler = vi.fn();
+      client.onChat("background-chat", backgroundHandler);
+      const rendered = render(view(writableSession, new Set()));
+      await waitFor(() => {
+        expect(firstSocket.sent.map((frame) => JSON.parse(frame))).toEqual(expect.arrayContaining([
+          { type: "attach", chat_id: "converted-chat" },
+          { type: "attach", chat_id: "background-chat" },
+        ]));
+      });
+
+      rendered.rerender(view(readonlySession, new Set(deletedBotIds)));
+      await screen.findByTestId("thread-readonly-notice");
+      await act(async () => {
+        firstSocket.receive({ event: "attached", chat_id: "converted-chat", live_turn_ids: [] });
+        firstSocket.drop();
+      });
+      await waitFor(() => expect(sockets.length).toBeGreaterThan(1));
+      const secondSocket = sockets.at(-1)!;
+      await act(async () => secondSocket.open());
+
+      expect(secondSocket.sent.map((frame) => JSON.parse(frame))).toEqual([
+        { type: "attach", chat_id: "background-chat" },
+      ]);
+      await act(async () => {
+        secondSocket.receive({ event: "message", chat_id: "background-chat", text: "still live" });
+      });
+      expect(backgroundHandler).toHaveBeenCalledWith(expect.objectContaining({ text: "still live" }));
+    } finally {
+      act(() => client.close());
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("updates an unlocked chat Bot and access mode through setBot", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const defaultBot = botSummary();
+    const researchBot = botSummary({
+      id: "research",
+      name: "Research Bot",
+      access_mode: "full",
+    });
+    render(wrap(client, (
+      <ThreadShell
+        session={botSession("bot-switch", {
+          botId: "default",
+          botLocked: false,
+          projectLocked: false,
+        })}
+        title="Existing chat"
+        onToggleSidebar={() => {}}
+        bots={[defaultBot, researchBot]}
+        defaultBotId="default"
+      />
+    )));
+
+    await user.click(screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Research Bot/ }));
+    await waitFor(() => expect(client.setBot).toHaveBeenCalledWith("bot-switch", "research", "full"));
+
+    await user.click(screen.getByRole("button", { name: "Workspace access mode: Full Access" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Default Permission" }));
+    await waitFor(() => expect(client.setBot).toHaveBeenLastCalledWith(
+      "bot-switch",
+      "research",
+      "restricted",
+    ));
+  });
+
+  it("does not switch a locked chat when a Bot is created and applies it to a new draft", async () => {
+    const client = makeClient();
+    const defaultBot = botSummary();
+    const researchBot = botSummary({ id: "research", name: "Research Bot" });
+    const lockedSession = {
+      ...session("locked-bot"),
+      botId: "default",
+      botLocked: true,
+      projectLocked: true,
+    };
+    const view = (currentSession: typeof lockedSession | null, createdBot: BotSummary | null) => wrap(
+      client,
+      <ThreadShell
+        session={currentSession}
+        title={currentSession ? "Locked chat" : "New chat"}
+        onToggleSidebar={() => {}}
+        bots={[defaultBot, researchBot]}
+        defaultBotId="default"
+        createdBot={createdBot}
+      />,
+    );
+    const { rerender } = render(view(lockedSession, researchBot));
+
+    expect(await screen.findByRole("button", { name: "Current Bot: Default Bot" })).toBeDisabled();
+    expect(client.setBot).not.toHaveBeenCalled();
+
+    rerender(view(null, researchBot));
+    expect(await screen.findByRole("button", { name: "Choose Bot. Current: Research Bot" })).toBeInTheDocument();
+    expect(client.setBot).not.toHaveBeenCalled();
+  });
+
   it("keeps model option choices local until sending, includes explicit false, and clears them on preset switch", async () => {
     localStorage.clear();
     const client = makeClient();
@@ -593,12 +1148,12 @@ describe("ThreadShell", () => {
     const dialog = await screen.findByRole("dialog", { name: "Search" });
     const input = within(dialog).getByRole("textbox", { name: "Search" });
     fireEvent.change(input, { target: { value: "seeded history" } });
-    await within(dialog).findByText("Seeded history");
+    await within(dialog).findByRole("button", { name: /Seeded history$/ });
     const readsBeforeSearch = fetch.mock.calls.length;
     fireEvent.change(input, { target: { value: "fresh needle" } });
     expect(within(dialog).getByText("No matching topics.")).toBeInTheDocument();
     act(() => client._emitChat(chatId, { event: "message", chat_id: chatId, text: "Fresh needle from the live stream" }));
-    await within(dialog).findByText("Fresh needle from the live stream");
+    await within(dialog).findByRole("button", { name: /Fresh needle from the live stream$/ });
     expect(fetch).toHaveBeenCalledTimes(readsBeforeSearch);
   });
 
@@ -2517,7 +3072,7 @@ describe("ThreadShell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
     await waitFor(() => expect(onCreateChat).toHaveBeenCalledTimes(1));
-    expect(onCreateChat).toHaveBeenCalledWith(null, "start for real", null);
+    expect(onCreateChat).toHaveBeenCalledWith(null, "start for real", null, undefined);
   });
 
   it("applies the selected landing preset before sending the first prompt", async () => {
@@ -2553,15 +3108,14 @@ describe("ThreadShell", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
+    expect(onCreateChat).toHaveBeenCalledWith(null, "use the selected model", "fast", undefined);
+    await act(async () => {
+      rerender(view(session("chat-new", "fast")));
+    });
     await waitFor(() => expect(client.sendSystemCommand).toHaveBeenCalledWith(
       "chat-new",
       "/model fast",
     ));
-    expect(onCreateChat).toHaveBeenCalledWith(null, "use the selected model", "fast");
-
-    await act(async () => {
-      rerender(view(session("chat-new", "fast")));
-    });
     fireEvent.focus(await screen.findByLabelText("fast"));
     expect(await screen.findByRole("tooltip")).toHaveTextContent("fast gpt-5.5 OpenAI Codex");
     fireEvent.blur(screen.getByLabelText("fast"));
@@ -6372,20 +6926,26 @@ describe("ThreadShell", () => {
     expect(screen.getByRole("option", { name: /Other project/i })).toBeInTheDocument();
   });
 
-  it.each([true, undefined])("locks saved topics with projectLocked=%s independently of displayed history", async (projectLocked) => {
+  it.each([true, undefined])("locks the saved topic Bot with projectLocked=%s independently of displayed history", async (projectLocked) => {
     const client = makeClient();
     const scope = { project_path: "/srv/alpha", project_name: "alpha", access_mode: "restricted" as const };
+    const bot = botSummary();
     const props = {
       title: "Project chat", onToggleSidebar: () => {}, workspaceScope: scope,
-      workspaceDefaultScope: scope, workspaceControls: { can_change_project: true },
-      onWorkspaceScopeChange: vi.fn(),
+      onWorkspaceScopeChange: vi.fn(), bots: [bot], defaultBotId: "default",
     };
-    const { rerender } = render(wrap(client, <ThreadShell {...props} session={{ ...session("project-chat"), projectLocked: false }} />));
-    expect(await screen.findByRole("button", { name: "Switch directory" })).toBeEnabled();
+    const { rerender } = render(wrap(client, <ThreadShell
+      {...props}
+      session={botSession("project-chat", { botId: "default", projectLocked: false })}
+    />));
+    expect(await screen.findByRole("button", { name: "Choose Bot. Current: Default Bot" })).toBeEnabled();
     expect(screen.getByTestId("thread-header")).not.toHaveTextContent("alpha");
 
-    rerender(wrap(client, <ThreadShell {...props} session={{ ...session("project-chat"), projectLocked }} />));
-    expect(screen.queryByRole("button", { name: "Switch directory" })).not.toBeInTheDocument();
+    rerender(wrap(client, <ThreadShell
+      {...props}
+      session={botSession("project-chat", { botId: "default", projectLocked })}
+    />));
+    expect(screen.getByRole("button", { name: "Current Bot: Default Bot" })).toBeDisabled();
     expect(screen.getByTestId("thread-header")).not.toHaveTextContent("alpha");
     expect(screen.getByRole("button", { name: "Workspace access mode: Default Permission" })).toBeEnabled();
   });

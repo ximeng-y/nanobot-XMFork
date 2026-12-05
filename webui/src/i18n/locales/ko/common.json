@@ -443,6 +443,7 @@
     "collapse": "사이드바 접기",
     "newChat": "새 주제",
     "searchAria": "검색",
+    "bots": "봇",
     "searchPlaceholder": "불러온 내용 검색",
     "searchResults": "결과",
     "noSearchResults": "일치하는 주제가 없습니다.",
@@ -1473,7 +1474,14 @@
       "install": "설치",
       "installChannel": "{{name}} 설치",
       "noInstallNeeded": "설치 필요 없음",
-      "installNeeded": "종속 항목 필요"
+      "installNeeded": "종속 항목 필요",
+      "botBinding": {
+        "title": "채팅 Bot",
+        "auto": "활성화할 때 전용 Bot 만들기",
+        "unbound": "아직 연결된 Bot이 없습니다. 이 채널을 활성화하면 전용 Bot이 생성되고 연결됩니다.",
+        "bound": "새 메시지는 이 Bot의 페르소나, 모델, 메모리를 사용합니다.",
+        "saveError": "Bot 연결을 저장하지 못했습니다: {{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "활성화됨",
@@ -1883,6 +1891,13 @@
     "messageEditCancel": "취소",
     "messageEditSave": "변경 사항 저장",
     "messageOperationFailed": "메시지를 업데이트하지 못했습니다. 다시 시도하거나 대화를 새로고침하세요.",
+    "readOnly": {
+      "title": "읽기 전용 기록",
+      "external": "이 대화는 {{channel}} 채널에서 시작되었습니다. 여기서는 기록을 볼 수 있으며 답장은 원래 채널에서 계속됩니다.",
+      "deletedBot": "이 Bot은 삭제되었습니다. 기록은 계속 볼 수 있지만 새 메시지 전송과 대화 변경은 비활성화됩니다.",
+      "generic": "이 대화는 읽기 전용입니다. 새 메시지 전송과 대화 변경은 비활성화됩니다.",
+      "channelFallback": "외부"
+    },
     "subagents": {
       "stopFailed": "이 작업을 중지할 수 없습니다.",
       "stopTask": "{{label}} 중지",
@@ -2255,7 +2270,18 @@
         "fullShort": "전체",
         "defaultDescription": "작업 디렉터리 안에서만 파일을 읽고 쓰며 명령을 실행합니다.",
         "fullDescription": "작업 디렉터리 밖의 파일 접근과 명령 실행을 허용합니다."
+      },
+      "bot": {
+        "selectorAria": "Bot 선택. 현재: {{name}}",
+        "currentAria": "현재 Bot: {{name}}",
+        "menuAria": "Bot 선택",
+        "locked": "대화가 시작되면 Bot이 잠깁니다. 다른 Bot을 사용하려면 새 대화를 시작하세요.",
+        "new": "새 Bot",
+        "empty": "Bot 선택"
       }
+    },
+    "botWelcome": {
+      "model": "모델: {{model}}"
     },
     "scrollToBottom": "맨 아래로 스크롤",
     "loadEarlier": "이전 메시지 불러오기",
@@ -2625,6 +2651,7 @@
     "layout": "레이아웃",
     "addPane": "창 추가",
     "paneLimit": "최대 {{count}}개 창",
+    "readOnlyPane": "읽기 전용 기록에는 대화 창을 추가할 수 없습니다",
     "deleteConversations": "그룹 내 모든 대화 삭제",
     "movePane": "{{title}} 창 이동",
     "movePaneHint": "드래그하여 이동. 방향키로도 이동 가능",
@@ -2734,6 +2761,11 @@
     "title": "메모리",
     "description": "현재 Agent의 상주 메모리와 Wiki를 보고, Markdown을 가져와 Dream이 정리하게 할 수 있습니다.",
     "scope": "현재 Agent 작업 공간",
+    "scopeSelect": {
+      "label": "메모리 범위",
+      "global": "전역 메모리",
+      "bot": "{{name}} 메모리"
+    },
     "refresh": "새로고침",
     "refreshing": "새로고침 중…",
     "tabs": {

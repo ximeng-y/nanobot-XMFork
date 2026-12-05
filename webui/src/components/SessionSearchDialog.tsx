@@ -8,6 +8,13 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { BotAvatar } from "@/components/bots/BotAvatar";
+import {
+  buildBotLookup,
+  resolveSessionBot,
+  type SessionBotIdentity,
+} from "@/lib/chat-groups";
+import type { BotSummary } from "@/lib/bots-types";
 import { deriveTitle, visibleSessionPreview } from "@/lib/format";
 import { findLoadedMessagePreview } from "@/lib/loaded-message-search";
 import type { ThreadMessageCache } from "@/lib/thread-message-cache";
@@ -21,12 +28,15 @@ interface SessionSearchDialogProps {
   loading: boolean;
   titleOverrides?: Record<string, string>;
   messageCache?: ThreadMessageCache;
+  bots?: readonly BotSummary[];
+  botAvatarToken?: string;
   onOpenChange: (open: boolean) => void;
   onSelect: (key: string) => void;
 }
 
 interface SessionSearchResult {
   session: ChatSummary;
+  bot: SessionBotIdentity;
   preview?: string;
 }
 
@@ -41,16 +51,22 @@ export function SessionSearchDialog({
   loading,
   titleOverrides = EMPTY_TITLE_OVERRIDES,
   messageCache,
+  bots,
+  botAvatarToken,
   onOpenChange,
   onSelect,
 }: SessionSearchDialogProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const inputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [query, setQuery] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const defaultBotName = i18n.resolvedLanguage?.startsWith("zh")
+    ? "默认 Bot"
+    : "Default Bot";
+  const botLookup = useMemo(() => buildBotLookup(bots), [bots]);
 
   const messageRevision = useSyncExternalStore(
     open && messageCache ? messageCache.subscribe : noSubscription,
@@ -60,24 +76,36 @@ export function SessionSearchDialog({
   const searchQuery = useDeferredValue(normalizedQuery);
   const searchRevision = useDeferredValue(messageRevision);
   const searchPending = searchQuery !== normalizedQuery || searchRevision !== messageRevision;
-  const searchableSessions = useMemo(() => sessions.map((session) => ({
-    session,
-    text: [titleOverrides[session.key], session.title, visibleSessionPreview(session.preview),
-      session.handle ? `@${session.handle.name}` : undefined]
-      .filter(Boolean).join(" ").toLowerCase(),
-  })), [sessions, titleOverrides]);
+  const searchableSessions = useMemo(() => sessions.map((session) => {
+    const bot = resolveSessionBot(session, botLookup, defaultBotName);
+    return {
+      session,
+      bot,
+      text: [
+        titleOverrides[session.key],
+        session.title,
+        visibleSessionPreview(session.preview),
+        session.handle ? `@${session.handle.name}` : undefined,
+        bot.name,
+        bot.channel,
+        bot.summary?.channel_origin,
+        ...(bot.summary?.bound_channels ?? []),
+      ]
+        .filter(Boolean).join(" ").toLowerCase(),
+    };
+  }), [botLookup, defaultBotName, sessions, titleOverrides]);
   const sessionResults = useMemo<SessionSearchResult[]>(() => {
     if (!open) return [];
-    if (!searchQuery) return sessions.map((session) => ({ session }));
+    if (!searchQuery) return searchableSessions.map(({ session, bot }) => ({ session, bot }));
     const terms = searchQuery.split(/\s+/).filter(Boolean);
-    return searchableSessions.flatMap(({ session, text }) => {
-      if (terms.every((term) => text.includes(term))) return [{ session }];
+    return searchableSessions.flatMap(({ session, bot, text }) => {
+      if (terms.every((term) => text.includes(term))) return [{ session, bot }];
       const preview = messageCache && findLoadedMessagePreview(
         messageCache.readLoadedMessages(session.chatId), searchQuery,
       );
-      return preview === undefined ? [] : [{ session, preview }];
+      return preview === undefined ? [] : [{ session, bot, preview }];
     });
-  }, [searchQuery, open, sessions, searchableSessions, messageCache, searchRevision]);
+  }, [searchQuery, open, searchableSessions, messageCache, searchRevision]);
   const itemCount = sessionResults.length;
   const rowHeight = 64;
   const windowStart = Math.max(0, Math.min(itemCount - 1, Math.floor(scrollTop / rowHeight) - 4));
@@ -212,7 +240,7 @@ export function SessionSearchDialog({
             ) : (
               <ul>
                 <li aria-hidden style={{ height: windowStart * rowHeight }} />
-                {sessionResults.slice(windowStart, windowEnd).map(({ session, preview: matchPreview }, offset) => {
+                {sessionResults.slice(windowStart, windowEnd).map(({ session, bot, preview: matchPreview }, offset) => {
                   const index = windowStart + offset;
                   const title = titleOverrides[session.key]?.trim() ||
                     session.title?.trim() ||
@@ -245,13 +273,33 @@ export function SessionSearchDialog({
                           <span className="block truncate text-[14px] font-medium leading-5">
                             {title}
                           </span>
-                          {showPreview ? (
-                            <span
-                              className="block truncate text-[12px] leading-4 text-muted-foreground"
-                            >
-                              {preview}
+                          <span
+                            data-session-search-bot
+                            className="flex min-w-0 items-center gap-1.5 text-[12px] leading-4 text-muted-foreground"
+                          >
+                            <BotAvatar
+                              botId={bot.id}
+                              version={bot.avatarVersion}
+                              seed={bot.avatarSeed}
+                              token={botAvatarToken}
+                              name={bot.name}
+                              className="h-4 w-4 rounded-[4px]"
+                            />
+                            <span className="max-w-32 shrink-0 truncate font-medium">
+                              {bot.name}
+                              {bot.deleted
+                                ? ` (${i18n.resolvedLanguage?.startsWith("zh") ? "已删除" : "Deleted"})`
+                                : ""}
                             </span>
-                          ) : null}
+                            {bot.channel ? (
+                              <span className="max-w-20 shrink-0 truncate rounded-full bg-muted px-1.5 py-0.5 text-[10px] leading-3">
+                                {bot.channel}
+                              </span>
+                            ) : null}
+                            {showPreview ? (
+                              <span className="min-w-0 truncate">· {preview}</span>
+                            ) : null}
+                          </span>
                         </span>
                         {active ? (
                           <span className="shrink-0 rounded-full bg-muted-foreground/10 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">

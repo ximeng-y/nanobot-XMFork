@@ -45,6 +45,99 @@ describe("ChatList", () => {
     vi.unstubAllGlobals();
   });
 
+  it("groups by bot while preserving archive, badge disclosure, and read-only history", async () => {
+    const onSelect = vi.fn();
+    const onToggleGroup = vi.fn();
+    const onNewChatWithBot = vi.fn();
+    const onRequestDeleteMany = vi.fn();
+    const props = {
+      sessions: [
+        session({ chatId: "local", title: "Local notes" }),
+        session({ chatId: "research", title: "Research notes", botId: "research", botName: "Research Bot",
+          handle: { id: "handle_00000000000000000000000000000001", name: "sage" } }),
+        session({ chatId: "external", title: "Channel notes", botId: "research", botName: "Research Bot",
+          sourceChannel: "telegram", readOnly: true, updatedAt: "2026-05-21T10:00:00Z" }),
+        session({ chatId: "pinned", title: "Pinned notes", botId: "research", botName: "Research Bot" }),
+        session({ chatId: "archived", title: "Archived notes", botId: "research", botName: "Research Bot" }),
+        session({ chatId: "deleted", title: "Old notes", botId: "old", botName: "Old Bot", botDeleted: true }),
+      ],
+      bots: [],
+      activeKey: "websocket:research",
+      pinnedKeys: ["websocket:pinned"],
+      archivedKeys: ["websocket:archived"],
+      showArchived: true,
+      onSelect,
+      onToggleGroup,
+      onNewChatWithBot,
+      onRequestDeleteMany,
+      onRequestDelete: vi.fn(),
+      onTogglePin: vi.fn(),
+      onRequestRename: vi.fn(),
+      onToggleArchive: vi.fn(),
+    };
+    const view = render(<ChatList {...props} />);
+
+    expect(screen.getAllByRole("region").map((region) => region.getAttribute("aria-label")))
+      .toEqual(["Pinned", "Default Bot", "Research Bot", "Archived", "Deleted Bots"]);
+    expect(within(screen.getByRole("region", { name: "Default Bot" })).getByText("Local notes"))
+      .toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Pinned" })).getByText("Pinned notes"))
+      .toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Archived" })).getByText("Archived notes"))
+      .toBeInTheDocument();
+    const researchGroup = screen.getByRole("region", { name: "Research Bot" });
+    const disclosure = within(researchGroup).getByRole("button", { name: "Research Bot (2)" });
+    expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    expect(within(researchGroup).getByText("telegram")).toBeInTheDocument();
+    fireEvent.click(within(researchGroup).getByRole("button", { name: "New topic" }));
+    expect(onNewChatWithBot).toHaveBeenCalledWith("research");
+    const deletedGroup = screen.getByRole("region", { name: "Deleted Bots" });
+    expect(within(deletedGroup).getByText("Old notes")).toBeInTheDocument();
+    expect(within(deletedGroup).queryByRole("button", { name: "New topic" })).not.toBeInTheDocument();
+    expect(within(deletedGroup).getByRole("button", { name: "Old Bot (Deleted)" }))
+      .toHaveAttribute("data-bot-deleted", "true");
+
+    const researchRow = within(researchGroup).getByRole("button", { name: "Research notes" })
+      .closest<HTMLElement>("[data-chat-row]")!;
+    const badge = within(researchRow).getByRole("button", { name: "Research Bot" });
+    fireEvent.pointerDown(badge, { pointerType: "touch" });
+    fireEvent.click(badge);
+    const bubble = await screen.findByRole("dialog");
+    expect(within(bubble).getByText("Research Bot")).toBeInTheDocument();
+    expect(within(bubble).getByText("@sage")).toBeInTheDocument();
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(badge);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    const externalButton = within(researchGroup).getByRole("button", { name: "Channel notes" });
+    const externalRow = externalButton.closest<HTMLElement>("[data-chat-row]")!;
+    expect(externalButton).toHaveAttribute("draggable", "false");
+    fireEvent.contextMenu(externalRow);
+    expect(screen.queryByRole("menuitem")).not.toBeInTheDocument();
+    expect(within(externalRow).getAllByRole("button")).toHaveLength(2);
+    fireEvent.click(externalButton);
+    expect(onSelect).toHaveBeenCalledWith("websocket:external");
+
+    fireEvent.contextMenu(researchRow);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Select" }));
+    fireEvent.click(externalButton);
+    expect(screen.getByText("1 selected")).toBeInTheDocument();
+    fireEvent.click(within(screen.getByTestId("delete-selection-bar")).getByRole("button", { name: "Delete" }));
+    expect(onRequestDeleteMany).toHaveBeenCalledWith([
+      { key: "websocket:research", label: "Research notes" },
+    ]);
+
+    fireEvent.click(disclosure);
+    expect(onToggleGroup).toHaveBeenCalledWith("bot:research");
+    view.rerender(<ChatList {...props} showArchived={false} collapsedGroups={{ "bot:research": true }} />);
+    const collapsed = screen.getByRole("region", { name: "Research Bot" });
+    expect(within(collapsed).getByRole("button", { name: "Research Bot (2)" }))
+      .toHaveAttribute("aria-expanded", "false");
+    expect(within(collapsed).queryByText("Research notes")).not.toBeInTheDocument();
+    expect(screen.queryByText("Archived notes")).not.toBeInTheDocument();
+    expect(screen.getByText("Old notes")).toBeInTheDocument();
+  });
+
   it("opens a conversation's existing actions from the row context menu", async () => {
     const onTogglePin = vi.fn();
     render(

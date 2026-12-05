@@ -10,17 +10,21 @@ import { localizedChannelDisplayName } from "@/components/settings/channels/Chan
 import { ChannelHelpMenu } from "@/components/settings/channels/ChannelHelpMenu";
 import { ChannelSetupPanel } from "@/components/settings/channels/ChannelSetupPanel";
 import { DismissibleStatusMessage, RestartRequiredNotice, SettingsGroup } from "@/components/settings/shared/SettingsControls";
-import type { NanobotFeaturesPayload } from "@/lib/types";
+import { configureChannel } from "@/lib/api";
+import type { BotSummary } from "@/lib/bots-types";
+import type { NanobotFeatureInfo, NanobotFeaturesPayload } from "@/lib/types";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { useClient } from "@/providers/ClientProvider";
 
 type ChannelFilter = "all" | "enabled";
 
 export function ChannelsSettings({
-  token, nanobotFeatures, loading, actionKey, chatAppsDocsUrl, showBrandLogos, query,
+  token, bots = [], nanobotFeatures, loading, actionKey, chatAppsDocsUrl, showBrandLogos, query,
   error, requiresRestartPending, onAction, onFeaturesUpdate, onDismissStatus,
   onRestart, isRestarting, onConfigureMcp, onBeforeCloseChange,
 }: {
   token: string;
+  bots?: readonly BotSummary[];
   nanobotFeatures: NanobotFeaturesPayload | null;
   loading: boolean;
   actionKey: string | null;
@@ -174,15 +178,105 @@ export function ChannelsSettings({
                 </DialogClose>
               </div>
               {error ? <DismissibleStatusMessage message={error} isError onDismiss={onDismissStatus} /> : null}
-              {selectedChannel ? <ChannelSetupPanel token={token} feature={selectedChannel} actionKey={actionKey}
-                showBrandLogos={showBrandLogos}
-                onAction={onAction} onFeaturesUpdate={onFeaturesUpdate} connectRequestId={connectRequestId}
-                onConfigureMcp={onConfigureMcp}
-                onBeforeCloseChange={setBeforeChannelClose} /> : null}
+              {selectedChannel ? <div className="space-y-3">
+                {selectedChannel.name !== "websocket" ? (
+                  <ChannelBotBinding
+                    feature={selectedChannel}
+                    bots={bots}
+                    onFeaturesUpdate={onFeaturesUpdate}
+                  />
+                ) : null}
+                <ChannelSetupPanel token={token} feature={selectedChannel} actionKey={actionKey}
+                  showBrandLogos={showBrandLogos}
+                  onAction={onAction} onFeaturesUpdate={onFeaturesUpdate} connectRequestId={connectRequestId}
+                  onConfigureMcp={onConfigureMcp}
+                  onBeforeCloseChange={setBeforeChannelClose} />
+              </div> : null}
             </div>
           </div>
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+type ChannelFeatureWithBot = NanobotFeatureInfo & { bot_id?: string | null };
+
+function ChannelBotBinding({
+  feature,
+  bots,
+  onFeaturesUpdate,
+}: {
+  feature: NanobotFeatureInfo;
+  bots: readonly BotSummary[];
+  onFeaturesUpdate: (payload: NanobotFeaturesPayload) => void;
+}) {
+  const { client } = useClient();
+  const { t } = useTranslation();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const botId = (feature as ChannelFeatureWithBot).bot_id ?? null;
+  const savedBotMissing = Boolean(botId && !bots.some((bot) => bot.id === botId));
+
+  const changeBot = async (nextBotId: string) => {
+    if (!nextBotId || nextBotId === botId || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const payload = await configureChannel(
+        client,
+        feature.name,
+        {},
+        { botId: nextBotId },
+      );
+      if (payload.nanobot_features) onFeaturesUpdate(payload.nanobot_features);
+    } catch (reason) {
+      const detail = reason instanceof Error && reason.message.trim()
+        ? reason.message.trim()
+        : String(reason);
+      setError(t("settings.channels.botBinding.saveError", { error: detail }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="rounded-panel bg-settings-surface p-6 pb-5">
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(12rem,18rem)] sm:items-start">
+        <div className="min-w-0">
+          <h3 className="text-ui-heading">{t("settings.channels.botBinding.title")}</h3>
+          <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
+            {botId
+              ? t("settings.channels.botBinding.bound")
+              : t("settings.channels.botBinding.unbound")}
+          </p>
+        </div>
+        <label className="min-w-0">
+          <span className="sr-only">{t("settings.channels.botBinding.title")}</span>
+          <select
+            value={botId ?? ""}
+            aria-label={t("settings.channels.botBinding.title")}
+            disabled={saving || (!botId && !bots.length)}
+            onChange={(event) => void changeBot(event.target.value)}
+            className="h-9 w-full rounded-control border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+          >
+            {!botId ? <option value="">{t("settings.channels.botBinding.auto")}</option> : null}
+            {savedBotMissing ? <option value={botId ?? ""}>{botId}</option> : null}
+            {bots.map((bot) => (
+              <option key={bot.id} value={bot.id}>{bot.name}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {error ? (
+        <div className="mt-3">
+          <DismissibleStatusMessage
+            message={error}
+            isError
+            onDismiss={() => setError(null)}
+          />
+        </div>
+      ) : null}
+    </section>
   );
 }

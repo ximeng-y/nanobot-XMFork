@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
 
+from nanobot.agent.bot_runtime import BotRuntimeError
 from nanobot.bus.delivery import ChannelNotReadyError, DeliveryRejectedError
 from nanobot.bus.events import OutboundMessage
 from nanobot.bus.outbound_events import (
@@ -27,6 +28,12 @@ from nanobot.bus.outbound_events import (
 from nanobot.bus.queue import MessageBus
 from nanobot.channels._setup import channel_setup_spec
 from nanobot.channels.base import BaseChannel
+from nanobot.channels.bot_binding import (
+    ChannelBotBindingError,
+    ensure_channel_bot_binding,
+    read_channel_bot_binding,
+    write_channel_bot_binding,
+)
 from nanobot.channels.contracts import (
     channel_default_config,
     channel_instance_specs,
@@ -37,6 +44,7 @@ from nanobot.channels.outbox import RETRY_SECONDS, DeliveryOutbox
 from nanobot.config.schema import Config
 from nanobot.security.workspace_access import WorkspaceScopeResolver
 from nanobot.security.workspace_policy import resolve_allowed_path
+from nanobot.session.keys import channel_base_name
 from nanobot.utils.restart import (
     RestartNotice,
     consume_restart_notice_from_env,
@@ -118,6 +126,7 @@ class ChannelManager:
         webui_subagent_manager: SubagentManager | None = None,
         webui_discard_session: Callable[[str], Awaitable[None]] | None = None,
         config_path: Path | None = None,
+        bot_runtime: Any | None = None,
     ):
         if config_path is None:
             from nanobot.config.loader import get_config_path
@@ -125,6 +134,7 @@ class ChannelManager:
             config_path = get_config_path()
         self.config = config
         self._config_path = config_path.expanduser().resolve(strict=False)
+        self.bot_runtime = bot_runtime
         self.bus = bus
         self._session_manager = session_manager
         self._cron_service = cron_service
@@ -259,6 +269,61 @@ class ChannelManager:
         )
         return channel
 
+    def _ensure_channel_bot(self, name: str) -> str | None:
+        """Bind an actually enabled channel to a live Bot without rebuilding it."""
+        if self.bot_runtime is None:
+            return None
+        # A channel runtime name can carry an instance suffix.  The persisted
+        # binding is intentionally owned by the base channel, not that suffix.
+        base = channel_base_name(name) or name
+        if base == "websocket":
+            return None
+        bot_id = ensure_channel_bot_binding(
+            self._config_path,
+            base,
+            self.bot_runtime,
+            enabled=True,
+        )
+        if bot_id:
+            self.bot_runtime.bind_channel(base, bot_id)
+        return bot_id
+
+    def set_channel_bot_binding(self, channel: str, bot_id: str) -> None:
+        """Apply a live channel rebind without restarting its connection."""
+        base = channel_base_name(channel) or channel
+        if self.bot_runtime is None:
+            raise ChannelBotBindingError("Bot runtime is not configured")
+        try:
+            profile = self.bot_runtime.get_profile(bot_id)
+        except BotRuntimeError as exc:
+            raise ChannelBotBindingError(f"Bot is not available: {bot_id}") from exc
+        if profile is None:
+            raise ChannelBotBindingError(f"Bot is not available: {bot_id}")
+        write_channel_bot_binding(self._config_path, base, bot_id)
+        self.bot_runtime.bind_channel(base, bot_id)
+
+    def refresh_channel_bot_binding(self, channel: str) -> str | None:
+        """Read the raw binding again so the next inbound turn sees a rebind."""
+        base = channel_base_name(channel) or channel
+        if self.bot_runtime is None:
+            return None
+        if base == "websocket":
+            self.bot_runtime.unbind_channel(base)
+            return None
+        bot_id = read_channel_bot_binding(self._config_path, base)
+        if bot_id is None:
+            self.bot_runtime.unbind_channel(base)
+        else:
+            try:
+                profile = self.bot_runtime.get_profile(bot_id)
+            except BotRuntimeError:
+                profile = None
+            if profile is None:
+                bot_id = self._ensure_channel_bot(base)
+            else:
+                self.bot_runtime.bind_channel(base, bot_id)
+        return bot_id
+
     def _init_channels(self) -> None:
         from nanobot.channels.registry import discover_plugins
         from nanobot.optional_features import ensure_enabled_channel_dependencies
@@ -323,6 +388,8 @@ class ChannelManager:
                     )
                     for runtime_name, spec in runtime_specs
                 ]
+                # Only an actually loadable runtime may claim a channel Bot.
+                self._ensure_channel_bot(name)
                 for runtime_name, channel in built:
                     self.channels[runtime_name] = channel
                     self._channel_owners[runtime_name] = name
@@ -330,7 +397,7 @@ class ChannelManager:
             except Exception as exc:
                 self._mark_channel_error(
                     name,
-                    "Channel runtime could not be loaded. Check gateway logs.",
+                    "Channel runtime or Bot binding could not be loaded. Check gateway logs.",
                 )
                 logger.warning("{} channel not available: {}", name, exc)
 
@@ -497,6 +564,10 @@ class ChannelManager:
                 self._channel_owners.pop(runtime_name, None)
             self._channel_runtime_specs.pop(runtime_name, None)
             self._channel_errors.pop(runtime_name, None)
+            if self.bot_runtime is not None and not any(
+                owner == name for owner in self._channel_owners.values()
+            ):
+                self.bot_runtime.unbind_channel(name)
             return {
                 "handled": True,
                 "ok": True,
@@ -579,6 +650,17 @@ class ChannelManager:
                 "ok": False,
                 "requires_restart": False,
                 "message": f"{name} channel could not be started. Check gateway logs.",
+            }
+
+        try:
+            self._ensure_channel_bot(name)
+        except Exception as exc:
+            logger.warning("{} channel Bot binding could not be applied: {}", name, exc)
+            return {
+                "handled": True,
+                "ok": False,
+                "requires_restart": False,
+                "message": f"{name} channel Bot binding could not be applied.",
             }
 
         runtime_names_to_replace = {runtime_name for runtime_name, _channel in built}
@@ -851,10 +933,23 @@ class ChannelManager:
             if msg.media:
                 # An accepted local path can become a symlink during an outage.
                 # Recheck the current source policy before the adapter opens it.
-                scope = WorkspaceScopeResolver(
-                    self.config.workspace_path, self.config.tools.restrict_to_workspace,
-                ).for_turn(channel=request.session_key.split(":", 1)[0],
-                           message_metadata={}, session_metadata=session.metadata)
+                session_channel = channel_base_name(request.session_key)
+                if self.bot_runtime is not None:
+                    try:
+                        scope = self.bot_runtime.scope_for_session(
+                            session.metadata,
+                            channel=session_channel,
+                            session_key=request.session_key,
+                            messages=session.messages,
+                        )
+                    except BotRuntimeError:
+                        self._outbox.finish(msg, "failed", "bot_unavailable")
+                        return
+                else:
+                    scope = WorkspaceScopeResolver(
+                        self.config.workspace_path, self.config.tools.restrict_to_workspace,
+                    ).for_turn(channel=session_channel,
+                               message_metadata={}, session_metadata=session.metadata)
                 try:
                     for path in msg.media:
                         if not path.startswith(("http://", "https://")):
@@ -1218,6 +1313,7 @@ class ChannelManager:
             )
         tasks = getattr(self, "_channel_tasks", {})
         errors = getattr(self, "_channel_errors", {})
+        bot_runtime = getattr(self, "bot_runtime", None)
         status: dict[str, Any] = {}
         for runtime_name, (owner, instance_id) in runtime_specs.items():
             channel = self.channels.get(runtime_name)
@@ -1238,6 +1334,11 @@ class ChannelManager:
                 "state": state,
                 "owner": owner,
                 "instance_id": instance_id,
+                "bot_id": (
+                    bot_runtime.channel_binding(owner)
+                    if bot_runtime is not None
+                    else None
+                ),
             }
             if error:
                 status[runtime_name]["error"] = error

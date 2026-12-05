@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from nanobot.bus.events import InboundMessage, OutboundMessage
 from nanobot.command.spec import BuiltinCommandSpec
@@ -70,6 +70,8 @@ class CommandContext:
     loop: AgentLoop = field(kw_only=True)
     runtime: LLMRuntime | None = None
     is_user_turn: bool = False
+    # Immutable Bot binding captured by the gateway for this turn.
+    bot: Any = None
 
 
 class CommandRouter:

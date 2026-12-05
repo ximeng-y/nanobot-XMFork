@@ -33,12 +33,14 @@ def scoped_data(tmp_path):
         workspace / ".nanobot/workspace-id": "namespace",
         workspace / "cron/jobs.json": '{"jobs":[]}',
         workspace / "skills/custom/SKILL.md": "user skill",
+        workspace / "notes.txt": "ordinary legacy root file",
+        workspace / "src/private.py": "legacy workspace project file",
         home / "sessions/legacy.jsonl": "legacy conversation",
     }
     for path, content in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content.encode())
-    for path in (workspace / "src/private.py", data / "bin/cua", data / "logs/runtime.log",
+    for path in (tmp_path / "outside-workspace.txt", data / "bin/cua", data / "logs/runtime.log",
                  data / "cli-apps/venvs/application/binary"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("not part of this backup")

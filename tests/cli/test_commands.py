@@ -297,7 +297,6 @@ def test_webui_restores_tty_before_loading_config(monkeypatch, tmp_path: Path) -
         lambda path: calls.append("config") or original_resolve(path),
     )
     _patch_webui_provider_ready(monkeypatch)
-    monkeypatch.setattr(cli_webui, "sync_workspace_templates", lambda _path, **_kwargs: None)
     monkeypatch.setattr(cli_webui, "_gateway_health_ready", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(cli_webui, "_webui_endpoint_reachable", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(cli_webui, "_tcp_endpoint_reachable", lambda *_args, **_kwargs: False)
@@ -367,8 +366,8 @@ def test_onboard_fresh_install(mock_paths):
     assert "Created workspace" in result.stdout
     assert "nanobot is ready" in result.stdout
     assert config_file.exists()
-    assert (workspace_dir / "AGENTS.md").exists()
-    assert (workspace_dir / "memory" / "MEMORY.md").exists()
+    assert (workspace_dir / "default" / "AGENTS.md").exists()
+    assert (workspace_dir / ".agents" / "memory" / "MEMORY.md").exists()
     expected_workspace = Config().workspace_path
     assert mock_ws.call_args.args == (expected_workspace,)
 
@@ -390,7 +389,7 @@ def test_onboard_existing_config_refresh(mock_paths):
     assert "Config already exists" in result.stdout
     assert "existing values preserved" in result.stdout
     assert workspace_dir.exists()
-    assert (workspace_dir / "AGENTS.md").exists()
+    assert (workspace_dir / "default" / "AGENTS.md").exists()
 
 
 def test_onboard_existing_config_refresh_non_interactive(mock_paths):
@@ -403,7 +402,7 @@ def test_onboard_existing_config_refresh_non_interactive(mock_paths):
     assert "Config already exists" not in result.stdout
     assert "existing values preserved" in result.stdout
     assert workspace_dir.exists()
-    assert (workspace_dir / "AGENTS.md").exists()
+    assert (workspace_dir / "default" / "AGENTS.md").exists()
 
 
 def test_onboard_existing_config_overwrite(mock_paths):
@@ -427,8 +426,7 @@ def test_onboard_existing_workspace_safe_create(mock_paths):
 
     assert result.exit_code == 0
     assert "Created workspace" not in result.stdout
-    assert "Created AGENTS.md" in result.stdout
-    assert (workspace_dir / "AGENTS.md").exists()
+    assert (workspace_dir / "default" / "AGENTS.md").exists()
 
 
 def _strip_ansi(text):
@@ -516,7 +514,7 @@ def test_onboard_uses_explicit_config_and_workspace_paths(tmp_path, monkeypatch)
     assert result.exit_code == 0
     saved = Config.model_validate(json.loads(config_path.read_text(encoding="utf-8")))
     assert saved.workspace_path == workspace_path
-    assert (workspace_path / "AGENTS.md").exists()
+    assert (workspace_path / "default" / "AGENTS.md").exists()
     stripped_output = _strip_ansi(result.stdout)
     compact_output = stripped_output.replace("\n", "")
     resolved_config = str(config_path.resolve())
@@ -1568,12 +1566,15 @@ def test_make_provider_rejects_auto_dynamic_custom_prefix_without_api_base():
 @pytest.fixture
 def mock_agent_runtime(tmp_path):
     """Mock agent command dependencies for focused CLI tests."""
+    from nanobot.agent.bot_runtime import migrate_bot_workspace
+
     config = Config()
     config.agents.defaults.workspace = str(tmp_path / "default-workspace")
+    registry = migrate_bot_workspace(config.workspace_path)
 
     with patch("nanobot.config.loader.load_config", return_value=config) as mock_load_config, \
          patch("nanobot.config.loader.resolve_config_env_vars", side_effect=lambda c: c), \
-         patch("nanobot.cli.agent.sync_workspace_templates") as mock_sync_templates, \
+         patch("nanobot.agent.bot_runtime.migrate_bot_workspace", return_value=registry) as mock_migrate, \
          patch("nanobot.providers.factory.make_provider", return_value=_fake_provider()), \
          patch("nanobot.cli.terminal._print_agent_response") as mock_print_response, \
          patch("nanobot.bus.queue.MessageBus"), \
@@ -1590,7 +1591,7 @@ def mock_agent_runtime(tmp_path):
         yield {
             "config": config,
             "load_config": mock_load_config,
-            "sync_templates": mock_sync_templates,
+            "migrate": mock_migrate,
             "from_config": mock_from_config,
             "agent_loop": agent_loop,
             "print_response": mock_print_response,
@@ -1622,7 +1623,7 @@ def test_agent_uses_default_config_when_no_workspace_or_config_flags(mock_agent_
 
     assert result.exit_code == 0
     assert mock_agent_runtime["load_config"].call_args.args == (None,)
-    assert mock_agent_runtime["sync_templates"].call_args.args == (
+    assert mock_agent_runtime["migrate"].call_args.args == (
         mock_agent_runtime["config"].workspace_path,
     )
     passed_config = mock_agent_runtime["from_config"].call_args.args[0]
@@ -1692,7 +1693,6 @@ def test_one_shot_agent_assembles_goal_without_background_queue(monkeypatch, tmp
         LLMResponse(content="Verified."),
     ])
     monkeypatch.setattr("nanobot.cli.agent._load_runtime_config", lambda *_args: config)
-    monkeypatch.setattr("nanobot.cli.agent.sync_workspace_templates", lambda *_args: None)
     monkeypatch.setattr("nanobot.cli.agent.is_default_workspace", lambda *_args: False)
     monkeypatch.setattr("nanobot.providers.factory.make_provider", lambda *_args: provider)
     monkeypatch.setattr("nanobot.config.home._home_path", tmp_path / "home")
@@ -1723,7 +1723,6 @@ def test_agent_config_sets_active_path(monkeypatch, tmp_path: Path) -> None:
         lambda path: seen.__setitem__("config_path", path),
     )
     monkeypatch.setattr("nanobot.config.loader.load_config", lambda _path=None: config)
-    monkeypatch.setattr("nanobot.cli.agent.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("nanobot.providers.factory.make_provider", lambda _config: _fake_provider())
     monkeypatch.setattr("nanobot.bus.queue.MessageBus", lambda: object())
     monkeypatch.setattr("nanobot.cron.service.CronService", lambda _store: object())
@@ -1761,7 +1760,6 @@ def test_agent_uses_workspace_directory_for_cron_store(monkeypatch, tmp_path: Pa
 
     monkeypatch.setattr("nanobot.config.loader.set_config_path", lambda _path: None)
     monkeypatch.setattr("nanobot.config.loader.load_config", lambda _path=None: config)
-    monkeypatch.setattr("nanobot.cli.agent.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("nanobot.providers.factory.make_provider", lambda _config: _fake_provider())
     monkeypatch.setattr("nanobot.bus.queue.MessageBus", lambda: object())
 
@@ -1810,7 +1808,6 @@ def test_agent_workspace_override_does_not_migrate_legacy_cron(
 
     monkeypatch.setattr("nanobot.config.loader.set_config_path", lambda _path: None)
     monkeypatch.setattr("nanobot.config.loader.load_config", lambda _path=None: config)
-    monkeypatch.setattr("nanobot.cli.agent.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("nanobot.providers.factory.make_provider", lambda _config: _fake_provider())
     monkeypatch.setattr("nanobot.bus.queue.MessageBus", lambda: object())
     monkeypatch.setattr("nanobot.config.paths.get_cron_dir", lambda: legacy_dir)
@@ -1866,7 +1863,6 @@ def test_agent_custom_config_workspace_does_not_migrate_legacy_cron(
 
     monkeypatch.setattr("nanobot.config.loader.set_config_path", lambda _path: None)
     monkeypatch.setattr("nanobot.config.loader.load_config", lambda _path=None: config)
-    monkeypatch.setattr("nanobot.cli.agent.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("nanobot.providers.factory.make_provider", lambda _config: _fake_provider())
     monkeypatch.setattr("nanobot.bus.queue.MessageBus", lambda: object())
     monkeypatch.setattr("nanobot.config.paths.get_cron_dir", lambda: legacy_dir)
@@ -1908,7 +1904,7 @@ def test_agent_overrides_workspace_path(mock_agent_runtime, workspace_path):
 
     assert result.exit_code == 0
     assert mock_agent_runtime["config"].agents.defaults.workspace == str(workspace_path)
-    assert mock_agent_runtime["sync_templates"].call_args.args == (workspace_path,)
+    assert mock_agent_runtime["migrate"].call_args.args == (workspace_path,)
     passed_config = mock_agent_runtime["from_config"].call_args.args[0]
     assert passed_config.workspace_path == workspace_path
 
@@ -1926,7 +1922,7 @@ def test_agent_workspace_override_wins_over_config_workspace(mock_agent_runtime,
     assert result.exit_code == 0
     assert mock_agent_runtime["load_config"].call_args.args == (config_path.resolve(),)
     assert mock_agent_runtime["config"].agents.defaults.workspace == str(workspace_path)
-    assert mock_agent_runtime["sync_templates"].call_args.args == (workspace_path,)
+    assert mock_agent_runtime["migrate"].call_args.args == (workspace_path,)
     passed_config = mock_agent_runtime["from_config"].call_args.args[0]
     assert passed_config.workspace_path == workspace_path
 
@@ -2099,7 +2095,7 @@ def _patch_cli_command_runtime(
     config: Config,
     *,
     set_config_path=None,
-    sync_templates=None,
+    on_workspace_migrate=None,
     make_provider=None,
     message_bus=None,
     session_manager=None,
@@ -2108,10 +2104,17 @@ def _patch_cli_command_runtime(
 ) -> None:
     from importlib import import_module
 
+    from nanobot.agent.bot_runtime import migrate_bot_workspace
+
     import_module("nanobot.session.webui_turns")
     import_module("nanobot.channels.validation")
     import_module("nanobot.channels.websocket.runtime")
     provider_factory = make_provider or (lambda _config: _fake_provider())
+
+    def _migrate_workspace(workspace, **kwargs):
+        if on_workspace_migrate is not None:
+            on_workspace_migrate(workspace)
+        return migrate_bot_workspace(workspace, **kwargs)
 
     monkeypatch.setattr(
         "nanobot.config.loader.set_config_path",
@@ -2119,18 +2122,7 @@ def _patch_cli_command_runtime(
     )
     monkeypatch.setattr("nanobot.config.loader.load_config", lambda _path=None: config)
     monkeypatch.setattr("nanobot.config.loader.resolve_config_env_vars", lambda c: c)
-    monkeypatch.setattr(
-        "nanobot.cli.commands.sync_workspace_templates",
-        sync_templates or (lambda _path: None),
-    )
-    monkeypatch.setattr(
-        "nanobot.cli.webui.sync_workspace_templates",
-        lambda path, **_kwargs: sync_templates(path) if sync_templates else None,
-    )
-    monkeypatch.setattr(
-        "nanobot.cli.gateway_runtime.sync_workspace_templates",
-        sync_templates or (lambda _path: None),
-    )
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace", _migrate_workspace)
     monkeypatch.setattr(
         "nanobot.providers.factory.make_provider",
         provider_factory,
@@ -2259,10 +2251,6 @@ def test_webui_creates_config_and_enables_local_websocket_with_one_confirmation(
     _patch_webui_provider_ready(monkeypatch)
     _patch_gateway_ports_free(monkeypatch)
     monkeypatch.setattr(cli_webui_support, "_cli_can_prompt", lambda: True)
-    monkeypatch.setattr(
-        "nanobot.cli.webui.sync_workspace_templates",
-        lambda path, **kwargs: seen.update(templates=path, templates_options=kwargs),
-    )
 
     _patch_webui_managed_gateway(monkeypatch, seen)
 
@@ -2295,8 +2283,6 @@ def test_webui_creates_config_and_enables_local_websocket_with_one_confirmation(
     assert websocket["websocketRequiresToken"] is True
     assert len(websocket["tokenIssueSecret"]) >= 32
     assert data["agents"]["defaults"]["workspace"] == str(workspace)
-    assert seen["templates"] == workspace
-    assert seen["templates_options"] == {"silent": True}
     options = seen["start_options"]
     assert options.port == 18888
     assert options.config_path == str(config_file.resolve(strict=False))
@@ -2415,7 +2401,6 @@ def test_webui_dev_starts_vite_sidecar_and_gateway(monkeypatch, tmp_path: Path, 
     seen: dict[str, object] = {}
     _patch_webui_provider_ready(monkeypatch)
     _patch_gateway_ports_free(monkeypatch)
-    monkeypatch.setattr("nanobot.cli.webui.sync_workspace_templates", lambda _path, **_kwargs: None)
 
     @contextmanager
     def fake_dev_server(**kwargs):
@@ -2575,7 +2560,6 @@ def test_webui_resumes_first_run_without_provider_setup(
     seen: dict[str, object] = {}
 
     _patch_gateway_ports_free(monkeypatch)
-    monkeypatch.setattr("nanobot.cli.webui.sync_workspace_templates", lambda _path, **_kwargs: None)
     _patch_webui_managed_gateway(monkeypatch, seen)
 
     args = ["webui", "--config", str(config_file), "--workspace", str(tmp_path / "workspace")]
@@ -2800,7 +2784,6 @@ def test_webui_foreground_attaches_to_existing_managed_gateway(monkeypatch, tmp_
     seen: dict[str, object] = {}
     _record_gateway_lease_release(monkeypatch, seen)
     _patch_webui_provider_ready(monkeypatch)
-    monkeypatch.setattr("nanobot.cli.webui.sync_workspace_templates", lambda _path, **_kwargs: None)
     monkeypatch.setattr("nanobot.cli.webui._wait_for_webui", lambda *_args, **_kwargs: True)
     monkeypatch.setattr("nanobot.cli.webui._gateway_health_ready", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
@@ -2999,7 +2982,6 @@ def test_webui_foreground_does_not_claim_unmanaged_gateway(
     config_file = tmp_path / "config.json"
     config_file.write_text("{}")
     _patch_webui_provider_ready(monkeypatch)
-    monkeypatch.setattr("nanobot.cli.webui.sync_workspace_templates", lambda _path, **_kwargs: None)
     monkeypatch.setattr("nanobot.cli.webui._gateway_health_ready", lambda *_args: True)
     monkeypatch.setattr("nanobot.cli.webui._webui_endpoint_reachable", lambda *_args: True)
     opened: list[str] = []
@@ -3059,7 +3041,6 @@ def test_webui_foreground_refuses_occupied_webui_port(monkeypatch, tmp_path: Pat
     config_file = tmp_path / "config.json"
     config_file.write_text("{}")
     _patch_webui_provider_ready(monkeypatch)
-    monkeypatch.setattr("nanobot.cli.webui.sync_workspace_templates", lambda _path, **_kwargs: None)
     monkeypatch.setattr("nanobot.cli.webui._gateway_health_ready", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(
         "nanobot.cli.webui_support._gateway_health_ready",
@@ -3085,7 +3066,6 @@ def test_webui_foreground_reports_an_existing_gateway_without_leaking_secret(
         encoding="utf-8",
     )
     _patch_webui_provider_ready(monkeypatch)
-    monkeypatch.setattr("nanobot.cli.webui.sync_workspace_templates", lambda _path, **_kwargs: None)
     monkeypatch.setattr("nanobot.cli.webui._gateway_health_ready", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         "nanobot.cli.webui_support._gateway_health_ready",
@@ -3112,7 +3092,7 @@ def test_gateway_uses_workspace_from_config_by_default(monkeypatch, tmp_path: Pa
         monkeypatch,
         config,
         set_config_path=lambda path: seen.__setitem__("config_path", path),
-        sync_templates=lambda path: seen.__setitem__("workspace", path),
+        on_workspace_migrate=lambda path: seen.__setitem__("workspace", path),
         make_provider=_stop_gateway_provider,
     )
 
@@ -3151,7 +3131,7 @@ def test_gateway_workspace_option_overrides_config(monkeypatch, tmp_path: Path) 
     _patch_cli_command_runtime(
         monkeypatch,
         config,
-        sync_templates=lambda path: seen.__setitem__("workspace", path),
+        on_workspace_migrate=lambda path: seen.__setitem__("workspace", path),
         make_provider=_stop_gateway_provider,
     )
 
@@ -3206,7 +3186,6 @@ def test_gateway_unbound_agent_cron_is_skipped(
 
     monkeypatch.setattr("nanobot.config.loader.set_config_path", lambda _path: None)
     monkeypatch.setattr("nanobot.config.loader.load_config", lambda _path=None: config)
-    monkeypatch.setattr("nanobot.cli.gateway_runtime.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("nanobot.providers.factory.make_provider", lambda _config: provider)
     monkeypatch.setattr("nanobot.cli.webui_support._provider_setup_error", lambda _config: None)
     _patch_gateway_ports_free(monkeypatch)
@@ -3334,7 +3313,6 @@ def test_gateway_bound_cron_runs_as_session_turn(
 
     monkeypatch.setattr("nanobot.config.loader.set_config_path", lambda _path: None)
     monkeypatch.setattr("nanobot.config.loader.load_config", lambda _path=None: config)
-    monkeypatch.setattr("nanobot.cli.gateway_runtime.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("nanobot.providers.factory.make_provider", lambda _config: provider)
     monkeypatch.setattr("nanobot.cli.webui_support._provider_setup_error", lambda _config: None)
     _patch_gateway_ports_free(monkeypatch)

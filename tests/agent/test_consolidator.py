@@ -1886,8 +1886,9 @@ class TestArchiveTargets:
 
     @pytest.mark.parametrize("target_count", [0, 2])
     @pytest.mark.parametrize("response", ["shared checkpoint", ""])
+    @pytest.mark.parametrize("generate_memory", [False, True])
     async def test_memory_generation_locks_only_after_a_target_write(
-        self, tmp_path, mock_provider, runtime, target_count, response,
+        self, tmp_path, mock_provider, runtime, target_count, response, generate_memory,
     ):
         primary = MemoryStore(tmp_path / "primary")
         stores = [MemoryStore(tmp_path / "global"), MemoryStore(tmp_path / "local")]
@@ -1904,7 +1905,9 @@ class TestArchiveTargets:
         )
         session = sessions.get_or_create("webui:bot-memory")
         session.metadata[SESSION_MEMORY_METADATA_KEY] = (
-            parse_session_memory_settings({}).metadata_value()
+            parse_session_memory_settings({}).with_preferences({
+                "generate_memory": generate_memory,
+            }).metadata_value()
         )
         session.add_message("user", "remember this")
         sessions.save(session)
@@ -1918,10 +1921,11 @@ class TestArchiveTargets:
         updated = await sessions.state.read_metadata(session.key)
         assert updated is not None
         settings = parse_session_memory_settings(updated["metadata"])
-        assert settings.contributed is bool(target_count)
-        assert contributed.call_count == bool(target_count)
+        wrote_memory = bool(target_count and generate_memory)
+        assert settings.contributed is wrote_memory
+        assert contributed.call_count == wrote_memory
         for store in stores:
-            assert bool(store.read_unprocessed_history(since_cursor=0)) is bool(target_count)
+            assert bool(store.read_unprocessed_history(since_cursor=0)) is wrote_memory
 
     @pytest.mark.parametrize("target_count", [0, 1, 2])
     async def test_archive_target_count_controls_write_fanout(

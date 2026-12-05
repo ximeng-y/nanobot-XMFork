@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 import nanobot.agent.tools.mcp as mcp_mod
+from nanobot.agent.bot_runtime import BotRuntimeResolver, bot_turn_context
 from nanobot.agent.tools.context import RequestContext, request_context
 from nanobot.agent.tools.mcp import (
     MCPPromptWrapper,
@@ -26,6 +27,7 @@ from nanobot.agent.tools.mcp import (
     connect_mcp_servers,
 )
 from nanobot.agent.tools.registry import ToolRegistry, is_tool_error_result
+from nanobot.bots import migrate_workspace
 from nanobot.config.network import NetworkConfig
 from nanobot.config.schema import MCPServerConfig
 
@@ -796,6 +798,54 @@ def _make_fake_session(tool_names: list[str]) -> SimpleNamespace:
         return SimpleNamespace(tools=[_make_tool_def(name) for name in tool_names], nextCursor=None)
 
     return SimpleNamespace(initialize=initialize, list_tools=list_tools)
+
+
+@pytest.mark.parametrize(
+    "config,ordinary_available",
+    [
+        (MCPServerConfig(url="https://192.0.2.1/mcp"), True),
+        (MCPServerConfig(type="sse", url="https://192.0.2.1/sse"), True),
+        (MCPServerConfig(command="fixture"), False),
+    ],
+)
+async def test_configured_mcp_transport_controls_bot_tool_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_mcp_runtime: dict[str, object | None],
+    config: MCPServerConfig,
+    ordinary_available: bool,
+) -> None:
+    monkeypatch.setattr(mcp_mod, "_probe_http_url", AsyncMock(return_value=True))
+    session = _make_fake_session(["demo"])
+    session.call_tool = AsyncMock(return_value=SimpleNamespace(
+        content=[_FakeTextContent("fixture result")], isError=False,
+    ))
+    fake_mcp_runtime["session"] = session
+    tools = ToolRegistry()
+    connections = await connect_mcp_servers({"fixture": config}, tools)
+    try:
+        assert connections.keys() == {"fixture"}
+        name = "mcp_fixture_demo"
+        assert tools.has(name)
+        runtime = BotRuntimeResolver(tmp_path, registry=migrate_workspace(tmp_path))
+        for temporary in (False, True):
+            binding = runtime.resolve_for_turn({}, channel="websocket", temporary=temporary)
+            request = RequestContext(
+                channel="websocket", chat_id="fixture", session_key="websocket:fixture",
+                bot_id=binding.bot_id, persist_session=not temporary,
+            )
+            with request_context(request), bot_turn_context(binding):
+                result = await tools.execute(name, {})
+                if ordinary_available and not temporary:
+                    assert tools.has(name)
+                    assert result == "fixture result"
+                else:
+                    assert not tools.has(name)
+                    assert "not found" in result
+        assert session.call_tool.await_count == int(ordinary_available)
+    finally:
+        for connection in connections.values():
+            await connection.aclose()
 
 
 @pytest.mark.asyncio

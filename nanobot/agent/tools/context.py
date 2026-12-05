@@ -49,6 +49,9 @@ class RequestContext:
     persist_session: bool = True
     # Effective tool scope; injected inputs retain the active run's scope.
     workspace_scope: WorkspaceScope | None = None
+    # Resolved server-side identity; never sourced from arbitrary client paths.
+    bot_id: str | None = None
+    bot_name: str | None = None
 
 
 @runtime_checkable

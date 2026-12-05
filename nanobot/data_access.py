@@ -1,9 +1,9 @@
-"""Account-scoped leases for named nanobot stores shared by Python installations.
+"""Account-scoped leases for nanobot stores and workspace migration sources.
 
 Runtimes share leases; backup/install maintenance requires exclusive access. Two
 lease namespaces cover overlapping store roots in both directions. This coordinates
-participating runtimes, not older versions, other accounts, external databases or
-arbitrary project files.
+participating runtimes, not uncoordinated processes, other accounts or external
+databases.
 Each process must acquire its own lease; a parent's exit must not unlock a pip child.
 """
 
@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,16 +23,19 @@ from uuid import UUID
 from nanobot.installation_lock import FileLease, InstallationBusyError, file_access
 from nanobot.utils.atomic_file import atomic_write_lines, read_atomic_bytes
 
-_DATA_STORES = (
+_XM5_DATA_STORES = (
     "sessions", "webui", "media", "auth", "pairing.json", "cron", "delivery",
     "llm_usage.sqlite3", "llm_usage.sqlite3-wal", "llm_usage.sqlite3-shm",
     "whatsapp-auth", "weixin", "matrix-store", "linear", "mochat", "cli-apps/installed.json",
 )
-_WORKSPACE_STORES = (
+_XM5_VERSION = "0.4.2+xm.5"
+_XM5_WORKSPACE_STORES = (
     ".nanobot", "memory", "skills", "sessions", "cron", "triggers",
     "AGENTS.md", "TOOLS.md", "SOUL.md", "USER.md", "HEARTBEAT.md",
 )
+_BOT_LAYOUT_STORES = (".agents", "default", "prompts")
 _MAX_RESERVATION_BYTES = 16 * 1024 * 1024
+LegacyHandoffBackupHashes = Callable[[str], Mapping[str, str] | None]
 
 
 def _stored_roots(raw: object) -> tuple[str, ...]:
@@ -199,15 +202,28 @@ class DataLease:
         atomic_write_lines(self.reservation_path, ["null"])
 
     def grant_profile_startup(self, participant: str, *, home: Path, data_dir: Path,
-                              config: Path, workspace: Path) -> DataStartupGrant:
-        """Honor a protocol-1 handoff without granting its new lazy store early."""
+                              config: Path, workspace: Path,
+                              previous_version: str | None = None,
+                              legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
+                              ) -> DataStartupGrant:
+        """按已备份的清单授权，兼容上一版的固定范围。"""
+        if self.job_id is None:
+            raise ValueError("Only an update job may grant profile startup")
         paths = profile_data_paths(home=home, data_dir=data_dir, config=config, workspace=workspace)
         delivery = (data_dir / "delivery").absolute()
         if not _covered(_canonical_roots((delivery,)), self.roots):
             paths = tuple(path for path in paths if path != delivery)
-        # Every other store must still be covered by the immutable reservation.
-        # profile_data_access holds the deferred store's ordinary lease, and the
-        # runtime admission gate keeps its lazy owner inactive until activation.
+        if previous_version == _XM5_VERSION and not _covered(_canonical_roots(paths), self.roots):
+            legacy = _xm5_profile_data_paths(home, data_dir, config, workspace)
+            if _covered(_canonical_roots(legacy), self.roots) and _is_xm5_reservation(workspace, self.roots):
+                _require_legacy_handoff_extras(
+                    workspace,
+                    _additional_paths(paths, legacy),
+                    job_id=self.job_id,
+                    participant=participant,
+                    legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
+                )
+                return self.grant_startup(participant, legacy)
         return self.grant_startup(participant, paths)
 
 
@@ -221,42 +237,192 @@ def _canonical_roots(paths: Iterable[str | Path]) -> tuple[str, ...]:
     return tuple(sorted(roots))
 
 
-def profile_data_paths(*, home: Path, data_dir: Path, config: Path, workspace: Path) -> tuple[Path, ...]:
-    """One store inventory for runtime leases and scoped update backups.
+def _bot_workspace_paths(workspace: Path) -> tuple[Path, ...]:
+    """列出 Bot 存储和本次迁移会移动的额外来源。"""
+    try:
+        from nanobot.bots import BotRegistry
+        from nanobot.bots.migration import workspace_migration_sources
+    except ModuleNotFoundError as exc:
+        if exc.name == "nanobot.bots":
+            return ()
+        raise
+    migration_sources = workspace_migration_sources(workspace)
+    registry = BotRegistry(workspace)
+    return tuple(
+        registry.bot_dir(profile.id)
+        for profile in registry.list(include_deleted=True)
+    ) + migration_sources
+
+
+def _xm5_profile_data_paths(home: Path, data_dir: Path, config: Path, workspace: Path) -> tuple[Path, ...]:
+    """v0.4.2-xm.5 已发布 updater 的精确清单，包含 delivery。"""
+    return tuple(path.absolute() for path in (
+        config, home / "history" / "cli_history", home / "sessions",
+        *(data_dir / name for name in _XM5_DATA_STORES),
+        *(workspace / name for name in _XM5_WORKSPACE_STORES),
+    ))
+
+
+def _additional_paths(paths: tuple[Path, ...], grant_paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    return tuple(path for path in paths if path not in grant_paths)
+
+
+def _is_xm5_reservation(workspace: Path, roots: tuple[str, ...]) -> bool:
+    # 新版如果已备份这些路径，不能把不完整的新版 grant 当成旧清单使用。
+    return not any(
+        _covered((path,), roots)
+        for path in _canonical_roots((workspace / name).absolute() for name in _BOT_LAYOUT_STORES)
+    )
+
+
+def startup_grant_requires_legacy_workspace(
+    grant: DataStartupGrant,
+    *,
+    home: Path,
+    data_dir: Path,
+    config: Path,
+    workspace: Path,
+    previous_version: str | None = None,
+) -> bool:
+    """Recognize the exact xm.5 frozen scope without extending that grant."""
+    if previous_version != _XM5_VERSION:
+        return False
+    paths = profile_data_paths(home=home, data_dir=data_dir, config=config, workspace=workspace)
+    legacy = _xm5_profile_data_paths(home, data_dir, config, workspace)
+    pending = _reservation(Path.home() / ".nanobot/updates/data-locks/maintenance.json")
+    if pending is None or pending.job_id != grant.job_id:
+        return False
+    if _covered(_canonical_roots(paths), pending.roots):
+        return False
+    authorized = pending.grants.get(grant.participant)
+    return (
+        authorized == (grant.digest, _canonical_roots(legacy))
+        and _covered(_canonical_roots(legacy), pending.roots)
+        and _is_xm5_reservation(workspace, pending.roots)
+    )
+
+
+def _path_key(path: Path) -> str:
+    return os.path.normcase(str(Path(path).absolute()))
+
+
+def _require_legacy_handoff_extras(
+    workspace: Path,
+    paths: Iterable[Path],
+    *,
+    job_id: str,
+    participant: str,
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
+) -> None:
+    """Allow old migration sources and staging owned by this handoff or a restored predecessor."""
+    from nanobot.bots.migration import (
+        BotMigrationError,
+        legacy_handoff_marker_state,
+        workspace_migration_sources,
+    )
+
+    agents_dir = workspace / ".agents"
+    default_dir = workspace / "default"
+    marker_state: str | None = None
+    if os.path.lexists(agents_dir) or os.path.lexists(default_dir):
+        try:
+            marker_state = legacy_handoff_marker_state(
+                workspace,
+                job_id=job_id,
+                participant=participant,
+                legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
+            )
+        except BotMigrationError as exc:
+            raise InstallationBusyError(str(exc)) from exc
+        if marker_state is None:
+            raise InstallationBusyError(
+                "The previous updater did not back up an existing .agents or default workspace; "
+                "it was not created by this handoff. "
+                "review it before upgrading."
+            )
+
+    source_paths = {
+        _path_key(path)
+        for path in (*workspace_migration_sources(workspace), workspace / "prompts")
+    }
+    layout_paths = {_path_key(agents_dir), _path_key(default_dir)}
+    for path in paths:
+        key = _path_key(path)
+        if key in source_paths or key in layout_paths:
+            continue
+        raise InstallationBusyError(
+            "The previous updater left a workspace path outside this handoff's reviewed migration sources; "
+            "review it before upgrading."
+        )
+
+
+def profile_data_paths(
+    *,
+    home: Path,
+    data_dir: Path,
+    config: Path,
+    workspace: Path,
+    bot_dirs: Iterable[str | Path] = (),
+) -> tuple[Path, ...]:
+    """One inventory of stores and pending migration sources for leases and backups.
 
     Keep store symlinks visible here: backup must reject them, not silently expand
     its read scope. Lease identity alone resolves aliases so runtimes cannot race.
     CLI/config workspace paths may be relative; bind them to this runtime's cwd
     without following symlinks before passing the inventory to strict leases.
     """
-    return tuple(path.absolute() for path in (
-        config, home / "history" / "cli_history", home / "sessions",
-        *(data_dir / name for name in _DATA_STORES),
-        *(workspace / name for name in _WORKSPACE_STORES),
-    ))
+    return tuple(dict.fromkeys((
+        *_xm5_profile_data_paths(home, data_dir, config, workspace),
+        *((workspace / name).absolute() for name in _BOT_LAYOUT_STORES),
+        *(path.absolute() for path in _bot_workspace_paths(workspace)),
+        *(Path(path).absolute() for path in bot_dirs),
+    )))
 
 
 @contextmanager
-def profile_data_access(*, home: Path, data_dir: Path, config: Path, workspace: Path,
-                        grant: DataStartupGrant | None = None) -> Generator[None]:
-    """Lease current stores without expanding an older updater's startup grant.
-
-    Protocol 1 predates the delivery store. That owner is lazy and cannot open
-    its database until runtime admission opens. Under an exact legacy grant,
-    lease delivery normally, separately from protected initialization. No data
-    migration or delivery write is permitted before activation. New updaters
-    include it in the ordinary full backup/reservation scope.
-    """
-    paths = profile_data_paths(home=home, data_dir=data_dir, config=config, workspace=workspace)
+def profile_data_access(
+    *,
+    home: Path,
+    data_dir: Path,
+    config: Path,
+    workspace: Path,
+    grant: DataStartupGrant | None = None,
+    bot_dirs: Iterable[str | Path] = (),
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
+) -> Generator[None]:
+    """旧 grant 保持精确匹配；未备份的新路径只能在额外租约下从零创建。"""
+    paths = profile_data_paths(
+        home=home,
+        data_dir=data_dir,
+        config=config,
+        workspace=workspace,
+        bot_dirs=bot_dirs,
+    )
     delivery = (data_dir / "delivery").absolute()
-    legacy = tuple(path for path in paths if path != delivery)
     if grant is not None:
         pending = _reservation(Path.home() / ".nanobot/updates/data-locks/maintenance.json")
-        if (pending is not None and pending.job_id == grant.job_id
-                and pending.grants.get(grant.participant) == (grant.digest, _canonical_roots(legacy))):
-            with data_access(legacy, grant=grant), data_access((delivery,)):
-                yield
-            return
+        if pending is not None and pending.job_id == grant.job_id:
+            authorized = pending.grants.get(grant.participant)
+            before_delivery = tuple(path for path in paths if path != delivery)
+            if authorized == (grant.digest, _canonical_roots(before_delivery)):
+                # delivery 在放行前不打开数据库，仍按原协议单独租用。
+                with data_access(before_delivery, grant=grant), data_access((delivery,)):
+                    yield
+                return
+            legacy = _xm5_profile_data_paths(home, data_dir, config, workspace)
+            if (authorized == (grant.digest, _canonical_roots(legacy))
+                    and _is_xm5_reservation(workspace, pending.roots)):
+                extra = _additional_paths(paths, legacy)
+                with data_access(legacy, grant=grant), data_access(extra):
+                    _require_legacy_handoff_extras(
+                        workspace,
+                        extra,
+                        job_id=grant.job_id,
+                        participant=grant.participant,
+                        legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
+                    )
+                    yield
+                return
     with data_access(paths, grant=grant):
         yield
 

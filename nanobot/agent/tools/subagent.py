@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from nanobot.agent.bot_runtime import current_bot_binding
 from nanobot.agent.subagent import SubagentControlError
 from nanobot.agent.tools.base import Tool, ToolResult, tool_parameters
 from nanobot.agent.tools.context import current_request_context, current_request_session_key
@@ -129,19 +130,25 @@ class SubagentTool(Tool):
             return ToolResult.error("Error: create requires an active session identity")
         inline = wait or not request_ctx.can_receive_background_results or not request_ctx.persist_session
         method = self._manager.run_inline if inline else self._manager.spawn
-        return await method(
-            task=task,
-            runtime=request_ctx.runtime,
-            label=label,
-            origin_channel=origin_channel,
-            origin_chat_id=origin_chat_id,
-            session_key=session_key,
-            origin_message_id=request_ctx.message_id,
-            origin_turn_id=request_ctx.turn_id,
-            temperature=temperature,
-            workspace_scope=current_workspace_scope(),
-            session_policy=SessionPolicy(
+        kwargs: dict[str, Any] = {
+            "task": task,
+            "runtime": request_ctx.runtime,
+            "label": label,
+            "origin_channel": origin_channel,
+            "origin_chat_id": origin_chat_id,
+            "session_key": session_key,
+            "origin_message_id": request_ctx.message_id,
+            "origin_turn_id": request_ctx.turn_id,
+            "temperature": temperature,
+            "workspace_scope": current_workspace_scope(),
+            "session_policy": SessionPolicy(
                 persist=request_ctx.persist_session,
                 log_content=request_ctx.log_content,
             ),
+        }
+        bot = current_bot_binding()
+        if bot is not None:
+            kwargs["bot"] = bot
+        return await method(
+            **kwargs,
         )

@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -102,6 +103,30 @@ async def test_skill_command_excludes_disabled(tmp_path: Path) -> None:
 
     assert "alpha" not in out.content
     assert "**beta** — Beta skill" in out.content
+
+
+@pytest.mark.asyncio
+async def test_skill_command_uses_turn_bot_context(tmp_path: Path) -> None:
+    global_skills = tmp_path / "skills"
+    global_skills.mkdir()
+    _write_skill(global_skills, "global-only", description="Global skill")
+    bot_dir = tmp_path / "writer"
+    bot_skills = bot_dir / "skills"
+    bot_skills.mkdir(parents=True)
+    _write_skill(bot_skills, "bot-only", description="Bot skill")
+
+    loop = _loop_with_skills(tmp_path)
+    empty_builtin = tmp_path / "empty_builtin"
+    skills = SkillsLoader(bot_dir, builtin_skills_dir=empty_builtin)
+    ctx = _ctx(loop)
+    ctx.bot = SimpleNamespace(
+        context_builder=SimpleNamespace(skills=skills),
+    )
+
+    out = await cmd_skill(ctx)
+
+    assert "**bot-only** — Bot skill" in out.content
+    assert "global-only" not in out.content
 
 
 @pytest.mark.asyncio

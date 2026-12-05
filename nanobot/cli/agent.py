@@ -29,7 +29,6 @@ _CLASSIC_DEPENDENCIES = {
         "consume_restart_notice_from_env",
     ),
     "is_default_workspace": ("nanobot.config.paths", "is_default_workspace"),
-    "sync_workspace_templates": ("nanobot.utils.helpers", "sync_workspace_templates"),
 }
 
 
@@ -53,6 +52,11 @@ def _classic_dependency(name: str) -> Any:
 def agent(
     message: str | None = typer.Option(None, "--message", "-m", help="Message to send to the agent"),
     session_id: str | None = typer.Option(None, "--session", "-s", help="Session ID"),
+    bot: str | None = typer.Option(
+        None,
+        "--bot",
+        help="Bot id or unique display name; native TUI remains on the default Bot",
+    ),
     workspace: str | None = typer.Option(None, "--workspace", "-w", help="Workspace directory"),
     config: str | None = typer.Option(None, "--config", "-c", help="Path to config file"),
     markdown: bool = typer.Option(
@@ -78,12 +82,21 @@ def agent(
     ),
 ):
     """Chat in the terminal or send one message non-interactively."""
+    # Typer passes OptionInfo when this function is called directly from tests or
+    # other Python entrypoints. Keep the public call contract string-only.
+    if not isinstance(bot, str):
+        bot = None
     runtime_config = _load_runtime_config(config, workspace)
     theme = theme.strip().lower()
     if theme not in {"auto", "dark", "light"}:
         raise typer.BadParameter("must be auto, dark, or light", param_hint="--theme")
     native_tui = message is None and not classic
     if native_tui:
+        if bot and bot.strip() and bot.strip() != "default":
+            raise typer.BadParameter(
+                "--bot requires --classic or --message",
+                param_hint="--bot",
+            )
         from nanobot.cli.tui_launcher import TuiSessionError, TuiUnavailableError, launch_tui
         from nanobot.config.loader import get_config_path
 
@@ -124,11 +137,18 @@ def agent(
     paths = profile_data_paths(home=get_home_path(), data_dir=get_data_dir(),
                                config=get_config_path(), workspace=runtime_config.workspace_path)
     with data_access(paths):
-        _run_classic(runtime_config, message=message, session_id=session_id, markdown=markdown, logs=logs)
+        _run_classic(
+            runtime_config,
+            message=message,
+            session_id=session_id,
+            markdown=markdown,
+            logs=logs,
+            bot=bot,
+        )
 
 
 def _run_classic(runtime_config: Config, *, message: str | None, session_id: str | None,
-                 markdown: bool, logs: bool) -> None:
+                 markdown: bool, logs: bool, bot: str | None = None) -> None:
     from nanobot.agent.hooks import create_file_edit_activity_hook
     from nanobot.agent.tools.image_generation import register_image_generation_tool
     from nanobot.agent.tools.mcp import MCPProvider
@@ -154,17 +174,54 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
     stream_renderer_class = _classic_dependency("StreamRenderer")
     consume_restart_notice_from_env = _classic_dependency("consume_restart_notice_from_env")
     is_default_workspace = _classic_dependency("is_default_workspace")
-    sync_workspace_templates = _classic_dependency("sync_workspace_templates")
+    from nanobot.agent.bot_runtime import (
+        BotSelectionError,
+        make_bot_runtime_resolver,
+        migrate_bot_workspace,
+    )
 
-    session_id = session_id or "cli:direct"
+    registry = migrate_bot_workspace(
+        runtime_config.workspace_path,
+        default_access_mode=(
+            "restricted"
+            if runtime_config.tools.restrict_to_workspace
+            else "full"
+        ),
+    )
+    bot_runtime = make_bot_runtime_resolver(
+        runtime_config.workspace_path,
+        registry=registry,
+        default_restrict_to_workspace=runtime_config.tools.restrict_to_workspace,
+        timezone=runtime_config.agents.defaults.timezone,
+        disabled_skills=runtime_config.agents.defaults.disabled_skills,
+        model_preset_names=lambda: (
+            set(runtime_config.model_presets) | {"default"}
+        ),
+    )
+    selected_bot_id = bot_runtime.default_bot_id
+    if bot and bot.strip():
+        selector = bot.strip()
+        try:
+            profile = bot_runtime.profile_by_selector(selector)
+        except BotSelectionError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--bot") from exc
+        selected_bot_id = profile.bot_id
+        bot_runtime.default_bot_id = selected_bot_id
+
+    if session_id is None:
+        session_id = (
+            "cli:direct"
+            if selected_bot_id == "default"
+            else f"cli:{selected_bot_id}"
+        )
+    else:
+        session_id = session_id or "cli:direct"
 
     try:
         provider = make_provider(runtime_config)
     except ValueError as exc:
         _print_agent_start_error(exc)
         raise typer.Exit(1) from exc
-
-    sync_workspace_templates(runtime_config.workspace_path)
 
     bus = MessageBus()
 
@@ -190,6 +247,7 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
             hook_factories=[create_file_edit_activity_hook],
             tool_registry=tools,
             builtin_assembly=install_goal,
+            bot_runtime=bot_runtime,
         )
     except ValueError as exc:
         _print_agent_start_error(exc)
@@ -263,6 +321,7 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
                 response = await agent_loop.process_direct(
                     message,
                     session_id,
+                    bot_id=selected_bot_id,
                     on_progress=_make_progress(renderer),
                     on_stream=renderer.on_delta,
                     on_stream_end=renderer.on_end,
@@ -284,6 +343,7 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
         asyncio.run(run_once())
     else:
         from nanobot.bus.events import InboundMessage
+        from nanobot.session.bot_identity import mark_trusted_bot_id
 
         cli_terminal._init_prompt_session()
         _model, _preset_tag = _model_display(runtime_config)
@@ -410,13 +470,16 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
                             bot_icon=runtime_config.agents.defaults.bot_icon,
                         )
 
+                        metadata: dict[str, Any] = {"_wants_stream": True}
+                        if selected_bot_id != "default":
+                            mark_trusted_bot_id(metadata, selected_bot_id)
                         await bus.publish_inbound(
                             InboundMessage(
                                 channel=cli_channel,
                                 sender_id="user",
                                 chat_id=cli_chat_id,
                                 content=user_input,
-                                metadata={"_wants_stream": True},
+                                metadata=metadata,
                             )
                         )
 

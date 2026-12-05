@@ -18,11 +18,75 @@ from nanobot.command.builtin import (
     cmd_dream_log,
     cmd_dream_prompt,
     cmd_dream_restore,
+    register_core_commands,
 )
-from nanobot.command.router import CommandContext
+from nanobot.command.router import CommandContext, CommandRouter
 from nanobot.providers.base import GenerationSettings, LLMResponse, ToolCallRequest
 from nanobot.session.manager import SessionManager
 from nanobot.utils.gitstore import CommitInfo
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("/dream", [("local", "custom_test", False)]),
+        ("/dream bot", [("local", "custom_test", False)]),
+        ("/dream global", [("global", None, True)]),
+        ("/dream all", [("local", "custom_test", False), ("global", None, True)]),
+    ],
+)
+async def test_dream_router_dispatches_scoped_arguments(monkeypatch, command, expected):
+    router = CommandRouter()
+    register_core_commands(router)
+    bus = SimpleNamespace(publish_outbound=AsyncMock())
+    loop = SimpleNamespace(
+        bus=bus,
+        bot_runtime=SimpleNamespace(enabled=True, global_store=lambda: "global"),
+    )
+    finished = asyncio.Event()
+    calls = []
+
+    async def fake_dream(_loop, store, *, commit_prefix, bot_id, global_memory):
+        assert _loop is loop
+        assert commit_prefix == "dream: manual run"
+        calls.append((store, bot_id, global_memory))
+        if len(calls) == len(expected):
+            finished.set()
+        return SimpleNamespace(had_input=True, changed=False, error=None, commit_sha=None)
+
+    monkeypatch.setattr("nanobot.agent.bot_runtime.run_dream_for_store", fake_dream)
+    msg = InboundMessage(channel="cli", sender_id="user", chat_id="direct", content=command)
+    ctx = CommandContext(
+        msg=msg, session=None, key="cli:direct", raw=command, loop=loop,
+        bot=SimpleNamespace(
+            local_store="local", bot_id="custom_test",
+            profile=SimpleNamespace(contribute_global=False),
+        ),
+    )
+    reply = await router.dispatch(ctx)
+    assert isinstance(reply, OutboundMessage)
+    assert reply.content == "Dreaming..."
+    await asyncio.wait_for(finished.wait(), timeout=1)
+    assert calls == expected
+    bus.publish_outbound.assert_awaited_once()
+    assert "no memory changes" in bus.publish_outbound.await_args.args[0].content
+    spec = next(spec for spec in router.specs if spec.command == "/dream")
+    assert spec.accepts_args is True
+    assert spec.arg_hint == "[bot|global|all]"
+
+
+async def test_dream_router_rejects_unknown_target(monkeypatch):
+    router = CommandRouter()
+    register_core_commands(router)
+    runner = AsyncMock()
+    monkeypatch.setattr("nanobot.agent.bot_runtime.run_dream_for_store", runner)
+    msg = InboundMessage(channel="cli", sender_id="user", chat_id="direct", content="/dream unknown")
+    reply = await router.dispatch(CommandContext(
+        msg=msg, session=None, key="cli:direct", raw=msg.content, loop=SimpleNamespace(),
+    ))
+    assert isinstance(reply, OutboundMessage)
+    assert reply.content == "Usage: /dream [bot|global|all]"
+    runner.assert_not_awaited()
 
 
 class _FakeStore:
@@ -42,10 +106,14 @@ class _FakeStore:
     def get_last_dream_cursor(self) -> int:
         return self._last_dream_cursor
 
-    def build_dream_prompt(self):
+    def build_dream_prompt(self, *, include_instructions: bool = True):
+        _ = include_instructions
         if self._dream_prompt_result and self._last_dream_cursor < self._dream_prompt_result[1]:
             return self._dream_prompt_result
         return None
+
+    def resolve_dream_prompt(self) -> str:
+        return "Dream instructions."
 
     def build_dream_tools(self):
         return None
@@ -253,7 +321,6 @@ async def test_dream_command_imports_markdown_into_memory_with_real_loop(tmp_pat
         messages = kwargs["messages"]
         prompt = "\n".join(str(message.get("content", "")) for message in messages)
         if model_calls == 1:
-            assert existing_memory in messages[0]["content"]
             return LLMResponse(content=None, finish_reason="tool_calls", tool_calls=[
                 ToolCallRequest(
                     id="read-memory", name="read_file", arguments={"path": "memory/MEMORY.md"},
@@ -452,6 +519,26 @@ async def test_dream_prompt_reports_default_prompt(tmp_path) -> None:
     assert "prompts/dream.md" in out.content
     assert str(tmp_path) not in out.content
     assert "/dream-prompt init" in out.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loop_has_memory", [False, True])
+async def test_dream_prompt_unavailable_does_not_initialize_another_workspace(
+    tmp_path, loop_has_memory,
+) -> None:
+    ctx = _make_dream_prompt_ctx(tmp_path, "/dream-prompt init", "init")
+    if loop_has_memory:
+        ctx.bot = SimpleNamespace(local_store=None)
+    else:
+        ctx.loop.context.memory = None
+
+    out = await cmd_dream_prompt(ctx)
+
+    assert "memory is disabled or unavailable for this Bot" in out.content
+    assert out.channel == ctx.msg.channel
+    assert out.chat_id == ctx.msg.chat_id
+    assert out.metadata["render_as"] == "text"
+    assert not (tmp_path / "prompts" / "dream.md").exists()
 
 
 @pytest.mark.asyncio

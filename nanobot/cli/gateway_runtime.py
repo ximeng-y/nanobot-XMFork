@@ -47,7 +47,6 @@ from nanobot.security.network import is_loopback_host
 from nanobot.session.keys import HEARTBEAT_SESSION_KEY
 from nanobot.session.manager import SessionManager
 from nanobot.utils.evaluator import evaluate_response, resolve_evaluator_prompt
-from nanobot.utils.helpers import sync_workspace_templates
 from nanobot.utils.token_encoding import warmup_token_encoding
 from nanobot.webui.build import BuildMode
 from nanobot.webui.context_source_hook import create_context_source_hook
@@ -55,12 +54,98 @@ from nanobot.webui.dev import WebUIDevError, WebUIDevServer
 from nanobot.webui.sidebar_state import ensure_webui_session_archives
 
 if TYPE_CHECKING:
+    from nanobot.bots import BotRegistry
+    from nanobot.data_access import LegacyHandoffBackupHashes
     from nanobot.update_profiles import ProfileReceipt
     from nanobot.update_restart import GatewayStartup
 
 __all__ = ["_run_gateway"]
 
 console = Console()
+
+
+def _dream_store_has_pending(store: Any) -> bool:
+    """Check Dream input without invoking a model."""
+    imports = getattr(store, "imports", None)
+    try:
+        retryable = imports.retryable_ids() if imports is not None else ()
+    except Exception:
+        # An input-status failure must not turn a scheduled run into a silent
+        # no-op; let Dream report the concrete error.
+        return True
+    if retryable:
+        return True
+    try:
+        return store.build_dream_prompt() is not None
+    except Exception:
+        return True
+
+
+async def _run_dream_for_store(
+    agent: AgentLoop,
+    store: Any,
+    *,
+    commit_prefix: str,
+    bot_id: str | None = None,
+    global_memory: bool = False,
+) -> Any:
+    """Run one Dream store under its matching immutable Bot scope."""
+    from nanobot.agent.bot_runtime import run_dream_for_store
+
+    return await run_dream_for_store(
+        agent,
+        store,
+        commit_prefix=commit_prefix,
+        bot_id=bot_id,
+        global_memory=global_memory,
+    )
+
+
+async def _run_scheduled_dreams(agent: AgentLoop, bot_runtime: Any) -> None:
+    """Run global Dream first, then active local Bot dreams when they have input."""
+    if agent.has_foreground_work():
+        logger.info("Dream deferred because chat work is active")
+        return
+
+    global_store = bot_runtime.global_store() or agent.context.memory
+    if global_store is not None and _dream_store_has_pending(global_store):
+        if agent.has_foreground_work():
+            logger.info("Dream deferred because chat work is active")
+            return
+        result = await _run_dream_for_store(
+            agent,
+            global_store,
+            commit_prefix="dream: periodic global memory consolidation",
+            global_memory=True,
+        )
+        if result is not None and result.error:
+            logger.warning("Global Dream did not complete ({})", result.error)
+
+    registry = getattr(bot_runtime, "registry", None)
+    if registry is None:
+        return
+    for profile in registry.list():
+        memory = getattr(profile, "memory", None)
+        if memory is None or not getattr(memory, "enable_local", False):
+            continue
+        if agent.has_foreground_work():
+            logger.info("Dream deferred because chat work is active")
+            return
+        store = bot_runtime.local_store(profile.id)
+        if store is None or not _dream_store_has_pending(store):
+            continue
+        result = await _run_dream_for_store(
+            agent,
+            store,
+            commit_prefix=f"dream: periodic local consolidation for {profile.id}",
+            bot_id=profile.id,
+        )
+        if result is not None and result.error:
+            logger.warning(
+                "Local Dream for {} did not complete ({})",
+                profile.id,
+                result.error,
+            )
 
 
 async def _deliver_to_channel(
@@ -395,12 +480,25 @@ def _run_gateway(
     gateway_instance: GatewayInstance | None = None,
     update_startup: "GatewayStartup | None" = None,
 ) -> None:
+    from nanobot.agent.bot_runtime import migrate_bot_workspace
+    from nanobot.bots.migration import prepare_legacy_workspace_migration
     from nanobot.config.loader import get_config_path
+    from nanobot.data_access import startup_grant_requires_legacy_workspace
     from nanobot.update_profiles import record_gateway_profile
 
     port = port if port is not None else config.gateway.port
     instance = gateway_instance or GatewayInstance.resolve(config_path=get_config_path())
     gateway_runtime = GatewayRuntime(paths=instance.paths)
+    resolve_legacy_handoff_backup_hashes = getattr(
+        update_startup,
+        "resolve_legacy_handoff_backup_hashes",
+        None,
+    )
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = (
+        cast("LegacyHandoffBackupHashes", resolve_legacy_handoff_backup_hashes())
+        if callable(resolve_legacy_handoff_backup_hashes)
+        else None
+    )
     with installation_access(allow_incomplete=update_startup is not None):
         if update_startup is not None:
             update_startup.validate_installation()
@@ -409,14 +507,50 @@ def _run_gateway(
             record_gateway_profile(instance, gateway_runtime, data_dir=get_data_dir(),
                                    workspace=config.workspace_path, port=port, verbose=verbose,
                                    grant=update_startup.grant if update_startup else None,
+                                   legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
                                    cooperative_stop=True) as profile,
         ):
             if update_startup is not None:
                 update_startup.validate_profile(profile)
+            access_mode = (
+                "restricted"
+                if config.tools.restrict_to_workspace
+                else "full"
+            )
+            finalize_workspace_migration: Callable[[], None] | None = None
+            previous_profile = getattr(update_startup, "previous", None)
+            legacy_workspace_handoff = (
+                update_startup is not None
+                and previous_profile is not None
+                and startup_grant_requires_legacy_workspace(
+                    update_startup.grant,
+                    home=Path(previous_profile.home),
+                    data_dir=Path(previous_profile.data_dir),
+                    config=Path(previous_profile.config),
+                    workspace=Path(previous_profile.workspace),
+                    previous_version=previous_profile.version,
+                )
+            )
+            if legacy_workspace_handoff:
+                startup = cast("GatewayStartup", update_startup)
+                bot_registry, finalize_workspace_migration = prepare_legacy_workspace_migration(
+                    config.workspace_path,
+                    job_id=startup.grant.job_id,
+                    participant=startup.grant.participant,
+                    default_access_mode=access_mode,
+                    legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
+                )
+            else:
+                bot_registry = migrate_bot_workspace(
+                    config.workspace_path,
+                    default_access_mode=access_mode,
+                )
             _run_claimed_gateway(
                 config, port=port, gateway_instance=instance, gateway_runtime=gateway_runtime,
+                bot_registry=bot_registry,
                 health_identity=profile.health_identity, update_startup=update_startup,
                 update_profile=profile,
+                finalize_workspace_migration=finalize_workspace_migration,
                 open_browser_url=open_browser_url, open_browser_ready_url=open_browser_ready_url,
                 webui_static_dist=webui_static_dist, webui_bundle_mode=webui_bundle_mode,
                 webui_runtime_surface=webui_runtime_surface,
@@ -431,6 +565,7 @@ def _run_claimed_gateway(
     config: Config,
     *,
     port: int,
+    bot_registry: "BotRegistry",
     gateway_instance: GatewayInstance,
     gateway_runtime: GatewayRuntime,
     health_identity: GatewayHealthIdentity,
@@ -445,6 +580,7 @@ def _run_claimed_gateway(
     webui_dev_server: WebUIDevServer | None,
     update_startup: "GatewayStartup | None" = None,
     update_profile: "ProfileReceipt | None" = None,
+    finalize_workspace_migration: Callable[[], None] | None = None,
 ) -> None:
     from nanobot.agent.model_presets import (
         load_background_model_selection,
@@ -502,7 +638,15 @@ def _run_claimed_gateway(
         mode=webui_bundle_mode,
         webui_static_dist=webui_static_dist,
     )
-    sync_workspace_templates(config.workspace_path)
+    from nanobot.agent.bot_runtime import make_bot_runtime_resolver
+    bot_runtime = make_bot_runtime_resolver(
+        config.workspace_path,
+        registry=bot_registry,
+        default_restrict_to_workspace=config.tools.restrict_to_workspace,
+        timezone=config.agents.defaults.timezone,
+        disabled_skills=config.agents.defaults.disabled_skills,
+        model_preset_names=lambda: set(load_model_preset_catalog()),
+    )
     bus = MessageBus()
     fallback_model_observer = build_webui_fallback_model_observer(bus)
 
@@ -597,6 +741,7 @@ def _run_claimed_gateway(
         tool_registry=tools,
         recovery_admission=recovery,
         builtin_assembly=install_goal,
+        bot_runtime=bot_runtime,
     )
 
     def _schedule_webui_background(awaitable: Awaitable[None]) -> None:
@@ -625,24 +770,11 @@ def _run_claimed_gateway(
 
         # Dream is an internal job — run directly, not through the agent loop.
         if job.name == "dream":
-            from nanobot.agent.dream import run_dream
-
-            if agent.has_foreground_work():
-                logger.info("Dream deferred because chat work is active")
-                return None
-            result = await run_dream(agent, commit_prefix="dream: periodic memory consolidation")
-            if result.error:
-                logger.warning("Dream did not complete ({})", result.error)
-            elif not result.had_input:
-                logger.info("Dream: nothing to process")
-            else:
-                logger.info("Dream completed the pending history range")
-            if result.commit_sha:
-                logger.info("Dream commit: {}", result.commit_sha)
+            await _run_scheduled_dreams(agent, bot_runtime)
             return None
 
         if job.name == "heartbeat":
-            heartbeat_file = config.workspace_path / "HEARTBEAT.md"
+            heartbeat_file = bot_runtime.bot_dir_for("default") / "HEARTBEAT.md"
             try:
                 content = heartbeat_file.read_text(encoding="utf-8")
             except OSError:
@@ -679,6 +811,7 @@ def _run_claimed_gateway(
                     channel=channel,
                     chat_id=chat_id,
                     on_progress=_silent,
+                    bot_id="default",
                 )
             finally:
                 if isinstance(message_tool, MessageTool) and suppress_token is not None:
@@ -689,7 +822,7 @@ def _run_claimed_gateway(
 
             response = resp.content
 
-            evaluator_prompt = resolve_evaluator_prompt(config.workspace_path)
+            evaluator_prompt = resolve_evaluator_prompt(bot_runtime.bot_dir_for("default"))
 
             # Fail closed: stay silent on evaluator failure instead of notifying.
             with llm_usage_source("cron"):
@@ -767,6 +900,7 @@ def _run_claimed_gateway(
         webui_subagent_manager=agent.subagents,
         webui_discard_session=agent.discard_session,
         config_path=Path(config_path),
+        bot_runtime=bot_runtime,
     )
 
     async def _pick_heartbeat_target() -> tuple[str, str]:
@@ -858,7 +992,12 @@ def _run_claimed_gateway(
     else:
         console.print("[yellow]○[/yellow] Dream: disabled")
         # Cursor repair must not depend on a healthy cron store.
-        _advance_dream_cursor_if_behind(agent.context.memory)
+        # A legacy handoff stages a copy beside its source. Advancing the copy
+        # before finalization would make its cursor diverge from the old source.
+        if finalize_workspace_migration is None:
+            _advance_dream_cursor_if_behind(
+                bot_runtime.global_store() or agent.context.memory
+            )
         cron.remove_system_job("dream")
 
     if hb_cfg.enabled:
@@ -995,6 +1134,12 @@ def _run_claimed_gateway(
             if update_startup is not None:
                 async def activate(startup: "GatewayStartup") -> None:
                     await startup.wait_for_activation(health_identity)
+                    if finalize_workspace_migration is not None:
+                        await asyncio.to_thread(finalize_workspace_migration)
+                        if not dream_cfg.enabled:
+                            _advance_dream_cursor_if_behind(
+                                bot_runtime.global_store() or agent.context.memory
+                            )
                     startup_gate.close()
                     desktop_activated.set()
 

@@ -22,7 +22,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import nanobot
 from nanobot.config.home import get_home_path
-from nanobot.data_access import DataStartupGrant, profile_data_access, profile_data_paths
+from nanobot.data_access import (
+    DataStartupGrant,
+    LegacyHandoffBackupHashes,
+    profile_data_access,
+    profile_data_paths,
+)
 from nanobot.gateway.runtime import (
     GatewayHealthIdentity,
     GatewayInstance,
@@ -173,6 +178,7 @@ def record_gateway_profile(instance: GatewayInstance, runtime: GatewayRuntime, *
                            data_dir: Path, workspace: Path, port: int,
                            verbose: bool = False,
                            grant: DataStartupGrant | None = None,
+                           legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
                            cooperative_stop: bool = False) -> Generator[ProfileReceipt]:
     """Record an already-claimed gateway and retain its profile after shutdown."""
     state_path = str(instance.paths.state_path.resolve())
@@ -200,7 +206,8 @@ def record_gateway_profile(instance: GatewayInstance, runtime: GatewayRuntime, *
     if grant is not None and grant.participant != receipt.id:
         raise ValueError("Startup grant belongs to a different gateway instance")
     with profile_data_access(home=Path(receipt.home), data_dir=Path(receipt.data_dir),
-                             config=Path(receipt.config), workspace=Path(receipt.workspace), grant=grant):
+                             config=Path(receipt.config), workspace=Path(receipt.workspace), grant=grant,
+                             legacy_handoff_backup_hashes=legacy_handoff_backup_hashes):
         with FileLock(str(directory / "profiles.lock"), timeout=5):
             _save(directory, receipt)
         try:

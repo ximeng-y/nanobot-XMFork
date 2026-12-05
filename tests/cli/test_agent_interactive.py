@@ -104,7 +104,6 @@ def test_interactive_agent_routes_a_complete_user_turn(
     read_input = AsyncMock(side_effect=["hello nanobot", "exit"])
     print_response = MagicMock()
     monkeypatch.setattr("nanobot.cli.agent._load_runtime_config", lambda *_args: config)
-    monkeypatch.setattr("nanobot.cli.agent.sync_workspace_templates", lambda *_args: None)
     monkeypatch.setattr("nanobot.cli.agent.is_default_workspace", lambda *_args: False)
     monkeypatch.setattr("nanobot.cli.agent._set_nanobot_logs", lambda *_args: None)
     monkeypatch.setattr("nanobot.cli.agent._model_display", lambda *_args: ("test-model", ""))

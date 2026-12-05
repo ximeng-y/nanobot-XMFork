@@ -92,6 +92,7 @@ class SessionPolicy:
     log_content: bool = True
     disabled_tools: frozenset[str] = frozenset()
     allow_memory: bool = False
+    include_persona: bool = True
 
     @property
     def include_memory(self) -> bool:

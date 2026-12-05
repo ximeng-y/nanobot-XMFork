@@ -9,7 +9,7 @@ import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote
 
 from loguru import logger
@@ -34,10 +34,13 @@ from nanobot.agent.tools.schema import (
 )
 from nanobot.agent.tools.shell_config import ExecToolConfig
 from nanobot.config.paths import get_media_dir
-from nanobot.execution.sandbox import build_sandbox_argv
+from nanobot.execution.sandbox import build_sandbox_argv, sandbox_protects_file_paths
 from nanobot.security.sandbox_launcher import SandboxLauncherError
 from nanobot.security.workspace_access import current_scope_allows_loopback, current_tool_workspace
 from nanobot.security.workspace_policy import is_path_within
+
+if TYPE_CHECKING:
+    from nanobot.agent.bot_runtime import BotTurnBinding
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -59,6 +62,7 @@ class _PreparedCommand:
     timeout: int | None
     shell_program: str | None
     login: bool
+    bot_scoped: bool
 
 
 def _exec_parameters(config: ExecToolConfig) -> dict[str, Any]:
@@ -96,7 +100,10 @@ def _exec_parameters(config: ExecToolConfig) -> dict[str, Any]:
             nullable=True,
         ),
         yield_time_ms=IntegerSchema(
-            description="Return after this many milliseconds if still running (default 1000, max 30000); execution continues.",
+            description=(
+                "Return after this many milliseconds if still running (default 1000, max 30000); "
+                "execution continues. Bot-scoped commands always wait for completion."
+            ),
             minimum=0,
             maximum=MAX_YIELD_MS,
             nullable=True,
@@ -251,6 +258,17 @@ class ExecTool(Tool):
     def exclusive(self) -> bool:
         return True
 
+    def preserves_bot_memory(self, binding: BotTurnBinding) -> bool:
+        return sandbox_protects_file_paths(
+            self.sandbox,
+            binding.workspace_scope.project_path,
+            launcher=self.sandbox_launcher,
+            ro_binds=tuple(self.sandbox_ro_binds),
+            rw_binds=tuple(self.sandbox_rw_binds),
+            unreadable=binding.memory_exclusions,
+            unwritable=binding.memory_write_exclusions,
+        )
+
     async def execute(
         self, command: str | list[str] | None = None, cmd: str | None = None,
         working_dir: str | None = None, workdir: str | None = None,
@@ -279,6 +297,9 @@ class ExecTool(Tool):
             return ToolResult.error(f"Error: {exc}")
         if isinstance(prepared, str):
             return prepared
+        if prepared.bot_scoped:
+            # 交互会话无法在权限变更后重新约束既有进程；Bot 命令只运行到本次调用完成。
+            return await self._execute_session(prepared, None, max_output_chars, until_exit=True)
         return await self._execute_session(prepared, yield_time_ms, max_output_chars)
 
     async def execute_to_completion(self, command: str, working_dir: str) -> str:
@@ -354,11 +375,20 @@ class ExecTool(Tool):
         shell: str | None = None,
         login: bool | None = None,
     ) -> _PreparedCommand | str:
+        from nanobot.agent.bot_runtime import current_bot_binding
+
         access = current_tool_workspace(
             self.working_dir,
             restrict_to_workspace=self.restrict_to_workspace,
             sandbox_restricts_workspace=bool(self.sandbox),
         )
+        bot = current_bot_binding()
+        if bot is not None and (
+            bot.temporary
+            or access.project_path != bot.workspace_scope.project_path
+            or not self.preserves_bot_memory(bot)
+        ):
+            return ToolResult.error("Error: exec cannot enforce this Bot's file permissions.")
         workspace_root = str(access.project_path) if access.project_path is not None else self.working_dir
         if working_dir:
             requested_dir = Path(working_dir).expanduser()
@@ -442,6 +472,7 @@ class ExecTool(Tool):
                         launcher=self.sandbox_launcher,
                         sandbox_ro_binds=map(str, self.sandbox_ro_binds),
                         sandbox_rw_binds=map(str, self.sandbox_rw_binds),
+                        isolate_processes=bot is not None,
                     )
                 except SandboxLauncherError as exc:
                     if exc.reason == "launcher_missing":
@@ -460,6 +491,7 @@ class ExecTool(Tool):
             timeout=effective_timeout,
             shell_program=shell_program,
             login=False if login is None else login,
+            bot_scoped=bot is not None,
         )
 
     def _compose_path(self, current_path: str) -> str:

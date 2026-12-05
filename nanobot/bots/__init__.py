@@ -9,7 +9,9 @@ from nanobot.bots.avatar import (
 from nanobot.bots.migration import (
     BotMigrationConflictError,
     BotMigrationError,
+    finalize_legacy_workspace_migration,
     migrate_workspace,
+    prepare_legacy_workspace_migration,
 )
 from nanobot.bots.models import (
     AccessMode,
@@ -42,6 +44,8 @@ __all__ = [
     "PreparedAvatar",
     "avatar_placeholder",
     "default_persona",
+    "finalize_legacy_workspace_migration",
     "migrate_workspace",
     "prepare_avatar",
+    "prepare_legacy_workspace_migration",
 ]

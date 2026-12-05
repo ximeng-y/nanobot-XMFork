@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -158,6 +159,45 @@ def test_profile_handoff_keeps_delivery_leased_without_expanding_old_grant(priva
                 pytest.fail("A delivery store writer escaped the runtime lease")
     with data_access((delivery,), updating=True):
         pass
+
+
+def test_profile_paths_include_registered_bot_directories(
+    private_home,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    active = workspace / "writer"
+    deleted = workspace / "retired"
+    active.mkdir()
+    deleted.mkdir()
+
+    class Registry:
+        def __init__(self, root) -> None:
+            self.root = root
+
+        def list(self, *, include_deleted: bool = False):
+            profiles = [
+                SimpleNamespace(id="writer"),
+                SimpleNamespace(id="retired"),
+            ]
+            return profiles if include_deleted else profiles[:1]
+
+        def bot_dir(self, bot_id: str):
+            return self.root / bot_id
+
+    monkeypatch.setattr("nanobot.bots.BotRegistry", Registry)
+
+    paths = profile_data_paths(
+        home=private_home,
+        data_dir=tmp_path / "data",
+        config=tmp_path / "data/config.json",
+        workspace=workspace,
+    )
+
+    assert active.absolute() in paths
+    assert deleted.absolute() in paths
 
 
 def test_profile_handoff_cannot_defer_an_existing_store(private_home, tmp_path):

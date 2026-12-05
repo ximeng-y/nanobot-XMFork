@@ -36,6 +36,7 @@ from nanobot.llm_usage.context import llm_usage_source
 from nanobot.providers.base import LLMResponse, ProviderConversationState
 from nanobot.providers.conversation_state import ProviderConversationStateController
 from nanobot.runtime_context import public_history_messages
+from nanobot.session.keys import is_dream_session
 from nanobot.session.manager import Session, SessionManager
 from nanobot.session.memory_settings import (
     SESSION_MEMORY_METADATA_KEY,
@@ -987,6 +988,8 @@ class MemoryArchiver:
         session_key: str,
         session_metadata: Mapping[str, Any] | None,
     ) -> Sequence[ArchiveTarget]:
+        if is_dream_session(session_key):
+            return ()
         if self._archive_targets is None:
             return (ArchiveTarget(self.store),)
         return self._archive_targets(session_key, session_metadata)
@@ -995,6 +998,8 @@ class MemoryArchiver:
         self,
         summary: str,
         *,
+        journal_messages: list[dict[str, Any]],
+        previous_summary: str | None,
         session_key: str,
         session_metadata: Mapping[str, Any] | None,
         source_node_ids: tuple[str, ...],
@@ -1003,6 +1008,17 @@ class MemoryArchiver:
         targets = self._targets_for(session_key, session_metadata)
         for target in targets:
             header = self._journal_header(target.origin)
+            if target.origin is not None and previous_summary:
+                # 会话摘要可能包含先前 Bot 的上下文；有来源的记忆日志只写本片段原文。
+                target.store.raw_archive(
+                    journal_messages,
+                    session_key=session_key,
+                    source_node_ids=source_node_ids,
+                    source_record_ids=source_record_ids,
+                    metadata=self._origin_metadata(target.origin),
+                    content_header=header,
+                )
+                continue
             target.store.append_history(
                 summary,
                 session_key=session_key,
@@ -1301,6 +1317,10 @@ class MemoryArchiver:
                 publish=publish,
                 write=lambda: self._persist_summary(
                     summary,
+                    journal_messages=(
+                        source_messages if raw_journal_messages is None else raw_journal_messages
+                    ),
+                    previous_summary=previous_summary,
                     session_key=session_key,
                     session_metadata=session_metadata,
                     source_node_ids=source_node_ids,

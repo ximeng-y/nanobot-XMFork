@@ -70,6 +70,10 @@ class WorkspaceScope:
     restrict_to_workspace: bool
     sandbox_status: WorkspaceSandboxStatus
     source_channel: str | None = None
+    # These grants are resolved by the server for one turn.  They are never
+    # accepted from persisted/client metadata and are read-only by definition.
+    read_only_roots: tuple[Path, ...] = ()
+    read_only_files: tuple[Path, ...] = ()
 
     @property
     def project_name(self) -> str:
@@ -216,6 +220,8 @@ def build_workspace_scope(
     access_mode: str,
     *,
     source_channel: str | None = None,
+    read_only_roots: tuple[Path, ...] | None = None,
+    read_only_files: tuple[Path, ...] | None = None,
 ) -> WorkspaceScope:
     mode = _normalize_access_mode(access_mode)
     root = Path(project_path).expanduser().resolve(strict=False)
@@ -229,6 +235,14 @@ def build_workspace_scope(
             workspace_root=str(root),
         ),
         source_channel=source_channel,
+        read_only_roots=tuple(
+            path.expanduser().resolve(strict=False)
+            for path in (read_only_roots or ())
+        ),
+        read_only_files=tuple(
+            path.expanduser().resolve(strict=False)
+            for path in (read_only_files or ())
+        ),
     )
 
 
@@ -377,6 +391,14 @@ def current_tool_workspace(
         restrict_to_workspace=restrict,
         scope=scope,
     )
+
+
+def current_scope_read_grants() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Return server-resolved read grants for the active tool request."""
+    scope = current_workspace_scope()
+    if scope is None:
+        return (), ()
+    return scope.read_only_roots, scope.read_only_files
 
 
 def current_scope_allows_loopback(*, enabled: bool) -> bool:

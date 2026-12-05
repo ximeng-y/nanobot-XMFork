@@ -10,8 +10,24 @@ from pathlib import Path
 from typing import Iterable
 
 from nanobot.config.paths import get_media_dir
-from nanobot.security.sandbox_launcher import resolve_sandbox_launcher
+from nanobot.security.sandbox_launcher import (
+    SandboxLauncherError,
+    resolve_sandbox_launcher,
+    supported_sandbox_backend,
+)
 
+_BWRAP_OPTIONAL_READ_PATHS = (
+    "/bin",
+    "/lib",
+    "/lib64",
+    "/etc/alternatives",
+    "/etc/ssl/certs",
+    "/etc/pki/tls/certs",
+    "/etc/pki/ca-trust",
+    "/etc/crypto-policies",
+    "/etc/resolv.conf",
+    "/etc/ld.so.cache",
+)
 
 def _normalize_bind_paths(
     paths: Iterable[str],
@@ -44,24 +60,11 @@ def _bwrap(
     ro_binds: list[str],
     rw_binds: list[str],
 ) -> list[str]:
-    optional = [
-        "/bin",
-        "/lib",
-        "/lib64",
-        "/etc/alternatives",
-        "/etc/ssl/certs",
-        "/etc/pki/tls/certs",
-        "/etc/pki/ca-trust",
-        "/etc/crypto-policies",
-        "/etc/resolv.conf",
-        "/etc/ld.so.cache",
-    ]
-
     args = [
         "--new-session", "--die-with-parent", "--setenv", "HOME", str(ws),
         "--ro-bind", "/usr", "/usr",
     ]
-    for p in optional:
+    for p in _BWRAP_OPTIONAL_READ_PATHS:
         args += ["--ro-bind-try", p, p]
     args += [
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
@@ -264,6 +267,51 @@ def _seatbelt(
 _BACKENDS = {"bwrap": _bwrap, "seatbelt": _seatbelt}
 
 
+def sandbox_protects_file_paths(
+    sandbox: str,
+    workspace: Path,
+    *,
+    launcher: str,
+    ro_binds: tuple[Path, ...],
+    rw_binds: tuple[Path, ...],
+    unreadable: tuple[Path, ...],
+    unwritable: tuple[Path, ...],
+) -> bool:
+    """仅接纳既有沙箱能按其实际根目录隔离的文件约束。"""
+    if not sandbox or sandbox != supported_sandbox_backend():
+        return False
+
+    def overlaps(root: Path, paths: tuple[Path, ...]) -> bool:
+        if sandbox == "seatbelt":
+            return any(
+                _seatbelt_is_within(root, path) or _seatbelt_is_within(path, root)
+                for path in paths
+            )
+        return any(root.is_relative_to(path) or path.is_relative_to(root) for path in paths)
+
+    try:
+        ws = workspace.resolve()
+        writable = (ws, *map(Path, _normalize_bind_paths(map(str, rw_binds), workspace=ws)))
+        readable = (
+            *writable, get_media_dir().resolve(),
+            *map(Path, _normalize_bind_paths(map(str, ro_binds), workspace=ws)),
+        )
+        hidden = tuple(path.resolve() for path in unreadable)
+        protected = tuple(path.resolve() for path in unwritable)
+        if any(overlaps(root, protected) for root in writable):
+            return False
+        if sandbox == "bwrap":
+            system_read = ("/usr", "/dev", *_BWRAP_OPTIONAL_READ_PATHS)
+        else:
+            system_read = (*_SEATBELT_SYSTEM_READ_SUBPATHS, *_SEATBELT_SYSTEM_READ_LITERALS)
+        if any(overlaps(root, hidden) for root in (*readable, *(Path(p).resolve() for p in system_read))):
+            return False
+        resolve_sandbox_launcher(sandbox, launcher, writable_roots=(ws, *rw_binds))
+    except (OSError, RuntimeError, SandboxLauncherError):
+        return False
+    return True
+
+
 def build_sandbox_argv(
     sandbox: str,
     command: str,
@@ -273,6 +321,7 @@ def build_sandbox_argv(
     launcher: str = "",
     sandbox_ro_binds: Iterable[str] | None = None,
     sandbox_rw_binds: Iterable[str] | None = None,
+    isolate_processes: bool = False,
 ) -> list[str]:
     """Build the sandbox argv with an independently resolved host launcher."""
     backend = _BACKENDS.get(sandbox)
@@ -292,4 +341,6 @@ def build_sandbox_argv(
     executable = resolve_sandbox_launcher(
         sandbox, launcher, writable_roots=(Path(workspace), *map(Path, rw_binds)),
     )
-    return [executable, *args]
+    # Bot 文件保护不能依赖同一 PID 命名空间下的宿主进程视图。
+    process_isolation = ["--unshare-pid"] if sandbox == "bwrap" and isolate_processes else []
+    return [executable, *process_isolation, *args]

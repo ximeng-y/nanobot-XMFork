@@ -15,6 +15,7 @@ from nanobot.agent.tools.schema import ArraySchema, StringSchema, tool_parameter
 from nanobot.bus.delivery import DeliveryRequest
 from nanobot.bus.events import OutboundMessage
 from nanobot.config.paths import get_workspace_path
+from nanobot.execution.files import require_file_visibility
 from nanobot.security.workspace_access import current_tool_workspace
 
 _CURRENT_MESSAGE_SENDS: ContextVar[set[tuple[str, str]] | None] = ContextVar(
@@ -133,9 +134,13 @@ class MessageTool(Tool):
                 resolved.append(p)
             elif not access.restrict_to_workspace:
                 path = Path(p).expanduser()
-                resolved.append(p if path.is_absolute() else str(workspace / path))
+                local_path = p if path.is_absolute() else str(workspace / path)
+                require_file_visibility(Path(local_path))
+                resolved.append(local_path)
             else:
-                resolved.append(str(resolve_workspace_path(p, workspace, access.allowed_root)))
+                path = resolve_workspace_path(p, workspace, access.allowed_root)
+                require_file_visibility(path)
+                resolved.append(str(path))
         return resolved
 
     async def execute(

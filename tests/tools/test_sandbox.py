@@ -3,7 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from nanobot.execution.sandbox import _sbpl_quote, _seatbelt_is_within, build_sandbox_argv
+from nanobot.execution.sandbox import (
+    _sbpl_quote,
+    _seatbelt_is_within,
+    build_sandbox_argv,
+    sandbox_protects_file_paths,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -417,6 +422,35 @@ class TestSeatbeltBackend:
             lambda path, other: same_directory and path == ro.parent and other == rw,
         )
         assert _seatbelt_is_within(ro, rw) is same_directory
+
+    @pytest.mark.parametrize("protection", ["read", "write"])
+    def test_protection_rejects_aliased_directory(self, tmp_path, monkeypatch, protection):
+        protected = tmp_path / "Protected"
+        alias = tmp_path / "protected-alias"
+        monkeypatch.setattr(
+            "nanobot.execution.sandbox.supported_sandbox_backend",
+            lambda: "seatbelt",
+        )
+        monkeypatch.setattr(
+            "nanobot.execution.sandbox.get_media_dir",
+            lambda: tmp_path / "media",
+        )
+        monkeypatch.setattr(
+            Path,
+            "samefile",
+            lambda path, other: path == alias and other == protected,
+        )
+
+        readonly = protection == "read"
+        assert not sandbox_protects_file_paths(
+            "seatbelt",
+            tmp_path / "workspace",
+            launcher="",
+            ro_binds=(),
+            rw_binds=(alias,),
+            unreadable=(protected,) if readonly else (),
+            unwritable=() if readonly else (protected,),
+        )
 
     def test_missing_rw_alias_does_not_unlock_readonly_root(self, tmp_path):
         ro = tmp_path / "missing" / "readonly"

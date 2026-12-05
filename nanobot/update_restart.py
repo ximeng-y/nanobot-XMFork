@@ -9,22 +9,29 @@ packages, kills another owner, or invents launch options from resolved paths.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
+import re
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from zipfile import BadZipFile, ZipFile
 
 import nanobot
 from nanobot.data_access import (
     DataStartupGrant,
+    LegacyHandoffBackupHashes,
     data_access,
     finish_data_handoff,
 )
 from nanobot.gateway.runtime import GatewayHealthIdentity, GatewayRuntime
-from nanobot.installation_lock import pending_update_path
+from nanobot.installation_lock import installation_state_dir, pending_update_path
+from nanobot.update_backup import verify_backup
 from nanobot.update_plan import UpdatePlan
 from nanobot.update_profiles import (
     ProfileReceipt,
@@ -53,11 +60,145 @@ def _read_plan(directory: Path) -> tuple[WorkerSpec, UpdatePlan]:
     return spec, plan
 
 
+def _legacy_handoff_backup_hashes(
+    workspace: Path,
+    *,
+    job_id: str,
+    participant: str,
+) -> Mapping[str, str] | None:
+    """Return files proven by a terminally restored prior job's verified backup."""
+    try:
+        directory = installation_state_dir() / "jobs" / job_id
+        status = JobStatus.read(directory)
+        if status.phase is not Phase.RESTORED or not status.mutation_started:
+            return None
+        restoration = read_record(directory / "restoration.json")
+        if restoration != {"plan_id": job_id, "state": "restarting"}:
+            return None
+        spec = WorkerSpec.read(directory)
+        plan = UpdatePlan.model_validate_json((directory / "plan.json").read_bytes())
+        if (plan.id != job_id
+                or tuple(plan.restart_profiles) != spec.restart_profiles
+                or participant not in spec.restart_profiles):
+            return None
+        selected = next(
+            (item.receipt for item in plan.profiles if item.receipt.id == participant),
+            None,
+        )
+        if selected is None:
+            return None
+        activation = read_record(directory / "activation.json")
+        identity = activation.get(participant)
+        if (activation.get("plan_id") != spec.plan_id
+                or not isinstance(identity, dict)
+                or selected.version != spec.baseline.app_version):
+            return None
+        activation_identity = cast(dict[str, object], identity)
+        if (activation_identity.get("instance_id") != selected.id
+                or activation_identity.get("version") != selected.version
+                or not isinstance(activation_identity.get("run_id"), str)
+                or not activation_identity["run_id"]):
+            return None
+        if (Path(selected.workspace).resolve(strict=False)
+                != Path(workspace).resolve(strict=False)):
+            return None
+
+        request_sha256 = hashlib.sha256((directory / "request.json").read_bytes()).hexdigest()
+        archive = verify_backup(directory, spec.backup_sources, request_sha256)
+        with ZipFile(archive) as bundle:
+            manifest_raw: object = json.loads(bundle.read("manifest.json"))
+        if not isinstance(manifest_raw, dict):
+            return None
+        manifest = cast(dict[str, object], manifest_raw)
+        entries = manifest.get("entries")
+        if manifest.get("schema_version") != 1 or not isinstance(entries, list):
+            return None
+        file_entries = cast(list[object], entries)
+        if len(file_entries) > 100_000:
+            return None
+        source_roots = tuple(Path(source.path) for source in spec.backup_sources)
+        hashes: dict[str, str] = {}
+        for raw_entry in file_entries:
+            if not isinstance(raw_entry, dict):
+                return None
+            entry = cast(dict[str, object], raw_entry)
+            if entry.get("kind") != "file":
+                continue
+            path_text, digest = entry.get("path"), entry.get("sha256")
+            if (not isinstance(path_text, str) or not isinstance(digest, str)
+                    or len(path_text) > 4096 or "\0" in path_text
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                return None
+            path = Path(path_text)
+            if not path.is_absolute() or not any(
+                path.is_relative_to(source) for source in source_roots
+            ):
+                return None
+            key = os.path.normcase(str(path.absolute()))
+            if key in hashes and hashes[key] != digest:
+                return None
+            hashes[key] = digest
+        return hashes or None
+    except (KeyError, OSError, ValueError, BadZipFile):
+        return None
+
+
+def legacy_handoff_previous_job_restored(
+    workspace: Path,
+    *,
+    job_id: str,
+    participant: str,
+) -> bool:
+    """Prove that the prior migration owner restored itself and retained its backup."""
+    return _legacy_handoff_backup_hashes(
+        workspace,
+        job_id=job_id,
+        participant=participant,
+    ) is not None
+
+
+def _legacy_handoff_backup_hashes_verifier(
+    workspace: Path,
+    participant: str,
+) -> LegacyHandoffBackupHashes:
+    cache: dict[str, Mapping[str, str] | None] = {}
+
+    def verify(job_id: str) -> Mapping[str, str] | None:
+        if job_id not in cache:
+            cache[job_id] = _legacy_handoff_backup_hashes(
+                workspace,
+                job_id=job_id,
+                participant=participant,
+            )
+        return cache[job_id]
+
+    return verify
+
+
 @dataclass(frozen=True)
 class GatewayStartup:
     directory: Path
     previous: ProfileReceipt
     grant: DataStartupGrant
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        if self.legacy_handoff_backup_hashes is not None:
+            return
+        workspace = getattr(self.previous, "workspace", None)
+        if isinstance(workspace, str):
+            object.__setattr__(
+                self,
+                "legacy_handoff_backup_hashes",
+                _legacy_handoff_backup_hashes_verifier(Path(workspace), self.grant.participant),
+            )
+
+    def resolve_legacy_handoff_backup_hashes(self) -> LegacyHandoffBackupHashes | None:
+        return self.legacy_handoff_backup_hashes
 
     def validate_installation(self) -> None:
         spec, plan = _read_plan(self.directory)
@@ -97,7 +238,15 @@ def run_gateway(directory: Path, participant: str) -> None:
     token = os.environ.pop(_TOKEN_ENV, "")
     spec, plan = _read_plan(directory)
     previous = next(item.receipt for item in plan.profiles if item.receipt.id == participant)
-    startup = GatewayStartup(directory, previous, DataStartupGrant(spec.plan_id, participant, token))
+    startup = GatewayStartup(
+        directory,
+        previous,
+        DataStartupGrant(spec.plan_id, participant, token),
+        legacy_handoff_backup_hashes=_legacy_handoff_backup_hashes_verifier(
+            Path(previous.workspace),
+            participant,
+        ),
+    )
     startup.validate_installation()
     launch = previous.launch
     if launch is None:
@@ -211,9 +360,15 @@ def run_restarts(directory: Path) -> None:
         status.advance(directory, Phase.RESTARTING, "Starting the reviewed gateways with task intake closed", mutation_started=True)
         for previous in profiles:
             if observed[previous.id].state == "stopped":
+                legacy_handoff_backup_hashes = _legacy_handoff_backup_hashes_verifier(
+                    Path(previous.workspace),
+                    previous.id,
+                )
                 grant = data.grant_profile_startup(
                     previous.id, home=Path(previous.home), data_dir=Path(previous.data_dir),
                     config=Path(previous.config), workspace=Path(previous.workspace),
+                    previous_version=spec.baseline.app_version,
+                    legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
                 )
                 _start_gateway(directory, previous, grant)
 

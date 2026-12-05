@@ -56,9 +56,6 @@ from nanobot.cli.webui_support import (  # noqa: E402
 from nanobot.config.paths import get_workspace_path  # noqa: E402
 from nanobot.config.schema import Config  # noqa: E402
 from nanobot.utils.helpers import sanitize_surrogates as _sanitize_surrogates  # noqa: E402,F401
-from nanobot.utils.helpers import (  # noqa: E402
-    sync_workspace_templates,
-)
 
 # Backward-compatible import for callers that used the former module location.
 SafeFileHistory = cli_terminal.SafeFileHistory
@@ -234,7 +231,14 @@ def onboard(
         workspace_path.mkdir(parents=True, exist_ok=True)
         console.print(f"[green]✓[/green] Created workspace at {workspace_path}")
 
-    sync_workspace_templates(workspace_path)
+    from nanobot.agent.bot_runtime import migrate_bot_workspace
+
+    migrate_bot_workspace(
+        workspace_path,
+        default_access_mode=(
+            "restricted" if loaded_config.tools.restrict_to_workspace else "full"
+        ),
+    )
 
     webui_cmd = "nanobot webui"
     if explicit_config:

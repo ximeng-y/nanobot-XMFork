@@ -39,6 +39,9 @@ _REQUEST_KEYS = frozenset({
     "mcp_servers",
     "mcp_presets",
     "session_mentions",
+    "bot_id",
+    "bot_name_snapshot",
+    "workspace_scope",
 })
 _SECRET_KEY_MARKERS = frozenset({
     "authorization",

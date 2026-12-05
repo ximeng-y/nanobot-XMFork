@@ -162,6 +162,12 @@ async def test_apply_channel_feature_action_keeps_running_channel_when_rebuild_f
     manager = ChannelManager(enabled, MessageBus())
     old_channel = manager.channels["hot"]
     old_channel._running = True
+    ensure_calls: list[str] = []
+    monkeypatch.setattr(
+        manager,
+        "_ensure_channel_bot",
+        lambda name: ensure_calls.append(name),
+    )
 
     def fail_build(*_args, **_kwargs):
         raise RuntimeError("invalid replacement config")
@@ -175,6 +181,7 @@ async def test_apply_channel_feature_action_keeps_running_channel_when_rebuild_f
     assert manager.channels["hot"] is old_channel
     assert old_channel.is_running is True
     assert not old_channel.stopped.is_set()
+    assert ensure_calls == []
 
 
 @pytest.mark.asyncio

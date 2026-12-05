@@ -973,6 +973,7 @@ def test_manager_reports_dependency_install_failure_as_runtime_failure(monkeypat
         "state": "failed",
         "owner": "fakeplugin",
         "instance_id": "default",
+        "bot_id": None,
         "error": "Channel dependencies could not be installed. Check gateway logs.",
     }
 

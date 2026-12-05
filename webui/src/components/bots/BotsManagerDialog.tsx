@@ -333,6 +333,10 @@ export function BotsManagerDialog({
     url?: string;
     failed?: boolean;
   } | null>(null);
+  const showGatewaySvgPreview = draft !== null
+    && draft.avatarMode === "svg"
+    && (!draft.id || draft.avatarEdited);
+  const draftAvatarSeed = draft?.avatarSeed ?? null;
 
   const imageInputRef = React.useRef<HTMLInputElement | null>(null);
   const loadSequence = React.useRef(0);
@@ -425,8 +429,11 @@ export function BotsManagerDialog({
   }, [draft?.imageFile]);
 
   React.useEffect(() => {
-    if (!open || draft?.avatarMode !== "svg") return;
-    const seed = draft.avatarSeed;
+    if (!open || !showGatewaySvgPreview || !draftAvatarSeed) {
+      setSvgPreview(null);
+      return;
+    }
+    const seed = draftAvatarSeed;
     const controller = new AbortController();
     let url: string | null = null;
     let active = true;
@@ -443,7 +450,7 @@ export function BotsManagerDialog({
       controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [draft?.avatarMode, draft?.avatarSeed, open, token]);
+  }, [draftAvatarSeed, open, showGatewaySvgPreview, token]);
 
   const enterCreateMode = () => {
     loadSequence.current++;
@@ -737,7 +744,7 @@ export function BotsManagerDialog({
 
   const previewName = draft?.name.trim() || "Bot";
   const currentSvgPreview = svgPreview?.seed === draft?.avatarSeed ? svgPreview : null;
-  const preview = draft?.avatarMode === "svg" ? (
+  const preview = draft && showGatewaySvgPreview ? (
     <div data-testid="bot-avatar-preview" className="flex h-24 w-24 items-center justify-center rounded-2xl bg-muted">
       {currentSvgPreview?.failed ? (
         <p role="alert" className="p-2 text-center text-xs text-destructive">{t("bots.previewFailed")}</p>
@@ -753,15 +760,17 @@ export function BotsManagerDialog({
       )}
     </div>
   ) : draft ? (
-    <BotAvatar
-      src={draft.imageFile ? imagePreviewUrl : undefined}
-      botId={!draft.imageFile ? selectedSummary?.id : undefined}
-      version={!draft.imageFile ? selectedSummary?.avatar.version : undefined}
-      seed={draft.avatarSeed}
-      token={token}
-      name={previewName}
-      className="h-24 w-24 rounded-2xl"
-    />
+    <div data-testid="bot-avatar-preview" className="flex h-24 w-24 items-center justify-center rounded-2xl bg-muted">
+      <BotAvatar
+        src={draft.imageFile ? imagePreviewUrl : undefined}
+        botId={!draft.imageFile ? selectedSummary?.id : undefined}
+        version={!draft.imageFile ? selectedSummary?.avatar.version : undefined}
+        seed={draft.avatarSeed}
+        token={token}
+        name={previewName}
+        className="h-24 w-24 rounded-2xl"
+      />
+    </div>
   ) : null;
 
   const canSync = Boolean(selectedSummary?.has_local_memory) && !busy;

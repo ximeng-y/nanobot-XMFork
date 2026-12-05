@@ -20,7 +20,7 @@ async def test_avatar_preview_matches_saved_renderer_without_writes(tmp_path, mo
 
     for _ in range(2):
         response = await services.http.dispatch(
-            connection, api_request(f"/api/bots/avatar/preview?seed={seed}", token),
+            connection, api_request(f"/api/bots/avatar-preview?seed={seed}", token),
         )
         assert response.status_code == 200
         assert response.body == prepared.content
@@ -31,7 +31,7 @@ async def test_avatar_preview_matches_saved_renderer_without_writes(tmp_path, mo
     assert sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")) == before
 
     unauthorized = await services.http.dispatch(
-        connection, api_request(f"/api/bots/avatar/preview?seed={seed}", "fixture-invalid"),
+        connection, api_request(f"/api/bots/avatar-preview?seed={seed}", "fixture-invalid"),
     )
     assert unauthorized.status_code == 401
 
@@ -46,6 +46,6 @@ async def test_avatar_preview_rejects_invalid_seed_query(tmp_path, monkeypatch, 
     services = build_services(tmp_path, FakeRegistry(tmp_path / "bots"))
     response = await services.http.dispatch(
         SimpleNamespace(remote_address=("127.0.0.1", 12345)),
-        api_request("/api/bots/avatar/preview" + query, services.tokens.issue_api_token(60)),
+        api_request("/api/bots/avatar-preview" + query, services.tokens.issue_api_token(60)),
     )
     assert response.status_code == 400

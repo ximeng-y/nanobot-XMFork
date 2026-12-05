@@ -178,6 +178,8 @@ describe("BotsManagerDialog", () => {
 
     renderDialog({ bots: [], initialCreate: true, onCreated });
     expect(screen.getByDisplayValue("# Default persona")).toBeInTheDocument();
+    await waitFor(() => expect(fetchBotAvatarPreviewBlob).toHaveBeenCalledTimes(1));
+    const previewSeed = vi.mocked(fetchBotAvatarPreviewBlob).mock.calls[0][1];
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Fresh Bot" } });
     fireEvent.click(screen.getByRole("button", { name: "Create Bot" }));
 
@@ -187,7 +189,7 @@ describe("BotsManagerDialog", () => {
       expect.objectContaining({
         name: "Fresh Bot",
         agents_md: "# Default persona",
-        avatar: expect.objectContaining({ type: "svg" }),
+        avatar: { type: "svg", seed: previewSeed },
       }),
     );
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(
@@ -266,37 +268,71 @@ describe("BotsManagerDialog", () => {
       expect.objectContaining({ avatar: { type: "image", filename: "chosen.png", content_base64: "iVBORw0KGgo=" } })));
   });
 
-  it("review regression: previews the gateway blob and saves exactly the previewed random seed", async () => {
+  it("review regression: uses the saved SVG until an explicit refresh previews and saves a gateway seed", async () => {
+    const savedBlob = new Blob(["saved-svg"], { type: "image/svg+xml" });
     const gatewayBlob = new Blob(["gateway-svg"], { type: "image/svg+xml" });
+    vi.mocked(fetchBotAvatarBlob).mockResolvedValue(savedBlob);
     vi.mocked(fetchBotAvatarPreviewBlob).mockResolvedValue(gatewayBlob);
+    const legacySeed = "legacy seed:+";
+    const legacyBot = summary({
+      avatar: {
+        type: "svg",
+        file: ".agents/avatar.svg",
+        seed: legacySeed,
+        version: "v-legacy",
+      },
+    });
+    vi.mocked(fetchBot).mockResolvedValue(detail(legacyBot, "# Persona Bot A"));
     let previewCount = 0;
     vi.mocked(URL.createObjectURL).mockImplementation((blob) => {
       return blob === gatewayBlob ? `blob:gateway-${++previewCount}` : "blob:saved-avatar";
     });
-    vi.mocked(updateBot).mockResolvedValue({ bot: summary() });
-    renderDialog();
+    vi.mocked(updateBot).mockResolvedValue({ bot: { ...legacyBot, name: "Renamed Bot" } });
+    renderDialog({ bots: [legacyBot] });
     await screen.findByDisplayValue("# Persona Bot A");
     const preview = within(screen.getByTestId("bot-avatar-preview"));
-    await waitFor(() => expect(preview.getByAltText("Bot A")).toHaveAttribute("src", "blob:gateway-1"));
-    expect(URL.createObjectURL).toHaveBeenCalledWith(gatewayBlob);
-    fireEvent.click(screen.getByRole("button", { name: "Refresh random" }));
-    await waitFor(() => expect(fetchBotAvatarPreviewBlob).toHaveBeenCalledTimes(2));
-    const seed = vi.mocked(fetchBotAvatarPreviewBlob).mock.calls[1][1];
-    expect(seed).not.toBe("seed-a");
-    await waitFor(() => expect(preview.getByAltText("Bot A")).toHaveAttribute("src", "blob:gateway-2"));
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:gateway-1");
+    await waitFor(() => expect(preview.getByAltText("Bot A")).toHaveAttribute("src", "blob:saved-avatar"));
+    expect(fetchBotAvatarPreviewBlob).not.toHaveBeenCalled();
+    expect(fetchBotAvatarBlob).toHaveBeenCalledWith(
+      "token-for-test",
+      "bot-a",
+      "v-legacy",
+      "",
+      expect.anything(),
+    );
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed Bot" } });
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-    await waitFor(() => expect(updateBot).toHaveBeenCalledWith(transport, "bot-a",
-      expect.objectContaining({ avatar: { type: "svg", seed } })));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(updateBot).mock.calls[0][2]).not.toHaveProperty("avatar");
+    expect(fetchBotAvatarPreviewBlob).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh random" }));
+    await waitFor(() => expect(fetchBotAvatarPreviewBlob).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(preview.getByAltText("Renamed Bot")).toHaveAttribute("src", "blob:gateway-1"));
+    const seed = vi.mocked(fetchBotAvatarPreviewBlob).mock.calls[0][1];
+    expect(seed).not.toBe(legacySeed);
+    expect(URL.createObjectURL).toHaveBeenCalledWith(gatewayBlob);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(updateBot).mock.calls[1][2]).toEqual(
+      expect.objectContaining({
+        avatar: { type: "svg", seed },
+      }),
+    );
   });
 
-  it("review regression: shows an explicit failed preview and can retry with a new seed", async () => {
+  it("review regression: shows a failed explicit preview and can retry with a new seed", async () => {
     vi.mocked(fetchBotAvatarPreviewBlob).mockRejectedValueOnce(new Error("preview unavailable"));
     renderDialog();
+    await screen.findByDisplayValue("# Persona Bot A");
+    expect(fetchBotAvatarPreviewBlob).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh random" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Avatar preview failed");
     const preview = within(screen.getByTestId("bot-avatar-preview"));
     expect(preview.queryByRole("img")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Refresh random" }));
+    await waitFor(() => expect(fetchBotAvatarPreviewBlob).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(preview.getByAltText("Bot A")).toHaveAttribute("src", "blob:test-avatar"));
     expect(screen.queryByText(/Avatar preview failed/)).not.toBeInTheDocument();
   });

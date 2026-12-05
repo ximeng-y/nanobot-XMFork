@@ -44,7 +44,7 @@ describe("fetchBotAvatarBlob", () => {
     const blob = await fetchBotAvatarPreviewBlob("fixture-token", "seed-123", controller.signal);
     expect(await blob.text()).toBe("<svg/>");
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/api/bots/avatar/preview?seed=seed-123");
+    expect(url).toBe("/api/bots/avatar-preview?seed=seed-123");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer fixture-token");
     expect(init.credentials).toBe("same-origin");
   });

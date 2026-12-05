@@ -736,14 +736,15 @@ class GatewayHTTPHandler:
         request: WsRequest,
         got: str,
     ) -> Response | None:
-        if got not in {"/api/bots", "/api/bots/avatar/preview"} and _BOT_DETAIL_RE.fullmatch(got) is None and _BOT_AVATAR_RE.fullmatch(got) is None:
+        if got not in {"/api/bots", "/api/bots/avatar-preview"} and _BOT_DETAIL_RE.fullmatch(got) is None and _BOT_AVATAR_RE.fullmatch(got) is None:
             return None
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
         if self.bots is None:
             return _http_error(503, "Bot management is unavailable")
         try:
-            if got == "/api/bots/avatar/preview":
+            # 固定预览路由必须先于 /api/bots/{bot_id} 匹配。
+            if got == "/api/bots/avatar-preview":
                 query = _parse_query(request.path)
                 seeds = query.get("seed", [])
                 if set(query) != {"seed"} or len(seeds) != 1 or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", seeds[0]) is None:

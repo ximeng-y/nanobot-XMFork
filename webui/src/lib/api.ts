@@ -1124,7 +1124,7 @@ export async function fetchBotAvatarPreviewBlob(
 ): Promise<Blob> {
   const query = new URLSearchParams({ seed });
   const res = await fetchWithTimeout(
-    `/api/bots/avatar/preview?${query}`,
+    `/api/bots/avatar-preview?${query}`,
     { headers: { Authorization: `Bearer ${token}` }, credentials: "same-origin", signal },
     API_READ_TIMEOUT_MS,
   );

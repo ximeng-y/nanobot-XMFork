@@ -29,6 +29,7 @@ from websockets.http11 import Response
 
 from nanobot.agent.subagent import SubagentControlError
 from nanobot.agent.subagent_status import SubagentSessionError
+from nanobot.bots.avatar import prepare_avatar
 from nanobot.command.application import builtin_command_palette
 from nanobot.context_graph import ContextGraph
 from nanobot.runtime_admission import RuntimeMaintenanceError
@@ -735,13 +736,29 @@ class GatewayHTTPHandler:
         request: WsRequest,
         got: str,
     ) -> Response | None:
-        if got != "/api/bots" and _BOT_DETAIL_RE.fullmatch(got) is None and _BOT_AVATAR_RE.fullmatch(got) is None:
+        if got not in {"/api/bots", "/api/bots/avatar/preview"} and _BOT_DETAIL_RE.fullmatch(got) is None and _BOT_AVATAR_RE.fullmatch(got) is None:
             return None
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
         if self.bots is None:
             return _http_error(503, "Bot management is unavailable")
         try:
+            if got == "/api/bots/avatar/preview":
+                query = _parse_query(request.path)
+                seeds = query.get("seed", [])
+                if set(query) != {"seed"} or len(seeds) != 1 or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", seeds[0]) is None:
+                    raise BotsAPIError(400, "Invalid avatar seed: use 1-128 letters, digits, underscores or hyphens")
+                avatar = prepare_avatar({"type": "svg", "seed": seeds[0]})
+                return _http_response(
+                    avatar.content,
+                    content_type=avatar.content_type,
+                    extra_headers=[
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Content-Security-Policy", "sandbox"),
+                    ],
+                )
+
             if got == "/api/bots":
                 payload = await asyncio.to_thread(self.bots.list_payload)
                 return _http_json_response(payload, extra_headers=_NO_STORE_HEADERS)

@@ -13,7 +13,7 @@ import weakref
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, cast
 from uuid import uuid4
 
 from loguru import logger
@@ -82,6 +82,36 @@ class MemoryStore:
         self.imports = MemoryImportStore(workspace)
         self._git = GitStore.for_memory(workspace)
         self._maybe_migrate_legacy_history()
+
+    @classmethod
+    def for_bot_memory(cls, workspace: Path, *, local: bool = False) -> MemoryStore:
+        """Create a v2 store rooted at ``workspace/.agents/memory``."""
+        workspace = Path(workspace).expanduser().resolve()
+        memory_dir = ensure_dir(workspace / ".agents" / "memory")
+        store = cls.__new__(cls)
+        store.workspace = workspace
+        store.max_history_entries = cls._DEFAULT_MAX_HISTORY
+        store.layout: Literal["global", "bot"] = "bot" if local else "global"
+        store.memory_dir = memory_dir
+        store.memory_file = memory_dir / "MEMORY.md"
+        store.wiki_dir = memory_dir / "wiki"
+        store.history_file = memory_dir / "history.jsonl"
+        store.legacy_history_file = memory_dir / "HISTORY.md"
+        store.persona_file = workspace / "AGENTS.md" if local else None
+        store.soul_file = store.persona_file
+        store.user_file = memory_dir / "USER.md"
+        store._cursor_file = memory_dir / ".cursor"
+        store._dream_cursor_file = memory_dir / ".dream_cursor"
+        store._corruption_logged = False
+        store._malformed_entry_logged = False
+        store._oversize_logged = False
+        store._dream_prompt_oversize_logged = False
+        store._append_lock = threading.Lock()
+        store.dream_lock = asyncio.Lock()
+        store.imports = MemoryImportStore(workspace, memory_dir=memory_dir)
+        store._git = GitStore.for_bot_memory(workspace, local=local)
+        store._maybe_migrate_legacy_history()
+        return store
 
     @property
     def git(self) -> GitStore:
@@ -225,10 +255,11 @@ class MemoryStore:
 
 
     def read_soul(self) -> str:
-        return self.read_file(self.soul_file)
+        return self.read_file(self.soul_file) if self.soul_file is not None else ""
 
     def write_soul(self, content: str) -> None:
-        self.soul_file.write_text(content, encoding="utf-8")
+        if self.soul_file is not None:
+            self.soul_file.write_text(content, encoding="utf-8")
 
 
     def read_user(self) -> str:

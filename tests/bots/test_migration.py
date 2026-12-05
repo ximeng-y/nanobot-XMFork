@@ -303,6 +303,90 @@ def test_legacy_handoff_retry_does_not_overwrite_changed_staged_copy(tmp_path: P
     assert not (workspace / ".agents/state.json").exists()
 
 
+def test_legacy_handoff_predecessor_requires_verified_restoration(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _write(workspace / "SOUL.md", "legacy persona\n")
+    _write(workspace / "memory/MEMORY.md", "legacy memory\n")
+    previous_job, participant = str(uuid4()), "a" * 64
+    prepare_legacy_workspace_migration(
+        workspace,
+        job_id=previous_job,
+        participant=participant,
+    )
+    marker_path = workspace / ".agents/handoff.json"
+    original_marker = marker_path.read_text(encoding="utf-8")
+
+    with pytest.raises(BotMigrationConflictError, match="no verified restoration"):
+        prepare_legacy_workspace_migration(
+            workspace,
+            job_id=str(uuid4()),
+            participant=participant,
+        )
+    with pytest.raises(BotMigrationConflictError, match="different update participant"):
+        prepare_legacy_workspace_migration(
+            workspace,
+            job_id=str(uuid4()),
+            participant="b" * 64,
+        )
+
+    marker = json.loads(original_marker)
+    marker["status"] = "finalizing"
+    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+    with pytest.raises(BotMigrationConflictError, match="already finalizing"):
+        prepare_legacy_workspace_migration(
+            workspace,
+            job_id=str(uuid4()),
+            participant=participant,
+        )
+
+    marker_path.write_text(original_marker, encoding="utf-8")
+    _write(workspace / ".agents/state.json", '{"layout_version": 2}\n')
+    with pytest.raises(BotMigrationConflictError, match="completed update job"):
+        prepare_legacy_workspace_migration(
+            workspace,
+            job_id=str(uuid4()),
+            participant=participant,
+        )
+
+    assert marker_path.read_text(encoding="utf-8") == original_marker
+    assert (workspace / "SOUL.md").read_text(encoding="utf-8") == "legacy persona\n"
+    assert (workspace / "memory/MEMORY.md").read_text(encoding="utf-8") == "legacy memory\n"
+
+
+def test_legacy_handoff_takeover_rejects_different_staged_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    _write(workspace / "SOUL.md", "legacy persona\n")
+    _write(workspace / "memory/MEMORY.md", "legacy memory\n")
+    previous_job, participant = str(uuid4()), "a" * 64
+    prepare_legacy_workspace_migration(
+        workspace,
+        job_id=previous_job,
+        participant=participant,
+    )
+    staged = workspace / ".agents/memory/MEMORY.md"
+    staged.write_text("foreign staged content\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "nanobot.data_access.legacy_handoff_previous_job_restored",
+        lambda *_args, **_kwargs: True,
+    )
+
+    with pytest.raises(BotMigrationConflictError, match="different staged content"):
+        prepare_legacy_workspace_migration(
+            workspace,
+            job_id=str(uuid4()),
+            participant=participant,
+        )
+
+    marker = json.loads((workspace / ".agents/handoff.json").read_text(encoding="utf-8"))
+    assert marker["job_id"] == previous_job
+    assert marker["status"] == "prepared"
+    assert (workspace / "memory/MEMORY.md").read_text(encoding="utf-8") == "legacy memory\n"
+    assert staged.read_text(encoding="utf-8") == "foreign staged content\n"
+
+
 def test_legacy_handoff_preserves_plain_gitignore_across_git_store_init(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     _write(workspace / "SOUL.md", "persona\n")

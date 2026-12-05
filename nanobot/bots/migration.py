@@ -181,20 +181,39 @@ def _write_handoff_marker(workspace: Path, marker: _HandoffMarker) -> None:
 
 
 def legacy_handoff_marker_state(workspace: Path, *, job_id: str, participant: str) -> str | None:
-    """Return this handoff's staging state without accepting marker reuse by another job."""
+    """Return this handoff's staging state after validating a restored predecessor."""
     workspace = Path(workspace).absolute()
     marker = _read_handoff_marker(workspace)
     if marker is None:
         return None
-    if (marker.job_id, marker.participant) != (job_id, participant):
+    if marker.participant != participant:
         raise BotMigrationConflictError(
             "legacy workspace staging belongs to a different update participant"
         )
     layout_version = _read_state(workspace / ".agents" / "state.json").get("layout_version")
-    if layout_version is None:
-        return marker.status
     if layout_version == _LAYOUT_VERSION:
+        if marker.job_id != job_id:
+            raise BotMigrationConflictError(
+                "legacy workspace staging belongs to a completed update job"
+            )
         return "completed"
+    if layout_version is None:
+        if marker.job_id != job_id:
+            if marker.status != "prepared":
+                raise BotMigrationConflictError(
+                    "legacy workspace staging belongs to an update that is already finalizing"
+                )
+            from nanobot.data_access import legacy_handoff_previous_job_restored
+
+            if not legacy_handoff_previous_job_restored(
+                workspace,
+                job_id=marker.job_id,
+                participant=participant,
+            ):
+                raise BotMigrationConflictError(
+                    "legacy workspace staging has no verified restoration of the prior service"
+                )
+        return marker.status
     raise BotMigrationError(f"unsupported workspace layout_version: {layout_version!r}")
 
 
@@ -341,14 +360,17 @@ def _require_handoff_marker(
     *,
     job_id: str,
     participant: str,
+    allow_predecessor: bool = False,
 ) -> _HandoffMarker:
     marker = _read_handoff_marker(workspace)
     if marker is None:
         raise BotMigrationConflictError("legacy workspace staging marker is missing")
     if (marker.job_id, marker.participant) != (job_id, participant):
-        raise BotMigrationConflictError(
-            "legacy workspace staging belongs to a different update participant"
-        )
+        if not allow_predecessor:
+            raise BotMigrationConflictError(
+                "legacy workspace staging belongs to a different update participant"
+            )
+        legacy_handoff_marker_state(workspace, job_id=job_id, participant=participant)
     return marker
 
 
@@ -392,10 +414,8 @@ def prepare_legacy_workspace_migration(
             except OSError:
                 pass
             raise
-    elif (marker.job_id, marker.participant) != (job_id, participant):
-        raise BotMigrationConflictError(
-            "legacy workspace staging belongs to a different update participant"
-        )
+    else:
+        legacy_handoff_marker_state(workspace, job_id=job_id, participant=participant)
 
     lock = FileLock(
         str(agents_dir / "migration.lock"),
@@ -406,6 +426,7 @@ def prepare_legacy_workspace_migration(
             workspace,
             job_id=job_id,
             participant=participant,
+            allow_predecessor=True,
         )
         state = _read_state(agents_dir / "state.json")
         layout_version = state.get("layout_version")
@@ -419,6 +440,8 @@ def prepare_legacy_workspace_migration(
             marker, registry = _prepare_legacy_handoff_locked(
                 workspace,
                 marker,
+                job_id=job_id,
+                participant=participant,
                 access_mode=access_mode,
             )
 
@@ -475,6 +498,8 @@ def finalize_legacy_workspace_migration(
         marker, registry = _prepare_legacy_handoff_locked(
             workspace,
             marker,
+            job_id=job_id,
+            participant=participant,
             access_mode=access_mode,
         )
         legacy_memory_repository = any(
@@ -760,6 +785,8 @@ def _prepare_legacy_handoff_locked(
     workspace: Path,
     marker: _HandoffMarker,
     *,
+    job_id: str,
+    participant: str,
     access_mode: AccessMode,
 ) -> tuple[_HandoffMarker, BotRegistry]:
     """Create a complete Bot layout from copies while every legacy source stays in place."""
@@ -785,14 +812,6 @@ def _prepare_legacy_handoff_locked(
         for name in source_names:
             if not _entry_exists(workspace / name):
                 raise BotMigrationError(f"legacy handoff source disappeared before activation: {name}")
-
-    marker = _HandoffMarker(
-        marker.job_id,
-        marker.participant,
-        marker.status,
-        source_names,
-    )
-    _write_handoff_marker(workspace, marker)
 
     global_store = GitStore.for_bot_memory(workspace)
     default_store = GitStore.for_bot_memory(default_dir, local=True)
@@ -827,7 +846,23 @@ def _prepare_legacy_handoff_locked(
     global_store.auto_commit("migration: stage legacy global memory")
     default_store.init()
     default_store.auto_commit("migration: stage default Bot memory")
-    return marker, registry
+
+    if _read_handoff_marker(workspace) != marker:
+        raise BotMigrationConflictError("legacy workspace staging changed during preparation")
+    if marker.job_id != job_id:
+        from nanobot.data_access import legacy_handoff_previous_job_restored
+
+        if not legacy_handoff_previous_job_restored(
+            workspace,
+            job_id=marker.job_id,
+            participant=participant,
+        ):
+            raise BotMigrationConflictError(
+                "legacy workspace staging no longer has a verified restored prior service"
+            )
+    staged = _HandoffMarker(job_id, participant, marker.status, source_names)
+    _write_handoff_marker(workspace, staged)
+    return staged, registry
 
 
 def _write_or_require_match(path: Path, content: str) -> None:

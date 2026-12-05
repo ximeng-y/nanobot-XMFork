@@ -302,6 +302,45 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(str(Path(path).absolute()))
 
 
+def legacy_handoff_previous_job_restored(
+    workspace: Path,
+    *,
+    job_id: str,
+    participant: str,
+) -> bool:
+    """Prove that the prior migration owner terminally restored the original service."""
+    from nanobot.installation_lock import installation_state_dir
+    from nanobot.update_plan import UpdatePlan
+    from nanobot.update_worker import JobStatus, Phase, WorkerSpec, read_record
+
+    try:
+        directory = installation_state_dir() / "jobs" / job_id
+        status = JobStatus.read(directory)
+        if status.phase is not Phase.RESTORED or not status.mutation_started:
+            return False
+        restoration = read_record(directory / "restoration.json")
+        if restoration != {"plan_id": job_id, "state": "restarting"}:
+            return False
+        if os.path.lexists(directory / "activation.json"):
+            return False
+        spec = WorkerSpec.read(directory)
+        plan = UpdatePlan.model_validate_json((directory / "plan.json").read_bytes())
+        if (plan.id != job_id
+                or tuple(plan.restart_profiles) != spec.restart_profiles
+                or participant not in spec.restart_profiles):
+            return False
+        selected = next(
+            (item.receipt for item in plan.profiles if item.receipt.id == participant),
+            None,
+        )
+        return selected is not None and (
+            Path(selected.workspace).resolve(strict=False)
+            == Path(workspace).resolve(strict=False)
+        )
+    except (KeyError, OSError, ValueError):
+        return False
+
+
 def _require_legacy_handoff_extras(
     workspace: Path,
     paths: Iterable[Path],
@@ -309,7 +348,7 @@ def _require_legacy_handoff_extras(
     job_id: str,
     participant: str,
 ) -> None:
-    """Allow only old migration sources and a staging layout owned by this exact handoff."""
+    """Allow old migration sources and staging owned by this handoff or a restored predecessor."""
     from nanobot.bots.migration import (
         BotMigrationError,
         legacy_handoff_marker_state,

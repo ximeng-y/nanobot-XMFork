@@ -330,6 +330,163 @@ def test_xm5_backup_handoff_preserves_legacy_sources_until_activation(
         assert verify_backup(directory, spec.backup_sources, request_digest) == backup
 
 
+def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
+    private_home, tmp_path, monkeypatch, official_version,
+):
+    from nanobot import update_restart
+    from nanobot.cli import gateway_runtime
+    from nanobot.config.schema import Config
+    from nanobot.update_fallback import require_unchanged_user_data
+
+    home, workspace = tmp_path / "profile", tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    config_path = home / "config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("nanobot.config.home._home_path", home)
+    monkeypatch.setattr("nanobot.config.loader._current_config_path", config_path)
+    config = Config.model_validate({"agents": {"defaults": {"workspace": str(workspace)}}})
+    legacy = _xm5_workspace_files("notes.txt")
+    _write_workspace_files(workspace, legacy)
+
+    instance = GatewayInstance.resolve(config_path=config_path, workspace=str(workspace))
+    runtime = GatewayRuntime(paths=instance.paths)
+    status = GatewayRuntime.status
+    monkeypatch.setattr(GatewayRuntime, "status", lambda self, **kw: replace(
+        status(self, **kw), launch_mode="background",
+    ))
+    monkeypatch.setattr(nanobot, "__version__", "0.4.2+xm.5")
+    with runtime.foreground_instance(instance.start_options(port=config.gateway.port)):
+        with record_gateway_profile(instance, runtime, data_dir=home, workspace=workspace,
+                                    port=config.gateway.port):
+            pass
+    previous = inspect_profiles(sys.prefix)[0].receipt.model_copy(
+        update={"process_identity": "fixture stopped process", "pid": 2**31 - 1},
+    )
+    _save(installation_state_dir() / "profiles", previous)
+    monkeypatch.setattr(nanobot, "__version__", official_version)
+
+    old_paths = _xm5_backup_paths(home, workspace)
+    directory, spec = _job(previous, previous_version=previous.version, previous_paths=old_paths)
+    request_digest = hashlib.sha256((directory / "request.json").read_bytes()).hexdigest()
+    backup = ensure_backup(directory, spec.backup_sources, request_digest, mutated=False)
+    claimed = []
+
+    def start(directory_arg, original, grant):
+        startup = GatewayStartup(directory_arg, original, grant)
+        gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
+
+    def claimed_gateway(_config, *, update_profile, finalize_workspace_migration=None, **_kwargs):
+        claimed.append((update_profile, finalize_workspace_migration))
+
+    def fail_before_activation(_profiles, spec_arg, *, maintenance, **_kwargs):
+        assert len(claimed) == 1
+        assert maintenance is True
+        assert update_restart.read_record(maintenance_path)["job_id"] == spec_arg.plan_id
+        _assert_workspace_files(workspace, legacy)
+        require_unchanged_user_data(directory, spec_arg)
+        raise ValueError("fixture candidate exited before activation")
+
+    maintenance_path = Path.home() / ".nanobot/updates/data-locks/maintenance.json"
+    monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed_gateway)
+    monkeypatch.setattr(update_restart, "_start_gateway", start)
+    monkeypatch.setattr(update_restart, "_wait_verified", fail_before_activation)
+    with pytest.raises(ValueError, match="exited before activation"):
+        run_restarts(directory)
+
+    marker = json.loads((workspace / ".agents/handoff.json").read_text(encoding="utf-8"))
+    assert marker["job_id"] == directory.name
+    assert marker["status"] == "prepared"
+    assert not (directory / "activation.json").exists()
+    assert verify_backup(directory, spec.backup_sources, request_digest, unchanged=True) == backup
+
+    # 用既有终态记录夹具表示旧程序确已恢复；不执行真实包替换或服务恢复。
+    write_record(directory / "restoration.json", {"plan_id": spec.plan_id, "state": "restarting"})
+    JobStatus(directory.name, Phase.RESTORED, 2, True,
+              "Fixture: original service restored", int(time.time())).save(directory)
+    with data_access((item.path for item in spec.backup_sources), job_id=spec.plan_id) as handoff:
+        handoff.release_reservation()
+    pending_update_path().unlink()
+
+    current = inspect_profiles(sys.prefix)[0].receipt
+    restored = current.model_copy(update={
+        "run_id": uuid4().hex,
+        "version": previous.version,
+        "pid": 2**31 - 1,
+        "process_identity": "fixture restored process",
+        "active": False,
+        "update_job_id": spec.plan_id,
+    })
+    _save(installation_state_dir() / "profiles", restored)
+
+    retry_directory, retry_spec = _job(
+        restored, previous_version=restored.version, previous_paths=old_paths,
+    )
+    assert retry_directory.name != directory.name
+    retry_digest = hashlib.sha256((retry_directory / "request.json").read_bytes()).hexdigest()
+    retry_backup = ensure_backup(
+        retry_directory, retry_spec.backup_sources, retry_digest, mutated=False,
+    )
+    retry_claimed = []
+    verification_calls = 0
+
+    def start_retry(directory_arg, original, grant):
+        startup = GatewayStartup(directory_arg, original, grant)
+        gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
+
+    def claimed_retry(_config, *, update_profile, finalize_workspace_migration=None, **_kwargs):
+        retry_claimed.append((update_profile, finalize_workspace_migration))
+
+    def wait_verified_retry(_profiles, spec_arg, *, maintenance, **_kwargs):
+        nonlocal verification_calls
+        verification_calls += 1
+        assert len(retry_claimed) == 1
+        update_profile, finalize_workspace_migration = retry_claimed[0]
+        assert update_profile is not None
+        _assert_workspace_files(workspace, legacy)
+        require_unchanged_user_data(retry_directory, spec_arg)
+        assert verify_backup(directory, spec.backup_sources, request_digest, unchanged=True) == backup
+        marker_now = json.loads(
+            (workspace / ".agents/handoff.json").read_text(encoding="utf-8")
+        )
+        assert marker_now["job_id"] == retry_directory.name
+        assert marker_now["status"] == "prepared"
+        if verification_calls == 1:
+            assert maintenance is True
+            assert not (retry_directory / "activation.json").exists()
+            return [update_profile]
+
+        assert verification_calls == 2
+        assert maintenance is False
+        assert JobStatus.read(retry_directory).phase == Phase.ACTIVATING
+        activation = update_restart.read_record(retry_directory / "activation.json")
+        assert activation["plan_id"] == retry_spec.plan_id
+        assert activation[restored.id] == asdict(update_profile.health_identity)
+        assert callable(finalize_workspace_migration)
+        finalize_workspace_migration()
+        assert json.loads(
+            (workspace / ".agents/state.json").read_text(encoding="utf-8")
+        )["migration_summary"]["legacy_handoff_job_id"] == retry_directory.name
+        return [update_profile]
+
+    monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed_retry)
+    monkeypatch.setattr(update_restart, "_start_gateway", start_retry)
+    monkeypatch.setattr(update_restart, "_wait_verified", wait_verified_retry)
+    run_restarts(retry_directory)
+
+    assert verification_calls == 2
+    assert JobStatus.read(retry_directory).phase == Phase.SUCCEEDED
+    assert not pending_update_path().exists()
+    assert verify_backup(directory, spec.backup_sources, request_digest) == backup
+    assert verify_backup(
+        retry_directory, retry_spec.backup_sources, retry_digest,
+    ) == retry_backup
+    assert not (workspace / "prompts").exists()
+    assert not (workspace / "notes.txt").exists()
+    assert (workspace / "default/prompts/README.md").read_bytes() == XM5_PROMPT_README
+    assert (workspace / "default/notes.txt").read_bytes() == legacy["notes.txt"]
+
+
 @pytest.mark.parametrize("conflict", [".agents", "default", "after_grant"])
 def test_xm5_backup_handoff_rejects_unmanaged_migration_targets(
     private_home, tmp_path, monkeypatch, official_version, conflict,
@@ -366,8 +523,8 @@ def test_xm5_backup_handoff_rejects_unmanaged_migration_targets(
     monkeypatch.setattr(nanobot, "__version__", "0.4.2+xm.5")
     with runtime.foreground_instance(instance.start_options(port=config.gateway.port)):
         with record_gateway_profile(instance, runtime, data_dir=home, workspace=workspace,
-                                    port=config.gateway.port) as receipt:
-            previous_id = receipt.id
+                                    port=config.gateway.port):
+            pass
     previous = inspect_profiles(sys.prefix)[0].receipt.model_copy(
         update={"process_identity": "fixture stopped process", "pid": 2**31 - 1},
     )

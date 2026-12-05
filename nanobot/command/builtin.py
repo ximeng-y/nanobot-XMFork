@@ -276,6 +276,7 @@ async def cmd_new(ctx: CommandContext) -> OutboundMessage:
                     archive_snapshot,
                     archive_end=len(snapshot),
                     runtime=runtime,
+                    snapshot=True,
                 )
             )
 

@@ -3381,6 +3381,69 @@ describe("App layout", () => {
     expect(JSON.parse(localStorage.getItem(markersKey)!)).toEqual([]);
   }, 10_000);
 
+  it("refreshes session memory after reconnecting", async () => {
+    const actual = await vi.importActual<typeof import("@/hooks/useSessions")>("@/hooks/useSessions");
+    vi.mocked(useSessions).mockImplementation(actual.useSessions);
+    let sessionReads = 0;
+    let serverSessions = [{
+      key: "websocket:chat-a",
+      created_at: null,
+      updated_at: null,
+      title: "Reconnect memory",
+      preview: "",
+      session_memory: {
+        use_memory: true,
+        generate_memory: true,
+        started: false,
+        contributed: false,
+      },
+    }];
+    mockFetchRoutes({
+      "/api/sessions": () => {
+        sessionReads += 1;
+        return { sessions: serverSessions };
+      },
+    });
+    window.history.replaceState(null, "", "/#/chat/websocket%3Achat-a");
+    render(<App />);
+
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    expect(await screen.findByRole("button", { name: "Reconnect memory" })).toBeInTheDocument();
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    fireEvent.click(await screen.findByRole(
+      "button", { name: "Memory settings" }, { timeout: 10_000 },
+    ));
+    const dialog = await screen.findByRole("dialog", { name: "Memory" });
+    const useMemory = within(dialog).getByRole("switch", { name: "Use memory" });
+    expect(useMemory).toBeChecked();
+    expect(useMemory).toBeEnabled();
+
+    const readsBeforeReconnect = sessionReads;
+    serverSessions = [{
+      ...serverSessions[0],
+      session_memory: {
+        use_memory: false,
+        generate_memory: true,
+        started: true,
+        contributed: false,
+      },
+    }];
+    act(() => statusHandlers.forEach((handler) => {
+      handler("reconnecting");
+      handler("open");
+    }));
+
+    await waitFor(() => expect(sessionReads).toBeGreaterThan(readsBeforeReconnect));
+    await waitFor(() => expect(
+      within(screen.getByRole("dialog", { name: "Memory" }))
+        .getByRole("switch", { name: "Use memory" }),
+    ).not.toBeChecked());
+    expect(
+      within(screen.getByRole("dialog", { name: "Memory" }))
+        .getByRole("switch", { name: "Use memory" }),
+    ).toBeDisabled();
+  }, 10_000);
+
   it("sorts chats by displayed title when A-Z is persisted", async () => {
     mockSessions = [
       {

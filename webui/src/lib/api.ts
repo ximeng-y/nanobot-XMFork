@@ -21,6 +21,7 @@ import type {
   ChannelValidationPayload,
   ChatSummary,
   SessionModelOptions,
+  SessionMemoryState,
   ContextGraph,
   CliAppsPayload,
   FilePreviewPayload,
@@ -29,7 +30,9 @@ import type {
   ManagedAttachmentDeletePreview,
   ManagedAttachmentDeleteResult,
   ManagedAttachmentsPayload,
+  ManagedAttachmentsUpdateResult,
   ManagedAttachmentSettings,
+  ManagedUploadSettings,
   McpPresetsPayload,
   McpOAuthFlowPayload,
   MarketplaceProvider,
@@ -252,6 +255,28 @@ function normalizeSessionHandle(value: unknown): SessionHandle | null {
   return { id, name };
 }
 
+function parseSessionMemoryState(value: unknown): SessionMemoryState | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid session memory state");
+  }
+  const state = value as Record<string, unknown>;
+  if (
+    typeof state.use_memory !== "boolean"
+    || typeof state.generate_memory !== "boolean"
+    || typeof state.started !== "boolean"
+    || typeof state.contributed !== "boolean"
+  ) {
+    throw new Error("Invalid session memory state");
+  }
+  return {
+    use_memory: state.use_memory,
+    generate_memory: state.generate_memory,
+    started: state.started,
+    contributed: state.contributed,
+  };
+}
+
 export async function listSessions(
   token: string,
   base: string = "",
@@ -275,6 +300,7 @@ export async function listSessions(
     bot_locked?: boolean;
     read_only?: boolean;
     source_channel?: string;
+    session_memory?: SessionMemoryState;
   };
   const body = await request<{ sessions: Row[] }>(
     `${base}/api/sessions`,
@@ -284,6 +310,7 @@ export async function listSessions(
   );
   return body.sessions.map((s) => {
     const handle = normalizeSessionHandle(s.handle);
+    const sessionMemory = parseSessionMemoryState(s.session_memory);
     return {
       key: s.key,
       ...splitKey(s.key),
@@ -299,6 +326,7 @@ export async function listSessions(
       projectLocked: s.project_locked ?? true,
       handle,
       ...readBotSessionFields(s),
+      ...(sessionMemory ? { sessionMemory } : {}),
     };
   });
 }
@@ -521,6 +549,7 @@ export function parseWebuiThreadPayload(value: unknown): WebuiThreadPersistedPay
   if (isRecord(value.page) && value.page.recovered_answers !== undefined && typeof value.page.recovered_answers !== "boolean") {
     throw new Error("Invalid WebUI thread answer recovery");
   }
+  const sessionMemory = parseSessionMemoryState(value.session_memory);
   const graphs = new Map<string, ContextGraph>();
   if (value.context_graphs !== undefined) {
     if (!isRecord(value.context_graphs)) throw new Error("Invalid context graph dictionary");
@@ -571,6 +600,7 @@ export function parseWebuiThreadPayload(value: unknown): WebuiThreadPersistedPay
   delete body.context_graphs;
   delete body.context_graph_nodes;
   delete body.context_graph_edges;
+  if (sessionMemory) body.session_memory = sessionMemory;
   return body as unknown as WebuiThreadPersistedPayload;
 }
 
@@ -1237,6 +1267,23 @@ export function updateManagedAttachmentSettings(
       max_bytes: settings.max_bytes,
       auto_cleanup: settings.auto_cleanup,
       orphan_days: settings.orphan_days,
+    },
+  );
+}
+
+export function updateUploadSettings(
+  transport: WebUIMutationTransport,
+  settings: ManagedUploadSettings,
+): Promise<ManagedAttachmentsUpdateResult> {
+  return mutation<ManagedAttachmentsUpdateResult>(
+    transport,
+    "attachments.uploads.update",
+    {
+      max_count: settings.max_count,
+      max_file_bytes: settings.max_file_bytes,
+      max_total_bytes: settings.max_total_bytes,
+      max_video_count: settings.max_video_count,
+      max_video_bytes: settings.max_video_bytes,
     },
   );
 }

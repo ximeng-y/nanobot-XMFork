@@ -11,6 +11,16 @@ const history: UIMessage[] = [
 const trace: UIMessage = {
   id: "trace", role: "tool", kind: "trace", content: "Earlier tool call", createdAt: 1_700_000_002_000,
 };
+const messageVersionActionsMessages: UIMessage[] = [
+  {
+    id: "version-actions-user", role: "user", content: "hello",
+    nodeId: "version-actions-user-node", createdAt: 1_700_000_003_000,
+  },
+  {
+    id: "version-actions-assistant", role: "assistant", content: "Assistant response",
+    nodeId: "version-actions-assistant-node", canRetry: true, createdAt: 1_700_000_004_000,
+  },
+];
 
 export function HistoryFixture() {
   const [open, setOpen] = useState(false);
@@ -41,5 +51,17 @@ export function SessionMessagesFixture() {
   ];
   return <main className="mx-auto max-w-3xl px-6 py-8" aria-label="Session messages">
     <ThreadMessages messages={messages} isStreaming={false} />
+  </main>;
+}
+
+export function MessageVersionActionsFixture() {
+  return <main className="mx-auto max-w-3xl px-6 py-8" aria-label="Message version actions">
+    <ThreadMessages
+      messages={messageVersionActionsMessages}
+      isStreaming={false}
+      onEditMessage={() => undefined}
+      onRetryMessage={() => undefined}
+      onForkFromMessage={() => undefined}
+    />
   </main>;
 }

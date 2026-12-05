@@ -13,6 +13,7 @@ import type {
   OutboundMedia,
   RetryAssistantMessageInput,
   SessionMention,
+  SessionMemoryPatch,
   SessionModelOptions,
   SidebarStatePayload,
   GoalStateWsPayload,
@@ -1014,6 +1015,7 @@ export class NanobotClient {
       userShell?: boolean;
       modelOptions?: SessionModelOptions;
       workspaceScope?: WorkspaceScopePayload | null;
+      sessionMemory?: SessionMemoryPatch;
       turnId?: string;
       /** False for side-channel or injected messages that do not own a lifecycle. */
       startsNewRun?: boolean;
@@ -1038,6 +1040,8 @@ export class NanobotClient {
       ...(!temporary && !options?.userShell && options?.modelOptions
         ? { model_options: options.modelOptions } : {}),
       ...(options?.workspaceScope ? { workspace_scope: options.workspaceScope } : {}),
+      ...(!options?.userShell && options?.sessionMemory
+        ? { session_memory: options.sessionMemory } : {}),
       ...(options?.turnId ? { turn_id: options.turnId } : {}),
       webui: true,
     };

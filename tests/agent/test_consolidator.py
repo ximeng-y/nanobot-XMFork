@@ -25,7 +25,11 @@ from nanobot.runtime_context import (
     append_runtime_context,
 )
 from nanobot.session.conversation import ConversationTree
-from nanobot.session.manager import Session
+from nanobot.session.manager import Session, SessionManager
+from nanobot.session.memory_settings import (
+    SESSION_MEMORY_METADATA_KEY,
+    parse_session_memory_settings,
+)
 from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.prompt_templates import render_template
 
@@ -784,6 +788,32 @@ class TestCompactIdleSession:
         reloaded = sessions.get_or_create("cli:short")
         assert reloaded.last_archived == 2
         assert reloaded.get_history() == []
+
+    @pytest.mark.asyncio
+    async def test_legacy_user_chat_stays_started_after_contribution(
+        self, real_consolidator, mock_provider, runtime
+    ):
+        mock_provider.chat_stream_with_retry.return_value = MagicMock(
+            content="Legacy summary.", finish_reason="stop"
+        )
+        sessions = real_consolidator.sessions
+        session = sessions.get_or_create("cli:legacy-memory-user")
+        session.add_message("user", "real chat")
+        session.add_message("assistant", "reply")
+        sessions.save(session)
+
+        await real_consolidator.compact_idle_session(
+            "cli:legacy-memory-user",
+            runtime=runtime,
+        )
+
+        sessions.invalidate("cli:legacy-memory-user")
+        reloaded = sessions.get_or_create("cli:legacy-memory-user")
+        settings = parse_session_memory_settings(reloaded.metadata)
+        assert settings.started is True
+        assert settings.contributed is True
+        with pytest.raises(ValueError, match="use_memory is locked"):
+            settings.with_preferences({"use_memory": False})
 
     @pytest.mark.asyncio
     async def test_idle_compaction_with_no_new_messages_is_noop(
@@ -1655,6 +1685,60 @@ class TestCompactIdleSession:
         await task
         assert not lock.locked()
 
+    @pytest.mark.asyncio
+    async def test_disabling_generation_during_archive_skips_publish(
+        self,
+        real_consolidator,
+        mock_provider,
+        runtime,
+        store,
+    ):
+        import asyncio
+
+        started = asyncio.Event()
+        release_chat = asyncio.Event()
+
+        async def slow_chat(**kwargs):
+            started.set()
+            await release_chat.wait()
+            return LLMResponse(content="Summary.", finish_reason="stop")
+
+        mock_provider.chat_stream_with_retry = slow_chat
+        sessions = real_consolidator.sessions
+        session = sessions.get_or_create("cli:disable-during-archive")
+        session.add_message("user", "remember this")
+        session.add_message("assistant", "acknowledged")
+        sessions.save(session)
+
+        task = asyncio.ensure_future(
+            real_consolidator.compact_idle_session(
+                session.key,
+                runtime=runtime,
+            )
+        )
+        await started.wait()
+
+        def disable_generation(metadata: dict[str, object]) -> None:
+            settings = parse_session_memory_settings(metadata)
+            metadata[SESSION_MEMORY_METADATA_KEY] = settings.with_preferences(
+                {"generate_memory": False}
+            ).metadata_value()
+
+        await sessions.state.mutate_metadata(
+            session.key,
+            disable_generation,
+            expected_generation=session.generation,
+        )
+        release_chat.set()
+
+        assert await task == "Summary."
+        assert store.read_unprocessed_history(since_cursor=0) == []
+        updated = await sessions.state.read_metadata(session.key)
+        assert updated is not None
+        settings = parse_session_memory_settings(updated["metadata"])
+        assert settings.generate_memory is False
+        assert settings.contributed is False
+
 
 class TestRawArchiveChunks:
 
@@ -1799,6 +1883,49 @@ class TestArchiveTargets:
             get_tool_definitions=MagicMock(return_value=[]),
             archive_targets=archive_targets,
         )
+
+    @pytest.mark.parametrize("target_count", [0, 2])
+    @pytest.mark.parametrize("response", ["shared checkpoint", ""])
+    @pytest.mark.parametrize("generate_memory", [False, True])
+    async def test_memory_generation_locks_only_after_a_target_write(
+        self, tmp_path, mock_provider, runtime, target_count, response, generate_memory,
+    ):
+        primary = MemoryStore(tmp_path / "primary")
+        stores = [MemoryStore(tmp_path / "global"), MemoryStore(tmp_path / "local")]
+        targets = [ArchiveTarget(store) for store in stores[:target_count]]
+        sessions = SessionManager(tmp_path / "sessions")
+        contributed = MagicMock()
+        consolidator = Consolidator(
+            store=primary,
+            sessions=sessions,
+            build_messages=MagicMock(side_effect=_build_test_messages),
+            get_tool_definitions=MagicMock(return_value=[]),
+            archive_targets=MagicMock(return_value=targets),
+            on_memory_contributed=contributed,
+        )
+        session = sessions.get_or_create("webui:bot-memory")
+        session.metadata[SESSION_MEMORY_METADATA_KEY] = (
+            parse_session_memory_settings({}).with_preferences({
+                "generate_memory": generate_memory,
+            }).metadata_value()
+        )
+        session.add_message("user", "remember this")
+        sessions.save(session)
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(content=response)
+
+        summary = await consolidator.compact_idle_session(
+            session.key, runtime=replace(runtime, context_window_tokens=4096),
+        )
+
+        assert summary
+        updated = await sessions.state.read_metadata(session.key)
+        assert updated is not None
+        settings = parse_session_memory_settings(updated["metadata"])
+        wrote_memory = bool(target_count and generate_memory)
+        assert settings.contributed is wrote_memory
+        assert contributed.call_count == wrote_memory
+        for store in stores:
+            assert bool(store.read_unprocessed_history(since_cursor=0)) is wrote_memory
 
     @pytest.mark.parametrize("target_count", [0, 1, 2])
     async def test_archive_target_count_controls_write_fanout(

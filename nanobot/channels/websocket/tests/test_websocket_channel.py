@@ -459,6 +459,12 @@ async def test_attach_exposes_the_session_canonical_model_preset(bus, tmp_path) 
         "chat_id": "pinned-model",
         "model_preset": "Deep Research",
         "model_options": {"reasoning_effort": None, "codex_fast_mode": None},
+        "session_memory": {
+            "use_memory": True,
+            "generate_memory": True,
+            "started": False,
+            "contributed": False,
+        },
     }
 
 

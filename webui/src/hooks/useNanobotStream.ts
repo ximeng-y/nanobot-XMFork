@@ -46,6 +46,8 @@ import type {
   WebuiThreadPersistedPayload,
   RetryAssistantMessageInput,
   SessionMention,
+  SessionMemoryPatch,
+  SessionMemoryState,
   SessionModelOptions,
   GoalStateWsPayload,
   MessageDeliveryStatus,
@@ -83,6 +85,7 @@ export interface SendOptions {
   sessionMentions?: SessionMention[];
   quotedContext?: string;
   workspaceScope?: WorkspaceScopePayload | null;
+  sessionMemory?: SessionMemoryPatch;
   sideChannel?: boolean;
   userShell?: boolean;
   finalizeActiveTurn?: boolean;
@@ -161,6 +164,7 @@ export function useNanobotStream(
   retryStatus: RetryStatus | null;
   /** Latest sustained goal for this ``chatId`` (``goal_state`` WS events). */
   goalState: GoalStateWsPayload | undefined;
+  sessionMemory?: SessionMemoryState | null;
   recoveryState: RecoveryState | null;
   continueRecovery: () => Promise<void>;
   dismissRecovery: () => Promise<void>;
@@ -266,6 +270,10 @@ export function useNanobotStream(
   const [retryStatus, setRetryStatus] = useState<RetryStatus | null>(null);
   const [goalState, setGoalState] = useState<GoalStateWsPayload | undefined>(undefined);
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
+  const [attachedSessionMemory, setAttachedSessionMemory] = useState<{
+    chatId: string;
+    state: SessionMemoryState;
+  } | null>(null);
   const [streamError, setStreamError] = useState<StreamError | null>(null);
   const [conversationPathRevision, setConversationPathRevision] = useState<number | null>(null);
   const [conversationPathNodes, setConversationPathNodes] = useState<
@@ -634,6 +642,9 @@ export function useNanobotStream(
     const install = (body: Awaited<ReturnType<typeof fetchWebuiThread>>, ownRead: boolean, seed = false) => {
       if (disposed || (ownRead && superseded) || transcriptRef.current !== owner) return;
       flushPendingStreamEvents();
+      if (chatId && body?.session_memory) {
+        setAttachedSessionMemory({ chatId, state: body.session_memory });
+      }
       const decision = ownRead ? read : owner.begin(seed ? "initial" : "latest");
       const canonical = body ? persistedCanonicalRunState(body) : null;
       const accepted = owner.accept(body, decision);
@@ -1056,6 +1067,7 @@ export function useNanobotStream(
       }
 
       if (ev.event === "attached") {
+        if (chatId && ev.session_memory) setAttachedSessionMemory({ chatId, state: ev.session_memory });
         setRecoveryState(ev.recovery_state?.reason === "input_rejected" ? null : ev.recovery_state ?? null);
         if (
           ev.recovery_state?.reason === "model_request_failed"
@@ -1276,6 +1288,7 @@ export function useNanobotStream(
     retryStatus,
     goalState,
     recoveryState,
+    sessionMemory: attachedSessionMemory?.chatId === chatId ? attachedSessionMemory.state : null,
     continueRecovery,
     dismissRecovery,
     send,

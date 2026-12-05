@@ -127,6 +127,19 @@ export function useSessions(): {
     };
   }, [client, refresh]);
 
+  useEffect(() => {
+    let reconnecting = false;
+    return client.onStatus((status) => {
+      if (status === "reconnecting") {
+        reconnecting = true;
+        return;
+      }
+      if (status !== "open" || !reconnecting) return;
+      reconnecting = false;
+      void refresh();
+    });
+  }, [client, refresh]);
+
   const createChat = useCallback(async (
     workspaceScope?: WorkspaceScopePayload | null,
     modelPreset?: string | null,

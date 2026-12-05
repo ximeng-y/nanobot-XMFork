@@ -218,6 +218,10 @@ async function loadFixture() {
       const { SessionMessagesFixture } = await import("./history-fixture");
       return <SessionMessagesFixture />;
     }
+    case "message-version-actions": {
+      const { MessageVersionActionsFixture } = await import("./history-fixture");
+      return <MessageVersionActionsFixture />;
+    }
     case "history": {
       const { HistoryFixture } = await import("./history-fixture");
       return <HistoryFixture />;

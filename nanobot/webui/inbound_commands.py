@@ -6,7 +6,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +44,7 @@ from nanobot.session.conversation import (
 )
 from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY, HistoryReader
 from nanobot.session.manager import Session
+from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY, parse_preference_updates
 from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.session.turn_continuation import SKIP_USER_PERSIST_META
 from nanobot.session.webui_turns import (
@@ -84,6 +85,11 @@ from nanobot.webui.session_access import (
     session_mentions_runtime_context,
 )
 from nanobot.webui.session_identity import is_valid_webui_chat_id, webui_session_key
+from nanobot.webui.session_memory import (
+    admit_session_memory,
+    has_user_chat_activity,
+    read_session_memory_settings,
+)
 from nanobot.webui.temporary_chats import TemporaryChatError
 from nanobot.webui.transcript import build_conversation_thread_response
 from nanobot.webui.transcription_ws import webui_transcription_event
@@ -717,6 +723,22 @@ class WebUICommandRouter:
             )
             return False
 
+        memory_patch: dict[str, bool] | None = None
+        if "session_memory" in envelope:
+            try:
+                memory_patch = parse_preference_updates(
+                    cast(Mapping[str, object], envelope["session_memory"]),
+                )
+            except ValueError as exc:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="invalid_session_memory",
+                    reason=str(exc),
+                    **rejection_fields,
+                )
+                return False
+
         # A client may retry the same turn after an ACK was lost. Check before
         # resolving already-committed refs; never dispatch that turn twice.
         now = time.monotonic()
@@ -741,6 +763,15 @@ class WebUICommandRouter:
                 connection,
                 "error",
                 detail=exc.detail,
+                **rejection_fields,
+            )
+            return False
+
+        if temporary_policy is not None and "session_memory" in envelope:
+            await self._transport.webui_send_event(
+                connection,
+                "error",
+                detail="session_memory_unavailable",
                 **rejection_fields,
             )
             return False
@@ -844,6 +875,17 @@ class WebUICommandRouter:
         )
         if is_user_shell:
             metadata[INBOUND_META_USER_SHELL] = True
+        if "session_memory" in envelope and not trusted_webui:
+            await self._transport.webui_send_event(
+                connection,
+                "error",
+                detail="session_memory_requires_trusted_webui",
+                **rejection_fields,
+            )
+            return False
+        counts_as_chat = prepared_dispatch is not None or (
+            not is_user_shell and builtin_command_starts_agent_turn(content)
+        )
         option_envelope = envelope
         if prepared_dispatch is not None and "model_options" in request_descriptor:
             option_envelope = {
@@ -1025,6 +1067,7 @@ class WebUICommandRouter:
         accepted = False
         session_generation: str | None = None
         session_created = False
+        session_memory_updated = False
         try:
             if not restart_control:
                 admission = await self.workspace_scope_or_error(
@@ -1046,6 +1089,20 @@ class WebUICommandRouter:
                 session_generation, session_created = admission
             if session_generation is not None:
                 metadata[HISTORY_GENERATION_METADATA_KEY] = session_generation
+            if (
+                is_webui
+                and trusted_webui
+                and not restart_control
+                and temporary_policy is None
+                and session_generation is not None
+            ):
+                session_memory_updated = await self._admit_session_memory(
+                    chat_id=chat_id,
+                    session_generation=session_generation,
+                    session_created=session_created,
+                    updates=memory_patch,
+                    counts_as_chat=counts_as_chat,
+                )
             if (
                 is_webui
                 and not restart_control
@@ -1117,7 +1174,7 @@ class WebUICommandRouter:
             if name:
                 attachment["name"] = name
         if is_webui and not restart_control and prepared_dispatch is None:
-            if session_created:
+            if session_created or session_memory_updated:
                 await self._outbound.session_updated(chat_id, scope="metadata")
             await self.broadcast_user_message(
                 connection,
@@ -1455,6 +1512,97 @@ class WebUICommandRouter:
             "turn_id": node.turn_id,
             "attachment_refs": [dict(item) for item in node.attachment_refs],
         }
+
+    async def _execute_session_memory_request(
+        self,
+        connection: ServerConnection,
+        payload: dict[str, Any],
+    ) -> WebUIRequestResult:
+        chat_id = payload.get("chat_id")
+        if not is_valid_webui_chat_id(chat_id):
+            return WebUIRequestResult(status=400, message="invalid chat_id")
+        if chat_id not in self._transport.webui_connection_chats(connection):
+            return WebUIRequestResult(status=403, message="chat is not attached")
+        response = await self._http_router.dispatch_webui_mutation(
+            connection,
+            "session.memory",
+            payload,
+        )
+        if 200 <= response.status_code < 300:
+            await self._outbound.session_updated(chat_id, scope="metadata")
+            return WebUIRequestResult(result=response.result)
+        return WebUIRequestResult(
+            status=response.status_code,
+            message=response.message,
+        )
+
+    async def _legacy_session_user_activity(
+        self,
+        session_key: str,
+        metadata: Mapping[str, object],
+    ) -> bool:
+        if SESSION_MEMORY_METADATA_KEY in metadata or metadata.get("_last_summary"):
+            return False
+        manager = self.gateway.session_manager
+        if manager is None:
+            return False
+        try:
+            snapshot = await asyncio.to_thread(manager.read_session_snapshot, session_key)
+        except Exception:
+            logger.exception("Could not inspect legacy session memory state for {}", session_key)
+            return False
+        raw_messages = getattr(snapshot, "messages", None)
+        if not isinstance(raw_messages, list):
+            return False
+        messages = cast(list[object], raw_messages)
+        return has_user_chat_activity(messages)
+
+    async def _admit_session_memory(
+        self,
+        *,
+        chat_id: str,
+        session_generation: str,
+        session_created: bool,
+        updates: Mapping[str, object] | None,
+        counts_as_chat: bool,
+    ) -> bool:
+        manager = self.gateway.session_manager
+        if manager is None:
+            return False
+        session_key = webui_session_key(chat_id)
+        snapshot = await manager.state.read_metadata(session_key)
+        raw_metadata = snapshot.get("metadata") if snapshot is not None else None
+        if not isinstance(raw_metadata, dict):
+            return False
+        metadata = cast(dict[str, Any], raw_metadata)
+        has_user_activity = (
+            False
+            if session_created
+            else await self._legacy_session_user_activity(session_key, metadata)
+        )
+        settings = read_session_memory_settings(
+            metadata,
+            has_user_activity=has_user_activity,
+        )
+        if SESSION_MEMORY_METADATA_KEY in metadata and (
+            settings.started or updates is None and not counts_as_chat
+        ):
+            return False
+
+        def change(current: dict[str, Any]) -> None:
+            admit_session_memory(
+                current,
+                updates,
+                has_user_activity=has_user_activity,
+                counts_as_chat=counts_as_chat,
+            )
+
+        await manager.state.mutate_metadata(
+            session_key,
+            change,
+            expected_generation=session_generation,
+        )
+        return True
 
     async def _execute_conversation_request(
         self,
@@ -1875,6 +2023,8 @@ class WebUICommandRouter:
                         payload,
                         client_id=client_id or "webui",
                     )
+                if action == "session.memory":
+                    return await self._execute_session_memory_request(connection, payload)
                 if action in {"background.update", "background.delete", "background.style"}:
                     from nanobot.webui.background import (
                         MAX_BYTES,

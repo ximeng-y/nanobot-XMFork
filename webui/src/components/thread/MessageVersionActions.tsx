@@ -51,6 +51,7 @@ export function MessageVersionActions({
     <div
       className={cn(
         "mt-1 flex min-h-7 flex-wrap items-center gap-1 px-1",
+        isUser && "justify-end",
         "text-xs text-muted-foreground",
       )}
       data-message-version-actions

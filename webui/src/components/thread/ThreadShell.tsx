@@ -77,6 +77,8 @@ import type {
   FileReferenceMetadata,
   RoundUsage,
   SettingsPayload,
+  SessionMemoryPatch,
+  SessionMemoryState,
   SlashCommand,
   SkillSummary,
   UIMessage,
@@ -192,6 +194,22 @@ function hasInlineDeliveryError(
 }
 
 const FILE_PREVIEW_CLOSE_ANIMATION_MS = 320;
+const DEFAULT_SESSION_MEMORY_STATE: SessionMemoryState = {
+  use_memory: true,
+  generate_memory: true,
+  started: false,
+  contributed: false,
+};
+
+function applySessionMemoryPatch(
+  state: SessionMemoryState,
+  patch: SessionMemoryPatch,
+): SessionMemoryState {
+  return {
+    ...state,
+    ...patch,
+  };
+}
 
 type FilePreviewAvailabilityCacheEntry = {
   available?: boolean;
@@ -525,6 +543,15 @@ export function ThreadShell({
   useLayoutEffect(() => () => composerMount.remove(), [composerMount]);
   const draftKey = session?.key ?? (temporaryChatEnabled ? "new:temporary" : "new:chat");
   const persistDraft = session ? !temporary : !temporaryChatEnabled;
+  const [memoryOverride, setMemoryOverride] = useState<{
+    key: string;
+    state: SessionMemoryState;
+  } | null>(null);
+  const memoryMutationVersionRef = useRef(0);
+  useEffect(() => {
+    memoryMutationVersionRef.current += 1;
+    setMemoryOverride(null);
+  }, [draftKey]);
   const [quote, setQuote] = useState<{ key: string; text: string | null } | null>(null);
   const quotedContext = quote?.key === draftKey
     ? quote.text
@@ -583,6 +610,7 @@ export function ThreadShell({
     runStartedAt,
     retryStatus,
     goalState,
+    sessionMemory: attachedSessionMemory,
     recoveryState,
     continueRecovery,
     dismissRecovery,
@@ -618,7 +646,48 @@ export function ThreadShell({
     { key: historyKey, cache: messageCacheRef.current, temporary },
   );
   const displayMessages = useMemo(() => projectWebuiThreadMessages(messages), [messages]);
+  const authoritySessionMemory = session?.sessionMemory ?? attachedSessionMemory ?? DEFAULT_SESSION_MEMORY_STATE;
+  const memorySettings = memoryOverride?.key === draftKey
+    ? memoryOverride.state
+    : authoritySessionMemory;
+  const firstMessageSending = !memorySettings.started && displayMessages.some((message) => (
+    message.role === "user" && message.deliveryStatus === "sending"
+  ));
+  const memoryUsePending = firstMessageSending || (!session && booting);
   const initialHistoryLoading = loading;
+  const handleMemorySettingsChange = useCallback((patch: SessionMemoryPatch) => {
+    if (Object.keys(patch).length === 0) return;
+    if (!chatId || temporary) {
+      setMemoryOverride({
+        key: draftKey,
+        state: applySessionMemoryPatch(memorySettings, patch),
+      });
+      return;
+    }
+    const version = ++memoryMutationVersionRef.current;
+    const requestKey = draftKey;
+    void client.requestMutation<{ session_memory: SessionMemoryState }>(
+      "session.memory",
+      { chat_id: chatId, session_memory: patch },
+    ).then((response) => {
+      if (version !== memoryMutationVersionRef.current) return;
+      setMemoryOverride({ key: requestKey, state: response.session_memory });
+    }).catch(() => {
+      if (version !== memoryMutationVersionRef.current) return;
+      setMemoryOverride(null);
+      showToast?.({
+        message: t("thread.composer.memory.saveFailed", {
+          defaultValue: "Could not save memory settings. Refresh and try again.",
+        }),
+        tone: "error",
+      });
+      client.attach(chatId);
+    });
+  }, [chatId, client, draftKey, memorySettings, showToast, t, temporary]);
+  useEffect(() => {
+    if (!session?.sessionMemory) return;
+    setMemoryOverride((current) => current?.key === session.key ? null : current);
+  }, [session?.key, session?.sessionMemory]);
   const showTemporaryChatControl =
     !hideHeader && !session && !loading && !!onTemporaryChatEnabledChange;
   const promptNavigation = usePromptHistory(historyKey, historyVersion, displayMessages);
@@ -1001,6 +1070,15 @@ export function ThreadShell({
     }
     if (submitted?.delivery) {
       void submitted.delivery.then(() => pending.finish?.(true), (error: unknown) => {
+        if (pending.options?.sessionMemory) {
+          setMemoryOverride({
+            key: `websocket:${chatId}`,
+            state: applySessionMemoryPatch(
+              DEFAULT_SESSION_MEMORY_STATE,
+              pending.options.sessionMemory,
+            ),
+          });
+        }
         // Topic creation already unmounted the landing composer. A rejected
         // local reference must hand its draft to that topic, not strand it on /new.
         if (pending.draft && pending.images?.some((image) => image.media.path !== undefined)) {
@@ -1357,6 +1435,9 @@ export function ThreadShell({
           quotedContext={quotedContext}
           focusRequest={composerFocusSignal}
           onQuotedContextChange={setQuotedContext}
+          memorySettings={temporary ? undefined : memorySettings}
+          memoryUsePending={!temporary && memoryUsePending}
+          onMemorySettingsChange={temporary ? undefined : handleMemorySettingsChange}
         />
       ) : (
         <ThreadComposer
@@ -1412,6 +1493,9 @@ export function ThreadShell({
           ingressLimits={ingressLimits}
           quotedContext={quotedContext}
           onQuotedContextChange={setQuotedContext}
+          memorySettings={temporary ? undefined : memorySettings}
+          memoryUsePending={!temporary && memoryUsePending}
+          onMemorySettingsChange={temporary ? undefined : handleMemorySettingsChange}
         />
       )}
     </div>

@@ -96,6 +96,9 @@ The composer supports text, images, documents, videos, voice input, slash comman
 - **Mention other topics:** Type `@` (or drag a topic from the sidebar) to reference up to eight topics in one message—for example, *"Summarize @luma"* or *"Send this update to @luma."*
 - **Voice input:** When voice transcription is enabled in Settings, the empty composer shows a microphone button.
 - **Image generation:** Enable image generation in Settings to create and edit images in chat (see [Image Generation](./image-generation.md)).
+- **Memory controls:** The small **Memory** button in the lower-left of the composer opens a compact panel with **Use memory** and **Allow memory generation**. Both are on by default for saved topics. **Use memory** locks after the first message is accepted; **Allow memory generation** locks after the topic first contributes to Dream's journal.
+
+When **Use memory** is off, that topic does not load resident memory files or memory-related skills. Turning **Allow memory generation** off affects the whole topic: existing history and context compaction remain available, but later summaries are not added to Dream's journal. Temporary chats remain isolated from the agent profile and long-term memory.
 
 ## Workspace and Access
 

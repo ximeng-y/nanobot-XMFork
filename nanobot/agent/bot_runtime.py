@@ -702,6 +702,8 @@ class BotRuntimeResolver:
         )
         excluded_paths = list(excluded)
         if not effective_include_memory and not temporary:
+            excluded_paths.extend(self._global_memory_paths())
+            excluded_paths.extend(self._bot_memory_paths(bot_dir))
             excluded_paths.extend(self._memory_skill_paths(bot_dir))
         binding = BotTurnBinding(
             profile=profile,

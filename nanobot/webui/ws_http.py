@@ -34,10 +34,12 @@ from nanobot.runtime_admission import RuntimeMaintenanceError
 from nanobot.security.workspace_access import WorkspaceScope, WorkspaceScopeError
 from nanobot.session.display_history import HistoryReader
 from nanobot.session.manager import SessionManager
+from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY, parse_preference_updates
 from nanobot.session.session_handles import (
     SessionHandle,
     SessionHandleResolver,
 )
+from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.webui.automation_routes import WebUIAutomationRoutes
 from nanobot.webui.file_preview import (
     WebUIFilePreviewError,
@@ -99,11 +101,20 @@ from nanobot.webui.mutation import MutationResult
 from nanobot.webui.recovery import RecoveryActionError
 from nanobot.webui.session_automations import serialize_automation_jobs
 from nanobot.webui.session_context import session_context_payload
-from nanobot.webui.session_identity import is_webui_session_key
+from nanobot.webui.session_identity import (
+    is_valid_webui_chat_id,
+    is_webui_session_key,
+    webui_session_key,
+)
 from nanobot.webui.session_list_index import (
     WEBUI_SESSION_INDEX_INTERNAL_FIELDS,
     indexed_workspace_scope,
     list_webui_sessions,
+)
+from nanobot.webui.session_memory import (
+    has_user_chat_activity,
+    project_session_memory,
+    update_session_memory,
 )
 from nanobot.webui.settings_contracts import MutationParams
 from nanobot.webui.settings_contracts import query_first as _mutation_text
@@ -551,11 +562,22 @@ class GatewayHTTPHandler:
                         auto_cleanup=saved.auto_cleanup,
                         orphan_days=saved.orphan_days,
                     )
-                    result = await asyncio.to_thread(
-                        self.attachments.management_payload,
-                        pending_bytes=self.uploads.store.pending_bytes,
-                    )
+                    result = await asyncio.to_thread(self._managed_attachments_payload)
                     return MutationResult.success(result)
+                if action == "attachments.uploads.update":
+                    from nanobot.webui.attachments import update_upload_limits
+
+                    try:
+                        await asyncio.to_thread(
+                            self.settings.config.update,
+                            lambda config: update_upload_limits(config, payload),
+                        )
+                    except ValueError as exc:
+                        return MutationResult.failure(400, str(exc))
+                    result = await asyncio.to_thread(self._managed_attachments_payload)
+                    return MutationResult.success(result)
+                if action == "session.memory":
+                    return await self._handle_session_memory_mutation(payload)
                 if action in _WEBUI_MUTATION_PATHS:
                     kind, _, operation = action.partition(".")
                     if kind == "remote":
@@ -583,6 +605,20 @@ class GatewayHTTPHandler:
         except RuntimeMaintenanceError:
             return MutationResult.failure(503, "Gateway update is being verified. Retry shortly.")
         return MutationResult.failure(404, "unknown WebUI mutation action")
+
+    def _managed_attachments_payload(self) -> dict[str, object]:
+        from nanobot.webui.attachments import upload_limits_payload
+
+        payload = self.attachments.management_payload(
+            pending_bytes=self.uploads.store.pending_bytes,
+        )
+        uploads = upload_limits_payload(self.settings.config.load())
+        running = self.config.uploads
+        payload["uploads"] = uploads
+        payload["requires_restart"] = any(
+            value != getattr(running, key) for key, value in uploads.items()
+        )
+        return payload
 
     def _is_webui_mutation_path(self, path: str) -> bool:
         if path.startswith("/api/remote-instances/"):
@@ -625,10 +661,7 @@ class GatewayHTTPHandler:
         if got == "/api/attachments/managed":
             if not self.check_api_token(request):
                 return _http_error(401, "Unauthorized")
-            payload = await asyncio.to_thread(
-                self.attachments.management_payload,
-                pending_bytes=self.uploads.store.pending_bytes,
-            )
+            payload = await asyncio.to_thread(self._managed_attachments_payload)
             return _http_json_response(payload, extra_headers=_NO_STORE_HEADERS)
         if self.config.token_issue_path:
             issue_expected = _normalize_config_path(self.config.token_issue_path)
@@ -1350,6 +1383,32 @@ class GatewayHTTPHandler:
         if data is None:
             return _http_error(404, "webui thread not found")
         data["workspace_scope"] = scope.payload()
+        metadata_payload = (
+            self.session_manager.read_session_metadata(decoded_key)
+            if self.session_manager is not None
+            else None
+        )
+        raw_metadata = metadata_payload.get("metadata") if metadata_payload is not None else None
+        metadata = cast(dict[str, object], raw_metadata) if isinstance(raw_metadata, dict) else None
+        has_user_activity = False
+        if metadata is None or (
+            SESSION_MEMORY_METADATA_KEY not in metadata
+            and not metadata.get("_last_summary")
+        ):
+            raw_events = data.get("events")
+            display_events = (
+                cast(list[object], raw_events)
+                if isinstance(raw_events, list)
+                else []
+            )
+            has_user_activity = has_user_chat_activity(display_events)
+            if not has_user_activity:
+                messages = self._read_session_messages(decoded_key) or []
+                has_user_activity = has_user_chat_activity(messages)
+        data["session_memory"] = project_session_memory(
+            metadata,
+            has_user_activity=has_user_activity,
+        )
         revision_variant["session_version"] = self._read_session_version(decoded_key)
         final_revision = webui_transcript_revision(decoded_key, history=history, variant=revision_variant)
         response_headers = list(_NO_STORE_HEADERS)
@@ -1440,6 +1499,62 @@ class GatewayHTTPHandler:
                 "freed_bytes": attachment_result.freed_bytes,
             },
         })
+
+    async def _handle_session_memory_mutation(self, payload: dict[str, Any]) -> MutationResult:
+        chat_id = payload.get("chat_id")
+        if not is_valid_webui_chat_id(chat_id):
+            return MutationResult.failure(400, "invalid chat_id")
+        raw_updates = payload.get("session_memory")
+        if not isinstance(raw_updates, Mapping):
+            return MutationResult.failure(400, "invalid session_memory")
+        try:
+            updates = parse_preference_updates(
+                cast(Mapping[str, object], raw_updates),
+            )
+        except ValueError as exc:
+            return MutationResult.failure(400, str(exc))
+
+        if self.session_manager is None:
+            return MutationResult.failure(503, "session manager unavailable")
+        session_key = webui_session_key(chat_id)
+        identity = self.session_manager.state.peek_identity(session_key)
+        if identity is not None and not identity.policy.persist:
+            return MutationResult.failure(
+                409,
+                "memory controls are unavailable for temporary chats",
+            )
+        session = await asyncio.to_thread(
+            self.session_manager.read_session_snapshot,
+            session_key,
+        )
+        if session is None:
+            return MutationResult.failure(404, "session not found")
+        metadata = session.metadata
+        has_user_activity = False
+        if (
+            SESSION_MEMORY_METADATA_KEY not in metadata
+            and not metadata.get("_last_summary")
+        ):
+            has_user_activity = has_user_chat_activity(session.messages)
+
+        def change(current: dict[str, Any]):
+            return update_session_memory(
+                current,
+                updates,
+                has_user_activity=has_user_activity,
+            )
+
+        try:
+            settings, _ = await self.session_manager.state.mutate_metadata(
+                session_key,
+                change,
+                expected_generation=session.generation,
+            )
+        except SessionConflictError as exc:
+            return MutationResult.failure(409, str(exc))
+        except ValueError as exc:
+            return MutationResult.failure(409, str(exc))
+        return MutationResult.success({"session_memory": settings.metadata_value()})
 
 
     async def _dispatch_media_routes(self, request: WsRequest, got: str) -> Response | None:

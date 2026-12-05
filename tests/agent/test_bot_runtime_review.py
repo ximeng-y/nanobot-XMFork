@@ -31,6 +31,7 @@ from nanobot.providers.image_generation import ImageGenerationError
 from nanobot.security.workspace_access import bind_workspace_scope, reset_workspace_scope
 from nanobot.security.workspace_policy import WorkspaceBoundaryError
 from nanobot.session.manager import Session, SessionPolicy
+from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY, SessionMemorySettings
 
 
 @pytest.fixture(autouse=True)
@@ -165,6 +166,59 @@ async def test_rebind_preserves_source_history_and_new_b_turns(
         for store in (global_store, a_store, b_store):
             assert store._dream_cursor_file.read_text(encoding="utf-8") == "3"
             assert int(store._cursor_file.read_text(encoding="utf-8")) >= 7
+    finally:
+        await loop.aclose()
+
+
+async def test_session_memory_read_control_applies_to_bot_prompts_and_files(
+    tmp_path: Path,
+) -> None:
+    registry = migrate_workspace(tmp_path)
+    profile = registry.create(
+        "Memory Bot", agents_md="Fixture Bot persona",
+        memory={"use_global": True, "contribute_global": True, "enable_local": True},
+    )
+    runtime = BotRuntimeResolver(tmp_path, registry=registry)
+    global_file = runtime.global_store().memory_file
+    local_file = runtime.local_store(profile.id).memory_file
+    global_file.write_text("Global fixture memory", encoding="utf-8")
+    local_file.write_text("Local fixture memory", encoding="utf-8")
+    provider = _Provider([
+        LLMResponse(content=None, tool_calls=[
+            ToolCallRequest(id="global-read", name="read_file", arguments={"path": str(global_file)}),
+            ToolCallRequest(id="local-read", name="read_file", arguments={"path": str(local_file)}),
+        ]),
+        LLMResponse(content="done"),
+    ])
+    loop = _loop(tmp_path, provider=provider, runtime=runtime)
+    key = "websocket:bot-without-memory"
+    try:
+        session = await loop.sessions.state.get(key)
+        await loop.sessions.state.mutate_metadata(
+            key,
+            lambda metadata: metadata.update({
+                "bot_id": profile.id,
+                SESSION_MEMORY_METADATA_KEY: SessionMemorySettings(
+                    use_memory=False,
+                ).metadata_value(),
+            }),
+            expected_generation=session.generation,
+        )
+
+        await loop.process_direct(
+            "Read the memory files.", session_key=key, channel="websocket", bot_id=profile.id,
+        )
+
+        prompt = str(provider.requests[0]["messages"])
+        assert "Fixture Bot persona" in prompt
+        assert "Global fixture memory" not in prompt
+        assert "Local fixture memory" not in prompt
+        results = {
+            row["tool_call_id"]: row["content"]
+            for row in provider.requests[1]["messages"] if row["role"] == "tool"
+        }
+        assert "Error" in results["global-read"]
+        assert "Error" in results["local-read"]
     finally:
         await loop.aclose()
 

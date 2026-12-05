@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import os
+import shutil
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -97,6 +101,12 @@ class _MergeLoop:
             content="Merged the Bot's durable memory.",
             metadata={"_stop_reason": self.stop_reason},
         )
+
+
+class _CancelMergeLoop(_MergeLoop):
+    async def process_direct(self, prompt: str, **kwargs: Any) -> object:
+        await super().process_direct(prompt, **kwargs)
+        raise asyncio.CancelledError
 
 
 def test_has_bot_memory_ignores_empty_and_default_templates(tmp_path: Path) -> None:
@@ -306,3 +316,191 @@ async def test_incomplete_merge_restores_global_memory(tmp_path: Path) -> None:
     assert (destination.wiki_dir / "index.md").read_bytes() == original_wiki
     assert not (destination.wiki_dir / "bot-page.md").exists()
     assert destination.git.log(1)[0].message == "init: nanobot memory store"
+
+
+@pytest.mark.asyncio
+async def test_incomplete_merge_restores_read_only_wiki_and_uncommitted_page(
+    tmp_path: Path,
+) -> None:
+    source, destination, _ = _stores(tmp_path)
+    _initialize_global(destination)
+    _write(source.memory_file, "# Bot Memory\n\n- Bot-specific fact\n")
+    _write(source.user_file, "# Bot User\n")
+    _write(source.wiki_dir / "source-page.md", "# Source Page\n")
+    uncommitted = destination.wiki_dir / "uncommitted.md"
+    _write(uncommitted, "# Uncommitted note\n")
+    original_wiki = (destination.wiki_dir / "index.md").read_bytes()
+    os.chmod(destination.wiki_dir / "index.md", stat.S_IREAD)
+
+    try:
+        result = await sync_memory_to_global(
+            _MergeLoop(source, destination, stop_reason="error"),
+            source=source,
+            destination=destination,
+            bot_name="writer",
+            mode="merge",
+        )
+
+        assert result["status"] == "error"
+        assert (destination.wiki_dir / "index.md").read_bytes() == original_wiki
+        assert uncommitted.read_text(encoding="utf-8") == "# Uncommitted note\n"
+        assert not (destination.wiki_dir / "bot-page.md").exists()
+    finally:
+        for path in destination.memory_dir.glob(".memory-sync-*"):
+            for file_path in path.rglob("*"):
+                os.chmod(file_path, stat.S_IWRITE)
+            shutil.rmtree(path, ignore_errors=True)
+        os.chmod(destination.wiki_dir / "index.md", stat.S_IWRITE)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_merge_restores_global_memory_before_propagating(
+    tmp_path: Path,
+) -> None:
+    source, destination, _ = _stores(tmp_path)
+    _initialize_global(destination)
+    _write(source.memory_file, "# Bot Memory\n\n- Bot-specific fact\n")
+    _write(source.user_file, "# Bot User\n")
+    _write(source.wiki_dir / "source-page.md", "# Source Page\n")
+    original_memory = destination.memory_file.read_bytes()
+    original_wiki = (destination.wiki_dir / "index.md").read_bytes()
+
+    with pytest.raises(asyncio.CancelledError):
+        await sync_memory_to_global(
+            _CancelMergeLoop(source, destination),
+            source=source,
+            destination=destination,
+            bot_name="writer",
+            mode="merge",
+        )
+
+    assert destination.memory_file.read_bytes() == original_memory
+    assert (destination.wiki_dir / "index.md").read_bytes() == original_wiki
+    assert not (destination.wiki_dir / "bot-page.md").exists()
+    assert list(destination.memory_dir.glob(".memory-sync-*")) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_rollback_preserves_backup_and_displaced_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, destination, _ = _stores(tmp_path)
+    _initialize_global(destination)
+    _write(source.memory_file, "# Bot Memory\n\n- Bot-specific fact\n")
+    _write(source.user_file, "# Bot User\n")
+    _write(source.wiki_dir / "source-page.md", "# Source Page\n")
+    original_memory = destination.memory_file.read_bytes()
+    original_user = destination.user_file.read_bytes()
+    original_wiki = (destination.wiki_dir / "index.md").read_bytes()
+    real_replace = os.replace
+
+    def fail_user_restore(
+        source_path: os.PathLike[str],
+        target_path: os.PathLike[str],
+    ) -> None:
+        if (
+            Path(target_path) == destination.user_file
+            and Path(source_path).parent.name.startswith(".memory-sync-restore-")
+        ):
+            raise OSError("simulated rollback failure")
+        real_replace(source_path, target_path)
+
+    monkeypatch.setattr(memory_sync_module.os, "replace", fail_user_restore)
+
+    result = await sync_memory_to_global(
+        _MergeLoop(source, destination, stop_reason="error"),
+        source=source,
+        destination=destination,
+        bot_name="writer",
+        mode="merge",
+    )
+
+    assert result["status"] == "error"
+    assert "Memory sync rollback failed" in result["error"]
+    backup_dir = next(destination.memory_dir.glob(".memory-sync-backup-*"))
+    displaced_dir = next(destination.memory_dir.glob(".memory-sync-displaced-*"))
+    assert str(backup_dir.resolve()) in result["error"]
+    assert str(displaced_dir.resolve()) in result["error"]
+    assert (backup_dir / "MEMORY.md").read_bytes() == original_memory
+    assert (backup_dir / "USER.md").read_bytes() == original_user
+    assert (backup_dir / "wiki" / "index.md").read_bytes() == original_wiki
+    assert (displaced_dir / "USER.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_merge_provider_receives_only_background_prompt(
+    tmp_path: Path,
+) -> None:
+    from nanobot.agent.loop import AgentLoop
+    from nanobot.bus.queue import MessageBus
+    from nanobot.providers.base import GenerationSettings, LLMResponse
+
+    source, destination, _ = _stores(tmp_path)
+    _initialize_global(destination)
+    _write(source.memory_file, "# Bot Memory\n\n- Bot-specific fact\n")
+    _write(source.user_file, "# Bot User\n")
+    _write(source.wiki_dir / "source-page.md", "# Source Page\n")
+    loop_workspace = tmp_path / "normal-loop"
+    loop_workspace.mkdir()
+    (loop_workspace / "AGENTS.md").write_text(
+        "NORMAL_LOOP_PERSONA_MARKER",
+        encoding="utf-8",
+    )
+    skill_dir = loop_workspace / "skills" / "always"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: always\n"
+        "description: Always load this test skill.\n"
+        "always: true\n"
+        "---\n\n"
+        "NORMAL_SKILL_BODY_MARKER",
+        encoding="utf-8",
+    )
+    prompts: list[list[dict[str, Any]]] = []
+    provider = MagicMock(aclose=AsyncMock())
+    provider.get_default_model.return_value = "test-model"
+    provider.supports_tools = True
+    provider.generation = GenerationSettings()
+    provider.estimate_prompt_tokens.return_value = (1_000, "test-provider")
+
+    async def chat(**kwargs: Any) -> LLMResponse:
+        prompts.append(kwargs["messages"])
+        return LLMResponse(content="completed", finish_reason="stop")
+
+    provider.chat_stream_with_retry = AsyncMock(side_effect=chat)
+    loop = AgentLoop(
+        bus=MessageBus(),
+        provider=provider,
+        workspace=loop_workspace,
+        context_window_tokens=100_000,
+    )
+    loop.context.memory.write_memory("NORMAL_LOOP_MEMORY_MARKER")
+    loop.context.memory.write_user("NORMAL_LOOP_USER_MARKER")
+
+    result = await sync_memory_to_global(
+        loop,
+        source=source,
+        destination=destination,
+        bot_name="writer",
+        mode="merge",
+    )
+
+    assert result["status"] == "completed", result
+    background_prompt = prompts[0][0]["content"]
+    assert "You are synchronizing one Bot's private durable memory" in background_prompt
+    for marker in (
+        "NORMAL_LOOP_PERSONA_MARKER",
+        "NORMAL_LOOP_MEMORY_MARKER",
+        "NORMAL_LOOP_USER_MARKER",
+        "NORMAL_SKILL_BODY_MARKER",
+    ):
+        assert marker not in background_prompt
+
+    await loop.process_direct("Use $always", session_key="cli:normal")
+    normal_messages = prompts[-1]
+    assert "NORMAL_LOOP_PERSONA_MARKER" in normal_messages[0]["content"]
+    assert "NORMAL_SKILL_BODY_MARKER" in "\n".join(
+        str(message.get("content", "")) for message in normal_messages
+    )

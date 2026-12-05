@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import stat
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from loguru import logger
 
+from nanobot.agent.context import background_system_prompt
 from nanobot.agent.memory import MemoryStore
 from nanobot.agent.memory_imports import is_path_link
 from nanobot.utils.prompt_templates import render_template
@@ -107,7 +109,10 @@ async def _sync_overwrite(
 ) -> dict[str, Any]:
     staging_dir = _new_temp_dir(destination.memory_dir, "staging")
     backup_dir = _new_temp_dir(destination.memory_dir, "backup")
+    displaced_dir = _new_temp_dir(destination.memory_dir, "displaced")
+    restore_dir = _new_temp_dir(destination.memory_dir, "restore")
     touched_items: set[str] = set()
+    preserve_temp = False
     try:
         _copy_selected_items(source.memory_dir, staging_dir)
 
@@ -133,17 +138,26 @@ async def _sync_overwrite(
             ),
             **({"commit_sha": commit_sha} if commit_sha else {}),
         }
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         if touched_items:
-            _restore_selected_items(
-                destination.memory_dir,
-                backup_dir,
-                names=touched_items,
-            )
+            try:
+                _restore_selected_items(
+                    destination.memory_dir,
+                    backup_dir,
+                    displaced_dir,
+                    restore_dir,
+                    names=touched_items,
+                )
+            except Exception:
+                preserve_temp = True
+                raise
         raise
     finally:
         _cleanup_temp_dir(staging_dir, destination.memory_dir)
-        _cleanup_temp_dir(backup_dir, destination.memory_dir)
+        if not preserve_temp:
+            _cleanup_temp_dir(backup_dir, destination.memory_dir)
+            _cleanup_temp_dir(displaced_dir, destination.memory_dir)
+            _cleanup_temp_dir(restore_dir, destination.memory_dir)
 
 
 async def _sync_merge(
@@ -154,7 +168,10 @@ async def _sync_merge(
     bot_name: str,
 ) -> dict[str, Any]:
     backup_dir = _new_temp_dir(destination.memory_dir, "backup")
+    displaced_dir = _new_temp_dir(destination.memory_dir, "displaced")
+    restore_dir = _new_temp_dir(destination.memory_dir, "restore")
     restore_needed = False
+    preserve_temp = False
     try:
         _copy_selected_items(destination.memory_dir, backup_dir)
         tools = _build_sync_tools(source, destination)
@@ -172,14 +189,15 @@ async def _sync_merge(
             pass
 
         restore_needed = True
-        response = await loop.process_direct(
-            prompt,
-            session_key=MemoryStore.dream_session_key(),
-            ephemeral=True,
-            tools=tools,
-            on_progress=silent,
-            runtime=loop.dream_runtime(),
-        )
+        with background_system_prompt(prompt):
+            response = await loop.process_direct(
+                prompt,
+                session_key=MemoryStore.dream_session_key(),
+                ephemeral=True,
+                tools=tools,
+                on_progress=silent,
+                runtime=loop.dream_runtime(),
+            )
         if not MemoryStore.dream_run_completed(response):
             reason = MemoryStore.dream_incompletion_reason(response)
             raise RuntimeError(f"Memory merge did not complete: {reason}")
@@ -193,12 +211,24 @@ async def _sync_merge(
             "summary": summary,
             **({"commit_sha": commit_sha} if commit_sha else {}),
         }
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         if restore_needed:
-            _restore_selected_items(destination.memory_dir, backup_dir)
+            try:
+                _restore_selected_items(
+                    destination.memory_dir,
+                    backup_dir,
+                    displaced_dir,
+                    restore_dir,
+                )
+            except Exception:
+                preserve_temp = True
+                raise
         raise
     finally:
-        _cleanup_temp_dir(backup_dir, destination.memory_dir)
+        if not preserve_temp:
+            _cleanup_temp_dir(backup_dir, destination.memory_dir)
+            _cleanup_temp_dir(displaced_dir, destination.memory_dir)
+            _cleanup_temp_dir(restore_dir, destination.memory_dir)
 
 
 def _build_sync_tools(source: MemoryStore, destination: MemoryStore) -> Any:
@@ -419,24 +449,42 @@ def _replace_selected_items(
 def _restore_selected_items(
     destination_root: Path,
     backup_root: Path,
+    displaced_root: Path,
+    restore_root: Path,
     *,
     names: set[str] | None = None,
 ) -> None:
     failures: list[str] = []
+    try:
+        _copy_selected_items(backup_root, restore_root)
+    except Exception as exc:
+        raise RuntimeError(
+            "Memory sync rollback could not prepare restoration copies. "
+            f"Backup preserved at {backup_root.resolve()}; "
+            f"displaced files preserved at {displaced_root.resolve()}: {exc}"
+        ) from exc
+
     for name in _SYNC_ITEMS:
         if names is not None and name not in names:
             continue
         destination = destination_root / name
-        backup = backup_root / name
+        displaced = displaced_root / name
+        restored = restore_root / name
         try:
             if os.path.lexists(destination):
-                _remove_path(destination)
-            if os.path.lexists(backup):
-                os.replace(backup, destination)
-        except OSError as exc:
+                os.replace(destination, displaced)
+            if os.path.lexists(restored):
+                os.replace(restored, destination)
+        except Exception as exc:
             failures.append(f"{name}: {exc}")
     if failures:
-        raise RuntimeError("Memory sync rollback failed: " + "; ".join(failures))
+        raise RuntimeError(
+            "Memory sync rollback failed. "
+            f"Backup preserved at {backup_root.resolve()}; "
+            f"displaced files preserved at {displaced_root.resolve()}; "
+            f"restoration staging preserved at {restore_root.resolve()}. "
+            + "; ".join(failures)
+        )
 
 
 def _remove_temp_dir(path: Path, memory_dir: Path) -> None:

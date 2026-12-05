@@ -1,6 +1,9 @@
 import base64
 import mimetypes
 import platform
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence, cast
@@ -21,6 +24,21 @@ from nanobot.session.manager import Session
 from nanobot.session.summary import SessionSummary
 from nanobot.utils.helpers import detect_image_mime, load_bundled_template
 from nanobot.utils.prompt_templates import render_template
+
+_BACKGROUND_SYSTEM_PROMPT: ContextVar[str | None] = ContextVar(
+    "background_system_prompt",
+    default=None,
+)
+
+
+@contextmanager
+def background_system_prompt(prompt: str) -> Generator[None, None, None]:
+    """Use a dedicated system prompt for one task-local background model run."""
+    token = _BACKGROUND_SYSTEM_PROMPT.set(prompt)
+    try:
+        yield
+    finally:
+        _BACKGROUND_SYSTEM_PROMPT.reset(token)
 
 
 def session_extra(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -118,6 +136,10 @@ class ContextBuilder:
         has_cron: bool = True,
     ) -> str:
         """Build the system prompt from identity, bootstrap files, memory, and skills."""
+        background_prompt = _BACKGROUND_SYSTEM_PROMPT.get()
+        if background_prompt is not None:
+            return background_prompt
+
         root = workspace or self.workspace
         parts = [self._get_identity(channel=channel, workspace=root, include_memory=include_memory)]
 
@@ -212,8 +234,8 @@ class ContextBuilder:
             if global_store is not None
             else ""
         )
-        global_wiki_dir = (
-            str(global_store.wiki_dir.expanduser().resolve())
+        global_wiki_index = (
+            str((global_store.wiki_dir / "index.md").expanduser().resolve())
             if global_store is not None
             else ""
         )
@@ -222,11 +244,52 @@ class ContextBuilder:
             if local_store is not None
             else ""
         )
-        local_wiki_dir = (
-            str(local_store.wiki_dir.expanduser().resolve())
+        local_wiki_index = (
+            str((local_store.wiki_dir / "index.md").expanduser().resolve())
             if local_store is not None
             else ""
         )
+        global_memory_file = (
+            str(global_store.memory_file.expanduser().resolve())
+            if global_store is not None
+            else ""
+        )
+        global_user_file = (
+            str(global_store.user_file.expanduser().resolve())
+            if global_store is not None
+            else ""
+        )
+        global_history_file = (
+            str(global_store.history_file.expanduser().resolve())
+            if global_store is not None
+            else ""
+        )
+        local_memory_file = (
+            str(local_store.memory_file.expanduser().resolve())
+            if local_store is not None
+            else ""
+        )
+        local_user_file = (
+            str(local_store.user_file.expanduser().resolve())
+            if local_store is not None
+            else ""
+        )
+        local_history_file = (
+            str(local_store.history_file.expanduser().resolve())
+            if local_store is not None
+            else ""
+        )
+        local_persona_file = (
+            str(local_store.persona_file.expanduser().resolve())
+            if local_store is not None and local_store.persona_file is not None
+            else ""
+        )
+        agent_root = Path(agent_workspace_path)
+        legacy_memory_file = str((agent_root / "memory" / "MEMORY.md").resolve())
+        legacy_user_file = str((agent_root / "USER.md").resolve())
+        legacy_wiki_index = str((agent_root / "memory" / "wiki" / "index.md").resolve())
+        legacy_history_file = str((agent_root / "memory" / "history.jsonl").resolve())
+        legacy_persona_file = str((agent_root / "SOUL.md").resolve())
         return render_template(
             "agent/identity.md",
             track_source=True,
@@ -240,9 +303,21 @@ class ContextBuilder:
             has_any_memory=has_global_memory or has_local_memory,
             has_both_memories=has_global_memory and has_local_memory,
             global_memory_dir=global_memory_dir,
-            global_wiki_dir=global_wiki_dir,
+            global_wiki_index=global_wiki_index,
             local_memory_dir=local_memory_dir,
-            local_wiki_dir=local_wiki_dir,
+            local_wiki_index=local_wiki_index,
+            global_memory_file=global_memory_file,
+            global_user_file=global_user_file,
+            global_history_file=global_history_file,
+            local_memory_file=local_memory_file,
+            local_user_file=local_user_file,
+            local_history_file=local_history_file,
+            local_persona_file=local_persona_file,
+            legacy_memory_file=legacy_memory_file,
+            legacy_user_file=legacy_user_file,
+            legacy_wiki_index=legacy_wiki_index,
+            legacy_history_file=legacy_history_file,
+            legacy_persona_file=legacy_persona_file,
             include_memory=include_memory,
             runtime=runtime,
             platform_policy=render_template("agent/platform_policy.md", system=system),
@@ -472,6 +547,8 @@ class ContextBuilder:
     def build_explicit_skill_context(
         self, text: str, *, include_memory: bool, has_cron: bool,
     ) -> RuntimeContextBlock | None:
+        if _BACKGROUND_SYSTEM_PROMPT.get() is not None:
+            return None
         return self.skills.build_explicit_skill_runtime_context(
             text, exclude=self._excluded_skills(include_memory=include_memory, has_cron=has_cron),
         )

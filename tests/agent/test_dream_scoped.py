@@ -1,3 +1,4 @@
+import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -236,3 +237,98 @@ async def test_run_dream_targets_store_and_skips_model_without_pending_work(tmp_
     assert global_store.get_last_dream_cursor() == 0
     assert global_store.build_dream_prompt() is not None
     loop.dream_runtime.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_scoped_dream_provider_receives_isolated_background_prompt(tmp_path):
+    from nanobot.agent.loop import AgentLoop
+    from nanobot.bus.queue import MessageBus
+    from nanobot.providers.base import GenerationSettings, LLMResponse
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    bot_store = MemoryStore.for_bot_memory(shared / "bots" / "writer", local=True)
+    (shared / "AGENTS.md").write_text(
+        "NORMAL_LOOP_PERSONA_MARKER",
+        encoding="utf-8",
+    )
+    skill_dir = shared / "skills" / "always"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: always\n"
+        "description: Always load this test skill.\n"
+        "always: true\n"
+        "---\n\n"
+        "NORMAL_SKILL_BODY_MARKER",
+        encoding="utf-8",
+    )
+    bot_store.persona_file.write_text(
+        "TARGET_BOT_PERSONA_CONTENT_MARKER",
+        encoding="utf-8",
+    )
+    bot_store.append_history("pending Bot history")
+    imported = bot_store.imports.import_bytes(
+        "source.md",
+        base64.b64encode(b"# Source\nImported content").decode("ascii"),
+    )
+    prompts = []
+    provider = MagicMock(aclose=AsyncMock())
+    provider.get_default_model.return_value = "test-model"
+    provider.supports_tools = True
+    provider.generation = GenerationSettings()
+    provider.estimate_prompt_tokens.return_value = (1_000, "test-provider")
+
+    async def chat(**kwargs):
+        messages = kwargs["messages"]
+        prompts.append(messages)
+        text = "\n".join(str(message.get("content", "")) for message in messages)
+        marker = "DREAM-IMPORT-COMPLETE:"
+        if marker in text:
+            import_id = text.split(marker, 1)[1].splitlines()[0].strip()
+            return LLMResponse(
+                content=f"{marker}{import_id}",
+                finish_reason="stop",
+            )
+        return LLMResponse(content="completed", finish_reason="stop")
+
+    provider.chat_stream_with_retry = AsyncMock(side_effect=chat)
+    loop = AgentLoop(
+        bus=MessageBus(),
+        provider=provider,
+        workspace=shared,
+        context_window_tokens=100_000,
+    )
+    loop.context.memory.write_memory("NORMAL_LOOP_MEMORY_MARKER")
+    loop.context.memory.write_user("NORMAL_LOOP_USER_MARKER")
+
+    result = await run_dream(
+        loop,
+        commit_prefix="dream: scoped",
+        store=bot_store,
+        session_key="dream:scoped-test",
+    )
+
+    assert result.error is None
+    assert len(prompts) == 2
+    system_prompt = prompts[0][0]["content"]
+    assert system_prompt == bot_store.default_dream_prompt()
+    for marker in (
+        "NORMAL_LOOP_PERSONA_MARKER",
+        "NORMAL_LOOP_MEMORY_MARKER",
+        "NORMAL_LOOP_USER_MARKER",
+        "NORMAL_SKILL_BODY_MARKER",
+        "TARGET_BOT_PERSONA_CONTENT_MARKER",
+    ):
+        assert marker not in system_prompt
+    assert prompts[1][0]["content"] == system_prompt
+    entries = {entry["id"]: entry["status"] for entry in bot_store.imports.list_entries()}
+    assert entries[imported["id"]] == "archived"
+
+    await loop.process_direct("Use $always", session_key="cli:normal")
+    normal_messages = prompts[-1]
+    assert "NORMAL_LOOP_PERSONA_MARKER" in normal_messages[0]["content"]
+    assert "NORMAL_SKILL_BODY_MARKER" in "\n".join(
+        str(message.get("content", "")) for message in normal_messages
+    )
+    assert system_prompt not in normal_messages[0]["content"]

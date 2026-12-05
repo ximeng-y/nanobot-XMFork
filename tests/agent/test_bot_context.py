@@ -64,6 +64,13 @@ def test_bot_prompt_combines_scoped_memory_and_keeps_persona(tmp_path: Path) -> 
     assert "## Bot Long-term Memory\n\nBot-specific lasting memory." in prompt
     assert str(global_store.wiki_dir.resolve()) in prompt
     assert str(local_store.wiki_dir.resolve()) in prompt
+    assert str(global_store.memory_file.resolve()) in prompt
+    assert str(global_store.user_file.resolve()) in prompt
+    assert str(global_store.history_file.resolve()) in prompt
+    assert str(local_store.memory_file.resolve()) in prompt
+    assert str(local_store.user_file.resolve()) in prompt
+    assert str(local_store.history_file.resolve()) in prompt
+    assert str(local_store.persona_file.resolve()) in prompt
     assert "the current Bot's settings take precedence" in prompt
 
 

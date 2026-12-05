@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from nanobot.agent.context import background_system_prompt
 from nanobot.agent.context_governance import ContextWindowExceededError
 from nanobot.agent.memory import MemoryStore
 from nanobot.session.manager import SessionPolicy
@@ -68,20 +69,22 @@ async def run_dream(
             return runtime
 
         try:
+            background_prompt = target_store.default_dream_prompt()
             import_ids = target_store.imports.retryable_ids()
             try:
                 history = target_store.build_dream_prompt()
                 if history is not None:
                     result.had_input = True
                     prompt, last_cursor = history
-                    response = await loop.process_direct(
-                        prompt,
-                        session_key=next_session_key(),
-                        ephemeral=True,
-                        tools=target_store.build_dream_tools(),
-                        on_progress=silent,
-                        runtime=get_runtime(),
-                    )
+                    with background_system_prompt(background_prompt):
+                        response = await loop.process_direct(
+                            prompt,
+                            session_key=next_session_key(),
+                            ephemeral=True,
+                            tools=target_store.build_dream_tools(),
+                            on_progress=silent,
+                            runtime=get_runtime(),
+                        )
                     if MemoryStore.dream_run_completed(response):
                         target_store.set_last_dream_cursor(last_cursor)
                     else:
@@ -95,23 +98,24 @@ async def run_dream(
                 message = "Dream did not confirm the complete imported file"
                 try:
                     entry, content = target_store.imports.read_pending(import_id)
-                    response = await loop.process_direct(
-                        target_store.build_import_prompt(
-                            import_id=import_id,
-                            name=str(entry["name"]),
-                            content=content,
-                        ),
-                        session_key=next_session_key(),
-                        ephemeral=True,
-                        tools=target_store.build_dream_tools(),
-                        on_progress=silent,
-                        runtime=get_runtime(),
-                        _session_policy=SessionPolicy(
-                            persist=False,
-                            log_content=False,
-                            allow_memory=True,
-                        ),
-                    )
+                    with background_system_prompt(background_prompt):
+                        response = await loop.process_direct(
+                            target_store.build_import_prompt(
+                                import_id=import_id,
+                                name=str(entry["name"]),
+                                content=content,
+                            ),
+                            session_key=next_session_key(),
+                            ephemeral=True,
+                            tools=target_store.build_dream_tools(),
+                            on_progress=silent,
+                            runtime=get_runtime(),
+                            _session_policy=SessionPolicy(
+                                persist=False,
+                                log_content=False,
+                                allow_memory=True,
+                            ),
+                        )
                     if not MemoryStore.dream_run_completed(response):
                         message = MemoryStore.dream_incompletion_reason(response)
                         record_import_failure(import_id, message)

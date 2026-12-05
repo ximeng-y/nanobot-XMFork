@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from nanobot.agent.context import ContextBuilder, TranscriptInput
+from nanobot.agent.context import ContextBuilder, TranscriptInput, background_system_prompt
 from nanobot.runtime_context import RuntimeContextBlock
 
 
@@ -275,10 +275,16 @@ class TestBuildSystemPrompt:
 
         assert "## Runtime\n" in result
 
-    def test_default_identity_uses_relative_agent_paths(self, tmp_path):
+    def test_default_identity_uses_layout_specific_paths(self, tmp_path):
         result = ContextBuilder(tmp_path)._get_identity()
 
-        assert "`memory/wiki/index.md` in the agent workspace" in result
+        assert f"Long-term memory: `{(tmp_path / 'memory' / 'MEMORY.md').resolve()}`" in result
+        assert f"User profile: `{(tmp_path / 'USER.md').resolve()}`" in result
+        assert f"Wiki index: `{(tmp_path / 'memory' / 'wiki' / 'index.md').resolve()}`" in result
+        assert (
+            f"Conversation journal: `{(tmp_path / 'memory' / 'history.jsonl').resolve()}`"
+            in result
+        )
         assert "Custom skills: skills/{skill-name}/SKILL.md" in result
 
     def test_selected_project_identity_keeps_agent_data_in_agent_workspace(self, tmp_path):
@@ -290,7 +296,7 @@ class TestBuildSystemPrompt:
         result = ContextBuilder(agent_home)._get_identity(workspace=project)
 
         assert f"agent workspace is at: {agent_home.resolve()}" in result
-        assert "`memory/wiki/index.md` in the agent workspace" in result
+        assert f"Wiki index: `{(agent_home / 'memory' / 'wiki' / 'index.md').resolve()}`" in result
         assert f"Custom skills: {agent_home.resolve()}/skills/" in result
 
     def test_includes_bootstrap_files(self, tmp_path):
@@ -401,6 +407,28 @@ class TestBuildMessages:
         assert messages[-1]["_meta"]["runtime_context"]["sources"] == [
             "explicit_skills"
         ]
+
+    def test_background_system_prompt_suppresses_context_and_explicit_skills(self, tmp_path):
+        skill_dir = tmp_path / "skills" / "review"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\n"
+            "name: review\n"
+            "description: Review changes.\n"
+            "---\n\n"
+            "# Review workflow\n\nFollow the unique review checklist.",
+            encoding="utf-8",
+        )
+        builder = _builder(tmp_path)
+
+        with background_system_prompt("Dedicated background prompt"):
+            messages = builder.build_messages([], "Use $review")
+
+        assert messages[0]["content"] == "Dedicated background prompt"
+        assert "### Skill: review" not in str(messages[-1]["content"])
+
+        normal_messages = builder.build_messages([], "Use $review")
+        assert "### Skill: review" in str(normal_messages[-1]["content"])
 
     def test_unknown_skill_reference_does_not_change_active_skills(self, tmp_path):
         messages = _builder(tmp_path).build_messages([], "Keep the shell literal $HOME.")

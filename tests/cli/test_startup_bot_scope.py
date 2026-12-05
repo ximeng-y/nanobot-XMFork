@@ -1,5 +1,6 @@
 """启动迁移租约、更新交接和 CLI Bot 会话的离线回归。"""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -10,6 +11,7 @@ from typer.testing import CliRunner
 
 from nanobot.agent.bot_runtime import BotLockedError, migrate_bot_workspace
 from nanobot.bots import BotRegistry
+from nanobot.bots.migration import prepare_legacy_workspace_migration
 from nanobot.cli import agent as cli_agent
 from nanobot.cli import gateway_runtime
 from nanobot.cli import webui as cli_webui
@@ -19,6 +21,7 @@ from nanobot.data_access import data_access, profile_data_access, profile_data_p
 from nanobot.gateway.runtime import GatewayInstance
 from nanobot.installation_lock import InstallationBusyError
 from nanobot.providers.base import GenerationSettings, LLMProvider, LLMResponse
+from nanobot.providers.factory import ProviderSnapshot
 from nanobot.session.manager import SessionManager
 from nanobot.update_profiles import _profile_id
 
@@ -258,6 +261,119 @@ def test_xm5_handoff_stages_prompts_then_finalizes_after_activation(startup_scop
         gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
         migrate.assert_not_called()
         handoff.release_reservation()
+
+
+def test_disabled_dream_cursor_waits_for_legacy_handoff_finalize(
+    startup_scope, monkeypatch, tmp_path,
+):
+    config, selectors, provider = startup_scope
+    workspace = config.workspace_path
+    legacy_memory = workspace / "memory"
+    legacy_memory.mkdir()
+    (legacy_memory / "history.jsonl").write_text(
+        '{"cursor": 1, "content": "processed"}\n'
+        '{"cursor": 2, "content": "pending"}\n',
+        encoding="utf-8",
+    )
+    old_cursor = legacy_memory / ".dream_cursor"
+    old_cursor.write_text("1", encoding="utf-8")
+    (legacy_memory / "MEMORY.md").write_text("Legacy memory.\n", encoding="utf-8")
+
+    instance = GatewayInstance.resolve(config_path=selectors["config"])
+    registry, finalize = prepare_legacy_workspace_migration(
+        workspace,
+        job_id=str(uuid4()),
+        participant=_profile_id(str(instance.paths.state_path.resolve())),
+        default_access_mode="full",
+    )
+    staged_cursor = workspace / ".agents/memory/.dream_cursor"
+    assert old_cursor.read_text(encoding="utf-8") == "1"
+    assert staged_cursor.read_text(encoding="utf-8") == "1"
+
+    activation_waited = []
+    finalize_attempted = tmp_path / "finalize-attempted"
+
+    async def wait_for_activation(_identity):
+        activation_waited.append(True)
+
+    def check_and_finalize():
+        try:
+            assert activation_waited == [True]
+            assert old_cursor.read_text(encoding="utf-8") == "1"
+            assert staged_cursor.read_text(encoding="utf-8") == "1"
+            finalize()
+        finally:
+            finalize_attempted.write_text("done", encoding="utf-8")
+
+    async def stop_after_activation(shutdown_event):
+        deadline = asyncio.get_running_loop().time() + 10
+        while asyncio.get_running_loop().time() < deadline:
+            state = workspace / ".agents/state.json"
+            if finalize_attempted.exists():
+                if state.exists() and json.loads(
+                    state.read_text(encoding="utf-8")
+                ).get("layout_version") == 2:
+                    if staged_cursor.read_text(encoding="utf-8") == "2":
+                        shutdown_event.set()
+                        return
+                elif not state.exists():
+                    shutdown_event.set()
+                    return
+            await asyncio.sleep(0.01)
+        shutdown_event.set()
+
+    async def start_without_channels(_self):
+        pass
+
+    runtime = gateway_runtime.GatewayRuntime(paths=instance.paths)
+    monkeypatch.setattr(runtime, "wait_for_shutdown_request", stop_after_activation)
+    monkeypatch.setattr(
+        "nanobot.channels.manager.ChannelManager.start_all",
+        start_without_channels,
+    )
+    monkeypatch.setattr(gateway_runtime, "_webui_channel_enabled", lambda _config: False)
+    monkeypatch.setattr(
+        gateway_runtime,
+        "_prepare_webui_bundle_for_gateway",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(gateway_runtime, "warmup_token_encoding", lambda: None)
+    monkeypatch.setattr(
+        "nanobot.providers.factory.build_provider_snapshot",
+        lambda _config, **_kwargs: ProviderSnapshot(
+            provider=provider,
+            model="offline-test",
+            context_window_tokens=config.agents.defaults.context_window_tokens,
+            signature=("offline-test",),
+            generation=provider.generation,
+        ),
+    )
+
+    gateway_runtime._run_claimed_gateway(
+        config,
+        port=config.gateway.port,
+        bot_registry=registry,
+        gateway_instance=instance,
+        gateway_runtime=runtime,
+        health_identity=object(),
+        open_browser_url=None,
+        open_browser_ready_url=None,
+        webui_static_dist=False,
+        webui_bundle_mode="warn",
+        webui_runtime_surface="browser",
+        webui_runtime_capabilities=None,
+        health_server_enabled=False,
+        unconfigured_provider_error=None,
+        webui_dev_server=None,
+        update_startup=SimpleNamespace(wait_for_activation=wait_for_activation),
+        finalize_workspace_migration=check_and_finalize,
+    )
+
+    assert activation_waited == [True]
+    assert json.loads(
+        (workspace / ".agents/state.json").read_text(encoding="utf-8")
+    )["layout_version"] == 2
+    assert staged_cursor.read_text(encoding="utf-8") == "2"
 
 
 def test_gateway_rejects_incomplete_handoff_before_migration(startup_scope, monkeypatch):

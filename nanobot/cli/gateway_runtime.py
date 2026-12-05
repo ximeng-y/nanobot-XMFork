@@ -979,9 +979,12 @@ def _run_claimed_gateway(
     else:
         console.print("[yellow]○[/yellow] Dream: disabled")
         # Cursor repair must not depend on a healthy cron store.
-        _advance_dream_cursor_if_behind(
-            bot_runtime.global_store() or agent.context.memory
-        )
+        # A legacy handoff stages a copy beside its source. Advancing the copy
+        # before finalization would make its cursor diverge from the old source.
+        if finalize_workspace_migration is None:
+            _advance_dream_cursor_if_behind(
+                bot_runtime.global_store() or agent.context.memory
+            )
         cron.remove_system_job("dream")
 
     if hb_cfg.enabled:
@@ -1120,6 +1123,10 @@ def _run_claimed_gateway(
                     await startup.wait_for_activation(health_identity)
                     if finalize_workspace_migration is not None:
                         await asyncio.to_thread(finalize_workspace_migration)
+                        if not dream_cfg.enabled:
+                            _advance_dream_cursor_if_behind(
+                                bot_runtime.global_store() or agent.context.memory
+                            )
                     startup_gate.close()
                     desktop_activated.set()
 

@@ -400,14 +400,7 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
     assert not (directory / "activation.json").exists()
     assert verify_backup(directory, spec.backup_sources, request_digest, unchanged=True) == backup
 
-    # 用既有终态记录夹具表示旧程序确已恢复；不执行真实包替换或服务恢复。
-    write_record(directory / "restoration.json", {"plan_id": spec.plan_id, "state": "restarting"})
-    JobStatus(directory.name, Phase.RESTORED, 2, True,
-              "Fixture: original service restored", int(time.time())).save(directory)
-    with data_access((item.path for item in spec.backup_sources), job_id=spec.plan_id) as handoff:
-        handoff.release_reservation()
-    pending_update_path().unlink()
-
+    # 用既有记录夹具表示旧程序确已恢复；不执行真实包替换或服务恢复。
     current = inspect_profiles(sys.prefix)[0].receipt
     restored = current.model_copy(update={
         "run_id": uuid4().hex,
@@ -418,6 +411,30 @@ def test_xm5_retry_adopts_prepared_staging_after_verified_restoration(
         "update_job_id": spec.plan_id,
     })
     _save(installation_state_dir() / "profiles", restored)
+    write_record(directory / "restoration.json", {"plan_id": spec.plan_id, "state": "restarting"})
+    activation = {
+        "plan_id": spec.plan_id,
+        restored.id: asdict(restored.health_identity),
+    }
+    write_record(directory / "activation.json", activation)
+    JobStatus(directory.name, Phase.RESTORED, 2, True,
+              "Fixture: original service restored", int(time.time())).save(directory)
+
+    from nanobot.data_access import legacy_handoff_previous_job_restored
+
+    # 候选版本写入的 activation 不能冒充旧服务的恢复记录。
+    write_record(directory / "activation.json", {
+        "plan_id": spec.plan_id,
+        restored.id: {**asdict(restored.health_identity), "version": spec.version},
+    })
+    assert not legacy_handoff_previous_job_restored(
+        workspace, job_id=spec.plan_id, participant=restored.id,
+    )
+    write_record(directory / "activation.json", activation)
+
+    with data_access((item.path for item in spec.backup_sources), job_id=spec.plan_id) as handoff:
+        handoff.release_reservation()
+    pending_update_path().unlink()
 
     retry_directory, retry_spec = _job(
         restored, previous_version=restored.version, previous_paths=old_paths,

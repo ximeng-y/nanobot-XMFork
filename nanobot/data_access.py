@@ -321,8 +321,6 @@ def legacy_handoff_previous_job_restored(
         restoration = read_record(directory / "restoration.json")
         if restoration != {"plan_id": job_id, "state": "restarting"}:
             return False
-        if os.path.lexists(directory / "activation.json"):
-            return False
         spec = WorkerSpec.read(directory)
         plan = UpdatePlan.model_validate_json((directory / "plan.json").read_bytes())
         if (plan.id != job_id
@@ -333,7 +331,19 @@ def legacy_handoff_previous_job_restored(
             (item.receipt for item in plan.profiles if item.receipt.id == participant),
             None,
         )
-        return selected is not None and (
+        if selected is None:
+            return False
+        activation = read_record(directory / "activation.json")
+        identity = activation.get(participant)
+        if (activation.get("plan_id") != spec.plan_id
+                or not isinstance(identity, dict)
+                or identity.get("instance_id") != selected.id
+                or identity.get("version") != selected.version
+                or selected.version != spec.baseline.app_version
+                or not isinstance(identity.get("run_id"), str)
+                or not identity["run_id"]):
+            return False
+        return (
             Path(selected.workspace).resolve(strict=False)
             == Path(workspace).resolve(strict=False)
         )

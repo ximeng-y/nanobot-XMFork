@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from nanobot.bots import (
+    BotConflictError,
     BotMemorySettings,
     BotNotFoundError,
     BotProfile,
@@ -176,9 +177,6 @@ def test_avatar_update_rolls_back_if_registry_save_fails(
     avatar_dir = registry.bot_dir(bot.id) / ".agents"
     registry_bytes = registry.registry_path.read_bytes()
     target = avatar_dir / prepared.avatar.file
-    target_original = b"fixture: pre-existing target"
-    if not same_extension:
-        target.write_bytes(target_original)
 
     def fail_save(_profiles: list[BotProfile]) -> None:
         backups = list(avatar_dir.glob(".*.backup"))
@@ -186,7 +184,7 @@ def test_avatar_update_rolls_back_if_registry_save_fails(
         assert backups[0].read_bytes() == original.content
         if original.avatar.file != prepared.avatar.file:
             assert not (avatar_dir / original.avatar.file).exists()
-        assert (avatar_dir / prepared.avatar.file).read_bytes() == prepared.content
+        assert target.read_bytes() == prepared.content
         raise PermissionError("fixture: registry sharing violation")
 
     with monkeypatch.context() as patch:
@@ -198,10 +196,7 @@ def test_avatar_update_rolls_back_if_registry_save_fails(
     assert registry.read_avatar(bot.id) == original
     assert (avatar_dir / original.avatar.file).read_bytes() == original.content
     assert not list(avatar_dir.glob(".*.backup"))
-    if same_extension:
-        assert not (avatar_dir / "avatar.png").exists()
-    else:
-        assert target.read_bytes() == target_original
+    assert not (avatar_dir / "avatar.png").exists()
     updated = registry.update(bot.id, avatar=prepared)
     assert registry.read_avatar(bot.id).avatar == updated.avatar
     if not same_extension:
@@ -290,6 +285,14 @@ def test_existing_svg_outside_allowlist_is_kept_but_never_adopted_or_served(
     registry.update(profile.id, avatar=replacement)
     assert registry.read_avatar(profile.id).content == _PNG
     assert svg.read_bytes() == original
+
+    registry_bytes = registry.registry_path.read_bytes()
+    with pytest.raises(BotConflictError, match="unmanaged Bot avatar"):
+        registry.update(profile.id, avatar=prepare_avatar({"type": "svg", "seed": "new"}))
+
+    assert svg.read_bytes() == original
+    assert (avatar_dir / replacement.avatar.file).read_bytes() == replacement.content
+    assert registry.registry_path.read_bytes() == registry_bytes
 
 
 def test_delete_protects_default_and_active_channels_then_soft_deletes(

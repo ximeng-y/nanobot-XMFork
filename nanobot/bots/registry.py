@@ -590,8 +590,8 @@ class BotRegistry:
                 else None
             )
         )
-        if previous is not None and len(previous) > _AVATAR_MAX_BYTES:
-            raise BotConflictError(f"Existing avatar is too large to replace safely: {target}")
+        if previous is not None and (target != old_path or not old_is_managed):
+            raise BotConflictError(f"Refusing to overwrite an unmanaged Bot avatar file: {target}")
 
         backup_path: Path | None = None
         if old_is_managed:
@@ -711,7 +711,7 @@ def _safe_avatar_target(directory: Path, filename: str) -> Path:
         raise BotRegistryError("prepared avatar uses an unsupported file name")
     path = directory / filename
     if _entry_exists(path) and (_is_link_like(path) or not path.is_file()):
-        raise BotRegistryError(f"Bot avatar path is unsafe: {path}")
+        raise BotConflictError(f"Bot avatar path is unsafe: {path}")
     return path
 
 

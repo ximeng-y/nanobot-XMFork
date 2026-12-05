@@ -13,7 +13,7 @@ import { ComposerDraftStore, clearStoredComposerDrafts } from "@/lib/composer-dr
 import { CLI_APPS_CHANGED_EVENT } from "@/lib/cli-app-events";
 import type { BotSessionFields } from "@/lib/bot-session";
 import type { BotSummary } from "@/lib/bots-types";
-import type { CanonicalRunSnapshot, StreamError } from "@/lib/nanobot-client";
+import { NanobotClient, type CanonicalRunSnapshot, type StreamError } from "@/lib/nanobot-client";
 import { webuiThreadCache } from "@/lib/webui-thread-cache";
 import { ThreadMessageCache } from "@/lib/thread-message-cache";
 import { ThreadTranscript } from "@/lib/thread-transcript";
@@ -157,6 +157,7 @@ function makeClient(observeAutoAttach = false) {
     newChat: vi.fn(),
     forkChat: vi.fn(),
     attach,
+    cancelAutoAttach: vi.fn((chatId: string) => lifecycle.cancelAutoAttach(chatId)),
     connect: vi.fn(),
     close: vi.fn(),
     updateUrl: vi.fn(),
@@ -738,6 +739,26 @@ describe("ThreadShell", () => {
     expect(client.sendMessage).toHaveBeenCalledTimes(1);
   });
 
+  it("allows a locked writable chat to send when the Bot directory is missing", async () => {
+    const client = makeClient();
+    const lockedSession = botSession("locked-writable", {
+      botId: "research",
+      botLocked: true,
+      botDeleted: false,
+      readOnly: false,
+    });
+    render(wrap(client, <ThreadShell
+      session={lockedSession} title="Locked writable" onToggleSidebar={() => {}}
+      bots={[]} defaultBotId="default" deletedBotIds={new Set(["research"])}
+    />));
+
+    const input = await screen.findByLabelText("Message input");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "still writable" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expectSendMessageWithTurn(client, "locked-writable", "still writable"));
+  });
+
   it("review regression: retains an unconsumed pending special send until the missing Bot is reselected", async () => {
     const user = userEvent.setup();
     const client = makeClient();
@@ -844,6 +865,108 @@ describe("ThreadShell", () => {
     />));
     await screen.findByLabelText("Message input");
     expect(client.attach).toHaveBeenCalledWith("writable-chat");
+  });
+
+  it("stops reattaching a chat that turns read-only while keeping other live chats", async () => {
+    class ReconnectingSocket {
+      readyState = 0;
+      sent: string[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((event?: { code?: number }) => void) | null = null;
+
+      send(data: string) {
+        this.sent.push(data);
+      }
+
+      close() {
+        this.readyState = 3;
+        this.onclose?.();
+      }
+
+      open() {
+        this.readyState = 1;
+        this.onopen?.();
+      }
+
+      drop() {
+        this.readyState = 3;
+        this.onclose?.({ code: 1006 });
+      }
+
+      receive(payload: unknown) {
+        this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+      }
+    }
+
+    const sockets: ReconnectingSocket[] = [];
+    const client = new NanobotClient({
+      url: "ws://test",
+      reconnect: true,
+      maxBackoffMs: 5,
+      socketFactory: () => {
+        const socket = new ReconnectingSocket();
+        sockets.push(socket);
+        return socket as unknown as WebSocket;
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({}),
+    } as Response);
+    client.connect();
+    const firstSocket = sockets[0]!;
+    firstSocket.open();
+
+    const writableSession = botSession("converted-chat", {
+      botId: "research",
+      botLocked: true,
+    });
+    const readonlySession = {
+      ...writableSession,
+      readOnly: true,
+      botDeleted: true,
+    };
+    try {
+      const view = (session: typeof writableSession) => (
+        <ClientProvider client={client} token="tok" modelName={null}
+          ingressLimits={INGRESS_LIMITS} webuiCapabilities={[]}>
+          <ThreadShell session={session} title="Converted" onToggleSidebar={() => {}} />
+        </ClientProvider>
+      );
+      const backgroundHandler = vi.fn();
+      client.onChat("background-chat", backgroundHandler);
+      const rendered = render(view(writableSession));
+      await waitFor(() => {
+        expect(firstSocket.sent.map((frame) => JSON.parse(frame))).toEqual(expect.arrayContaining([
+          { type: "attach", chat_id: "converted-chat" },
+          { type: "attach", chat_id: "background-chat" },
+        ]));
+      });
+
+      rendered.rerender(view(readonlySession));
+      await screen.findByTestId("thread-readonly-notice");
+      await act(async () => {
+        firstSocket.receive({ event: "attached", chat_id: "converted-chat", live_turn_ids: [] });
+        firstSocket.drop();
+      });
+      await waitFor(() => expect(sockets.length).toBeGreaterThan(1));
+      const secondSocket = sockets.at(-1)!;
+      await act(async () => secondSocket.open());
+
+      expect(secondSocket.sent.map((frame) => JSON.parse(frame))).toEqual([
+        { type: "attach", chat_id: "background-chat" },
+      ]);
+      await act(async () => {
+        secondSocket.receive({ event: "message", chat_id: "background-chat", text: "still live" });
+      });
+      expect(backgroundHandler).toHaveBeenCalledWith(expect.objectContaining({ text: "still live" }));
+    } finally {
+      act(() => client.close());
+      fetchSpy.mockRestore();
+    }
   });
 
   it("updates an unlocked chat Bot and access mode through setBot", async () => {

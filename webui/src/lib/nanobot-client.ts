@@ -285,6 +285,8 @@ export class NanobotClient {
   private static readonly PENDING_INBOUND_MAX = 2000;
   private static readonly PENDING_TEMP_INBOUND_MAX = 20_000;
   private knownChats = new Set<string>();
+  /** Chats whose live handlers remain valid but must not be auto-attached after reconnect. */
+  private autoAttachSuppressedChats = new Set<string>();
   /** Temporary chats are connection-owned and intentionally not reattached. */
   private temporaryChatIds = new Set<string>();
   private readonly runs = new ClientRunLedger();
@@ -666,7 +668,7 @@ export class NanobotClient {
   }
 
   setBot(chatId: string, botId: string, accessMode?: BotAccessMode): void {
-    if (!this.temporaryChatIds.has(chatId)) this.knownChats.add(chatId);
+    if (!this.temporaryChatIds.has(chatId)) this.rememberChat(chatId);
     this.queueSend({
       type: "set_bot",
       chat_id: chatId,
@@ -920,10 +922,17 @@ export class NanobotClient {
 
   attach(chatId: string): void {
     if (this.temporaryChatIds.has(chatId)) return;
-    this.knownChats.add(chatId);
+    this.rememberChat(chatId);
     if (this.socket?.readyState === WS_OPEN) {
       this.queueSend({ type: "attach", chat_id: chatId });
     }
+  }
+
+  /** Stop automatic reattaches for one chat without discarding its live subscriptions. */
+  cancelAutoAttach(chatId: string): void {
+    if (this.temporaryChatIds.has(chatId)) return;
+    this.autoAttachSuppressedChats.add(chatId);
+    this.knownChats.delete(chatId);
   }
 
   async uploadBackground(file: File): Promise<void> {
@@ -1012,7 +1021,7 @@ export class NanobotClient {
   ): boolean {
     if (options?.userShell && this.socket?.readyState !== WS_OPEN) return false;
     const temporary = this.temporaryChatIds.has(chatId);
-    if (!temporary) this.knownChats.add(chatId);
+    if (!temporary) this.rememberChat(chatId);
     const frame: Outbound = {
       type: "message",
       chat_id: chatId,
@@ -1071,7 +1080,7 @@ export class NanobotClient {
 
   setWorkspaceScope(chatId: string, workspaceScope: WorkspaceScopePayload): void {
     if (this.temporaryChatIds.has(chatId)) return;
-    this.knownChats.add(chatId);
+    this.rememberChat(chatId);
     this.queueSend({
       type: "set_workspace_scope",
       chat_id: chatId,
@@ -1230,7 +1239,9 @@ export class NanobotClient {
     if (parsed.event === "ready") {
       this.upload = uploadCapability(parsed.upload);
       this.readyChatId = parsed.chat_id;
-      this.knownChats.add(parsed.chat_id);
+      if (!this.autoAttachSuppressedChats.has(parsed.chat_id)) {
+        this.knownChats.add(parsed.chat_id);
+      }
       for (const handler of this.readyHandlers) {
         try { handler(); } catch { /* One listener must not block another ready consumer. */ }
       }
@@ -1239,7 +1250,9 @@ export class NanobotClient {
 
     if (parsed.event === "attached") {
       const pending = this.pendingChatRequest;
-      const known = this.knownChats.has(parsed.chat_id) || this.temporaryChatIds.has(parsed.chat_id);
+      const suppressed = this.autoAttachSuppressedChats.has(parsed.chat_id);
+      const known = !suppressed
+        && (this.knownChats.has(parsed.chat_id) || this.temporaryChatIds.has(parsed.chat_id));
       const matches = pending?.phase === "sent" && parsed.request_id === pending.frame.request_id;
       if (matches) {
         clearTimeout(pending.timer);
@@ -1253,8 +1266,8 @@ export class NanobotClient {
       }
       if (parsed.temporary === true) {
         this.temporaryChatIds.add(parsed.chat_id);
-      } else {
-        this.knownChats.add(parsed.chat_id);
+      } else if (matches || !suppressed) {
+        this.rememberChat(parsed.chat_id);
       }
       const live = parsed.live_turn_ids;
       if (Array.isArray(live) && live.every((id) => typeof id === "string" && id.length > 0)) {
@@ -1555,6 +1568,11 @@ export class NanobotClient {
     for (const chatId of [...this.temporaryChatIds]) {
       this.forgetTemporaryChat(chatId);
     }
+  }
+
+  private rememberChat(chatId: string): void {
+    this.autoAttachSuppressedChats.delete(chatId);
+    this.knownChats.add(chatId);
   }
 
   private forgetTemporaryChat(chatId: string): void {

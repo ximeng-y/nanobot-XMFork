@@ -174,6 +174,7 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
     newChat = vi.fn();
     newTemporaryChat = vi.fn();
     attach = attachSpy;
+    cancelAutoAttach = vi.fn();
     setBot = setBotSpy;
     setWorkspaceScope = vi.fn();
     setSidebarState = vi.fn();

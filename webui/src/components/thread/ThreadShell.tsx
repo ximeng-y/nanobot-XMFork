@@ -442,8 +442,7 @@ export function ThreadShell({
     ? (botSession.botLocked ?? botSession.projectLocked ?? true)
     : false;
   const sourceChannel = botSession?.sourceChannel?.trim() || null;
-  const deletedBotSession = botSession?.botDeleted === true
-    || Boolean(botLocked && sessionBotId && deletedBotIds.has(sessionBotId));
+  const deletedBotSession = botSession?.botDeleted === true;
   const externalReadOnlySession = botSession?.readOnly === true
     && sourceChannel !== null
     && sourceChannel !== "websocket";
@@ -465,7 +464,8 @@ export function ThreadShell({
     ?? defaultBotId;
   const selectedBot = bots.find((bot) => bot.id === selectedBotId)
     ?? (createdBot?.id === selectedBotId ? createdBot : null);
-  const selectedBotUnavailable = selectedBotId !== defaultBotId
+  const selectedBotUnavailable = !botLocked
+    && selectedBotId !== defaultBotId
     && (!selectedBot || Boolean(selectedBot.deleted_at) || deletedBotIds.has(selectedBotId));
   const selectedBotAccessMode = botOverride?.accessMode
     ?? (session ? workspaceScope?.access_mode : draftBot?.accessMode ?? selectedBot?.access_mode)
@@ -485,9 +485,6 @@ export function ThreadShell({
       current && current.botId !== sessionBotId ? null : current
     ));
   }, [botLocked, sessionBotId]);
-  useEffect(() => {
-    if (readOnly) setMessageEditor(null);
-  }, [readOnly]);
   const mentionSessions = useMemo(
     () => sessions.filter((candidate) => candidate.key !== historyKey).map((candidate) => {
       const renamedTitle = titleOverrides[candidate.key]?.trim();
@@ -498,6 +495,11 @@ export function ThreadShell({
   const { client, getToken, ingressLimits, modelName, token, webuiCapabilities } = useClient();
   const [online, setOnline] = useState(client.status === "open");
   useEffect(() => client.onStatus((status) => setOnline(status === "open")), [client]);
+  useEffect(() => {
+    if (!readOnly) return;
+    setMessageEditor(null);
+    if (chatId) client.cancelAutoAttach(chatId);
+  }, [chatId, client, readOnly]);
   const selectBot = useCallback((bot: BotSummary) => {
     const accessMode = bot.access_mode;
     setBotOverride({ botId: bot.id, accessMode });

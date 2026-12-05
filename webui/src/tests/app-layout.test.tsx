@@ -1338,7 +1338,10 @@ describe("App layout", () => {
     await waitFor(() => expect(connectSpy).toHaveBeenCalled());
     await screen.findByRole("button", { name: "Current Bot: Default Bot" }, { timeout: 10_000 });
     const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
-    await user.click(within(sidebar).getByRole("button", { name: "New topic" }));
+    const globalNewTopic = within(sidebar).getByLabelText("New topic", {
+      selector: "button[aria-keyshortcuts]",
+    });
+    await user.click(globalNewTopic);
     await waitFor(() => expect(window.location.hash).toBe("#/new"));
     const welcome = await screen.findByTestId("bot-welcome-card");
     expect(within(welcome).getByRole("heading", { name: "Default Bot" })).toBeInTheDocument();

@@ -799,12 +799,12 @@ describe("ThreadShell", () => {
     const dialog = await screen.findByRole("dialog", { name: "Search" });
     const input = within(dialog).getByRole("textbox", { name: "Search" });
     fireEvent.change(input, { target: { value: "seeded history" } });
-    await within(dialog).findByText("Seeded history");
+    await within(dialog).findByRole("button", { name: /Seeded history$/ });
     const readsBeforeSearch = fetch.mock.calls.length;
     fireEvent.change(input, { target: { value: "fresh needle" } });
     expect(within(dialog).getByText("No matching topics.")).toBeInTheDocument();
     act(() => client._emitChat(chatId, { event: "message", chat_id: chatId, text: "Fresh needle from the live stream" }));
-    await within(dialog).findByText("Fresh needle from the live stream");
+    await within(dialog).findByRole("button", { name: /Fresh needle from the live stream$/ });
     expect(fetch).toHaveBeenCalledTimes(readsBeforeSearch);
   });
 

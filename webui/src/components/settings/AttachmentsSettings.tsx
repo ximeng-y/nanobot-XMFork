@@ -7,6 +7,7 @@ import {
   fetchManagedAttachments,
   previewManagedAttachmentDeletion,
   updateManagedAttachmentSettings,
+  updateUploadSettings,
   type WebUIMutationTransport,
 } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format-time";
@@ -16,6 +17,7 @@ import type {
   ManagedAttachmentDeletePreview,
   ManagedAttachmentSettings,
   ManagedAttachmentsPayload,
+  ManagedUploadSettings,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -30,6 +32,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { ToggleButton } from "@/components/ui/toggle-button";
 import {
+  RestartRequiredNotice,
   SettingsGroup,
   SettingsRow,
   SettingsSectionTitle,
@@ -39,6 +42,8 @@ import {
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 const DEFAULT_ORPHAN_DAYS = 30;
+// String() may emit exponent notation for very small byte counts.
+const DECIMAL_LITERAL = /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i;
 
 type CapacityUnit = "MiB" | "GiB";
 
@@ -50,7 +55,7 @@ type CapacityParse =
 function parseCapacity(value: string, unit: CapacityUnit): CapacityParse {
   const trimmed = value.trim();
   if (!trimmed) return { kind: "unlimited" };
-  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return { kind: "invalid" };
+  if (!DECIMAL_LITERAL.test(trimmed)) return { kind: "invalid" };
   const numeric = Number(trimmed);
   const bytes = numeric * (unit === "GiB" ? GIB : MIB);
   if (!Number.isFinite(numeric) || numeric <= 0 || !Number.isSafeInteger(bytes)) {
@@ -63,6 +68,26 @@ function capacityInputForBytes(bytes: number | null): { value: string; unit: Cap
   if (bytes === null) return { value: "", unit: "GiB" };
   if (bytes % GIB === 0) return { value: String(bytes / GIB), unit: "GiB" };
   return { value: String(bytes / MIB), unit: "MiB" };
+}
+
+function parsePositiveInteger(value: string): number | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const numeric = Number(trimmed);
+  return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : null;
+}
+
+function parseMiB(value: string): number | null {
+  const trimmed = value.trim();
+  if (!DECIMAL_LITERAL.test(trimmed)) return null;
+  const numeric = Number(trimmed);
+  const bytes = numeric * MIB;
+  return Number.isFinite(numeric) && numeric > 0 && Number.isSafeInteger(bytes) ? bytes : null;
+}
+
+function miBInput(bytes: number): string {
+  // Keep the exact quotient so values saved outside WebUI round-trip losslessly.
+  return String(bytes / MIB);
 }
 
 function formatBytes(bytes: number): string {
@@ -94,6 +119,17 @@ function samePolicy(
     && left.orphan_days === right.orphan_days;
 }
 
+function sameUploads(
+  left: ManagedUploadSettings,
+  right: ManagedUploadSettings,
+): boolean {
+  return left.max_count === right.max_count
+    && left.max_file_bytes === right.max_file_bytes
+    && left.max_total_bytes === right.max_total_bytes
+    && left.max_video_count === right.max_video_count
+    && left.max_video_bytes === right.max_video_bytes;
+}
+
 export function AttachmentsSettings({
   token,
   transport,
@@ -111,9 +147,18 @@ export function AttachmentsSettings({
   const [capacityUnit, setCapacityUnit] = useState<CapacityUnit>("GiB");
   const [autoCleanup, setAutoCleanup] = useState(false);
   const [orphanDays, setOrphanDays] = useState(String(DEFAULT_ORPHAN_DAYS));
+  const [uploadCount, setUploadCount] = useState("4");
+  const [uploadVideoCount, setUploadVideoCount] = useState("1");
+  const [uploadFileMiB, setUploadFileMiB] = useState("6");
+  const [uploadTotalMiB, setUploadTotalMiB] = useState("24");
+  const [uploadVideoMiB, setUploadVideoMiB] = useState("20");
   const [saving, setSaving] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [uploadsSaving, setUploadsSaving] = useState(false);
+  const [uploadsNotice, setUploadsNotice] = useState<string | null>(null);
+  const [uploadsError, setUploadsError] = useState<string | null>(null);
+  const [uploadsRestart, setUploadsRestart] = useState(false);
   const [preview, setPreview] = useState<ManagedAttachmentDeletePreview | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -130,23 +175,35 @@ export function AttachmentsSettings({
     setOrphanDays(String(policy.orphan_days));
   }, []);
 
+  const hydrateUploads = useCallback((uploads: ManagedUploadSettings) => {
+    setUploadCount(String(uploads.max_count));
+    setUploadVideoCount(String(uploads.max_video_count));
+    setUploadFileMiB(miBInput(uploads.max_file_bytes));
+    setUploadTotalMiB(miBInput(uploads.max_total_bytes));
+    setUploadVideoMiB(miBInput(uploads.max_video_bytes));
+  }, []);
+
   const applyPayload = useCallback((
     next: ManagedAttachmentsPayload,
-    hydratePolicy: boolean,
+    hydrate: { settings?: boolean; uploads?: boolean },
   ) => {
     setPayload(next);
-    if (hydratePolicy) hydrateSettings(next.settings);
+    if (hydrate.settings) hydrateSettings(next.settings);
+    if (hydrate.uploads) {
+      hydrateUploads(next.uploads);
+      setUploadsRestart(Boolean(next.requires_restart));
+    }
     const available = new Set(next.items.filter((item) => item.status !== "deleted").map((item) => item.id));
     setSelected((current) => new Set([...current].filter((id) => available.has(id))));
-  }, [hydrateSettings]);
+  }, [hydrateSettings, hydrateUploads]);
 
-  const loadAttachments = useCallback(async (hydratePolicy: boolean) => {
+  const loadAttachments = useCallback(async (hydrateForms: boolean) => {
     setLoading(true);
     setLoadError(null);
     try {
       const next = await fetchManagedAttachments(token);
       if (!mounted.current) return;
-      applyPayload(next, hydratePolicy);
+      applyPayload(next, { settings: hydrateForms, uploads: hydrateForms });
     } catch (error) {
       if (!mounted.current) return;
       setLoadError(errorMessage(error));
@@ -178,6 +235,27 @@ export function AttachmentsSettings({
   }, [autoCleanup, capacity, orphanDaysNumber, orphanDaysValid]);
   const settingsDirty = Boolean(
     payload && draftPolicy && !samePolicy(payload.settings, draftPolicy),
+  );
+  const uploadCountNumber = parsePositiveInteger(uploadCount);
+  const uploadVideoCountNumber = parsePositiveInteger(uploadVideoCount);
+  const uploadFileBytes = parseMiB(uploadFileMiB);
+  const uploadTotalBytes = parseMiB(uploadTotalMiB);
+  const uploadVideoBytes = parseMiB(uploadVideoMiB);
+  const uploadDraft: ManagedUploadSettings | null = (
+    uploadCountNumber === null
+    || uploadVideoCountNumber === null
+    || uploadFileBytes === null
+    || uploadTotalBytes === null
+    || uploadVideoBytes === null
+  ) ? null : {
+    max_count: uploadCountNumber,
+    max_file_bytes: uploadFileBytes,
+    max_total_bytes: uploadTotalBytes,
+    max_video_count: uploadVideoCountNumber,
+    max_video_bytes: uploadVideoBytes,
+  };
+  const uploadsDirty = Boolean(
+    payload && uploadDraft && !sameUploads(payload.uploads, uploadDraft),
   );
   const limitReached = Boolean(
     payload
@@ -216,7 +294,7 @@ export function AttachmentsSettings({
     try {
       const next = await updateManagedAttachmentSettings(transport, draftPolicy);
       if (!mounted.current) return;
-      applyPayload(next, true);
+      applyPayload(next, { settings: true });
       setSettingsNotice(t("settings.attachments.saved"));
     } catch (error) {
       if (!mounted.current) return;
@@ -225,6 +303,26 @@ export function AttachmentsSettings({
       }));
     } finally {
       if (mounted.current) setSaving(false);
+    }
+  };
+
+  const saveUploads = async () => {
+    if (!uploadDraft || !uploadsDirty) return;
+    setUploadsSaving(true);
+    setUploadsNotice(null);
+    setUploadsError(null);
+    try {
+      const next = await updateUploadSettings(transport, uploadDraft);
+      if (!mounted.current) return;
+      applyPayload(next, { uploads: true });
+      setUploadsNotice(t("settings.attachments.uploadsSaved"));
+    } catch (error) {
+      if (!mounted.current) return;
+      setUploadsError(t("settings.attachments.uploadsSaveFailed", {
+        error: errorMessage(error),
+      }));
+    } finally {
+      if (mounted.current) setUploadsSaving(false);
     }
   };
 
@@ -423,10 +521,151 @@ export function AttachmentsSettings({
                 type="button"
                 size="sm"
                 onClick={() => void saveSettings()}
-                disabled={!settingsDirty || !draftPolicy || saving || deleting}
+                disabled={!settingsDirty || !draftPolicy || saving || deleting || uploadsSaving}
               >
                 {saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
                 {saving ? t("settings.actions.saving") : t("settings.actions.save")}
+              </Button>
+            </div>
+          </section>
+
+          <section className="settings-stack">
+            <SettingsSectionTitle>{t("settings.attachments.uploadsTitle")}</SettingsSectionTitle>
+            <p className="settings-list-inset text-xs leading-5 text-muted-foreground">
+              {t("settings.attachments.uploadsDescription")}
+            </p>
+            <SettingsGroup>
+              <SettingsRow
+                title={t("settings.attachments.uploadCountTitle")}
+                description={t("settings.attachments.uploadCountDescription")}
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={uploadCount}
+                  aria-label={t("settings.attachments.uploadCountTitle")}
+                  aria-invalid={uploadCountNumber === null}
+                  onChange={(event) => {
+                    setUploadCount(event.target.value);
+                    setUploadsNotice(null);
+                    setUploadsError(null);
+                  }}
+                  className="w-24 text-right tabular-nums"
+                />
+              </SettingsRow>
+              <SettingsRow
+                title={t("settings.attachments.uploadVideoCountTitle")}
+                description={t("settings.attachments.uploadVideoCountDescription")}
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={uploadVideoCount}
+                  aria-label={t("settings.attachments.uploadVideoCountTitle")}
+                  aria-invalid={uploadVideoCountNumber === null}
+                  onChange={(event) => {
+                    setUploadVideoCount(event.target.value);
+                    setUploadsNotice(null);
+                    setUploadsError(null);
+                  }}
+                  className="w-24 text-right tabular-nums"
+                />
+              </SettingsRow>
+              <SettingsRow
+                title={t("settings.attachments.uploadFileSizeTitle")}
+                description={t("settings.attachments.uploadFileSizeDescription")}
+              >
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="number"
+                    min={0}
+                    step="any"
+                    inputMode="decimal"
+                    value={uploadFileMiB}
+                    aria-label={t("settings.attachments.uploadFileSizeTitle")}
+                    aria-invalid={uploadFileBytes === null}
+                    onChange={(event) => {
+                      setUploadFileMiB(event.target.value);
+                      setUploadsNotice(null);
+                      setUploadsError(null);
+                    }}
+                    className="w-24 text-right tabular-nums"
+                  />
+                  <span className="text-sm text-muted-foreground">MiB</span>
+                </div>
+              </SettingsRow>
+              <SettingsRow
+                title={t("settings.attachments.uploadTotalSizeTitle")}
+                description={t("settings.attachments.uploadTotalSizeDescription")}
+              >
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="number"
+                    min={0}
+                    step="any"
+                    inputMode="decimal"
+                    value={uploadTotalMiB}
+                    aria-label={t("settings.attachments.uploadTotalSizeTitle")}
+                    aria-invalid={uploadTotalBytes === null}
+                    onChange={(event) => {
+                      setUploadTotalMiB(event.target.value);
+                      setUploadsNotice(null);
+                      setUploadsError(null);
+                    }}
+                    className="w-24 text-right tabular-nums"
+                  />
+                  <span className="text-sm text-muted-foreground">MiB</span>
+                </div>
+              </SettingsRow>
+              <SettingsRow
+                title={t("settings.attachments.uploadVideoSizeTitle")}
+                description={t("settings.attachments.uploadVideoSizeDescription")}
+              >
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="number"
+                    min={0}
+                    step="any"
+                    inputMode="decimal"
+                    value={uploadVideoMiB}
+                    aria-label={t("settings.attachments.uploadVideoSizeTitle")}
+                    aria-invalid={uploadVideoBytes === null}
+                    onChange={(event) => {
+                      setUploadVideoMiB(event.target.value);
+                      setUploadsNotice(null);
+                      setUploadsError(null);
+                    }}
+                    className="w-24 text-right tabular-nums"
+                  />
+                  <span className="text-sm text-muted-foreground">MiB</span>
+                </div>
+              </SettingsRow>
+            </SettingsGroup>
+            {!uploadDraft ? (
+              <p role="alert" className="settings-list-inset text-xs text-destructive">
+                {t("settings.attachments.uploadsInvalid")}
+              </p>
+            ) : null}
+            {uploadsRestart ? (
+              <RestartRequiredNotice message={t("settings.attachments.uploadsRestartRequired")} />
+            ) : null}
+            <div className="flex min-h-10 flex-wrap items-center justify-between gap-3">
+              <div role={uploadsError ? "alert" : "status"} className="min-w-0 text-xs leading-5 text-muted-foreground">
+                <SettingsStatusMessage tone={uploadsError ? "danger" : uploadsNotice ? "accent" : undefined}>
+                  {uploadsError ?? uploadsNotice}
+                </SettingsStatusMessage>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                aria-label={`${t("settings.actions.save")} ${t("settings.attachments.uploadsTitle")}`}
+                onClick={() => void saveUploads()}
+                disabled={!uploadsDirty || !uploadDraft || uploadsSaving || saving || deleting}
+              >
+                {uploadsSaving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+                {uploadsSaving ? t("settings.actions.saving") : t("settings.actions.save")}
               </Button>
             </div>
           </section>

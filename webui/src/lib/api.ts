@@ -20,7 +20,9 @@ import type {
   ManagedAttachmentDeletePreview,
   ManagedAttachmentDeleteResult,
   ManagedAttachmentsPayload,
+  ManagedAttachmentsUpdateResult,
   ManagedAttachmentSettings,
+  ManagedUploadSettings,
   McpPresetsPayload,
   McpOAuthFlowPayload,
   MarketplaceProvider,
@@ -1050,6 +1052,23 @@ export function updateManagedAttachmentSettings(
       max_bytes: settings.max_bytes,
       auto_cleanup: settings.auto_cleanup,
       orphan_days: settings.orphan_days,
+    },
+  );
+}
+
+export function updateUploadSettings(
+  transport: WebUIMutationTransport,
+  settings: ManagedUploadSettings,
+): Promise<ManagedAttachmentsUpdateResult> {
+  return mutation<ManagedAttachmentsUpdateResult>(
+    transport,
+    "attachments.uploads.update",
+    {
+      max_count: settings.max_count,
+      max_file_bytes: settings.max_file_bytes,
+      max_total_bytes: settings.max_total_bytes,
+      max_video_count: settings.max_video_count,
+      max_video_bytes: settings.max_video_bytes,
     },
   );
 }

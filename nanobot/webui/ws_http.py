@@ -551,10 +551,19 @@ class GatewayHTTPHandler:
                         auto_cleanup=saved.auto_cleanup,
                         orphan_days=saved.orphan_days,
                     )
-                    result = await asyncio.to_thread(
-                        self.attachments.management_payload,
-                        pending_bytes=self.uploads.store.pending_bytes,
-                    )
+                    result = await asyncio.to_thread(self._managed_attachments_payload)
+                    return MutationResult.success(result)
+                if action == "attachments.uploads.update":
+                    from nanobot.webui.attachments import update_upload_limits
+
+                    try:
+                        await asyncio.to_thread(
+                            self.settings.config.update,
+                            lambda config: update_upload_limits(config, payload),
+                        )
+                    except ValueError as exc:
+                        return MutationResult.failure(400, str(exc))
+                    result = await asyncio.to_thread(self._managed_attachments_payload)
                     return MutationResult.success(result)
                 if action in _WEBUI_MUTATION_PATHS:
                     kind, _, operation = action.partition(".")
@@ -583,6 +592,20 @@ class GatewayHTTPHandler:
         except RuntimeMaintenanceError:
             return MutationResult.failure(503, "Gateway update is being verified. Retry shortly.")
         return MutationResult.failure(404, "unknown WebUI mutation action")
+
+    def _managed_attachments_payload(self) -> dict[str, object]:
+        from nanobot.webui.attachments import upload_limits_payload
+
+        payload = self.attachments.management_payload(
+            pending_bytes=self.uploads.store.pending_bytes,
+        )
+        uploads = upload_limits_payload(self.settings.config.load())
+        running = self.config.uploads
+        payload["uploads"] = uploads
+        payload["requires_restart"] = any(
+            value != getattr(running, key) for key, value in uploads.items()
+        )
+        return payload
 
     def _is_webui_mutation_path(self, path: str) -> bool:
         if path.startswith("/api/remote-instances/"):
@@ -625,10 +648,7 @@ class GatewayHTTPHandler:
         if got == "/api/attachments/managed":
             if not self.check_api_token(request):
                 return _http_error(401, "Unauthorized")
-            payload = await asyncio.to_thread(
-                self.attachments.management_payload,
-                pending_bytes=self.uploads.store.pending_bytes,
-            )
+            payload = await asyncio.to_thread(self._managed_attachments_payload)
             return _http_json_response(payload, extra_headers=_NO_STORE_HEADERS)
         if self.config.token_issue_path:
             issue_expected = _normalize_config_path(self.config.token_issue_path)

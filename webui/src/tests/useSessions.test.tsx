@@ -22,6 +22,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
 
 function fakeClient() {
   const sessionUpdateHandlers = new Set<(chatId: string, scope?: string) => void>();
+  const externalSessionUpdateHandlers = new Set<(sessionKey: string) => void>();
   return {
     status: "open" as const,
     defaultChatId: null as string | null,
@@ -35,6 +36,13 @@ function fakeClient() {
     },
     emitSessionUpdate: (chatId: string, scope?: string) => {
       for (const handler of sessionUpdateHandlers) handler(chatId, scope);
+    },
+    onExternalSessionUpdate: (handler: (sessionKey: string) => void) => {
+      externalSessionUpdateHandlers.add(handler);
+      return () => externalSessionUpdateHandlers.delete(handler);
+    },
+    emitExternalSessionUpdate: (sessionKey: string) => {
+      for (const handler of externalSessionUpdateHandlers) handler(sessionKey);
     },
     sendMessage: vi.fn(),
     newChat: vi.fn(),
@@ -124,6 +132,23 @@ describe("useSessions", () => {
       unmount();
       await vi.advanceTimersByTimeAsync(250);
       expect(api.listSessions).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes sessions after an external session update", async () => {
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    const client = fakeClient();
+    const { result, unmount } = renderHook(() => useSessions(), { wrapper: wrap(client) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    vi.useFakeTimers();
+    try {
+      client.emitExternalSessionUpdate("telegram:-100:topic-1");
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(api.listSessions).toHaveBeenCalledTimes(2);
+      unmount();
     } finally {
       vi.useRealTimers();
     }
@@ -449,6 +474,29 @@ describe("useSessions", () => {
     });
 
     expect(result.current.sessions[0]?.modelPreset).toBe("fast");
+  });
+
+  it("passes a Bot selection and stores its id on the optimistic draft", async () => {
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    const client = fakeClient();
+    client.newChat.mockResolvedValue("chat-bot");
+    const bot = { botId: "support", accessMode: "full" as const };
+
+    const { result } = renderHook(() => useSessions(), {
+      wrapper: wrap(client),
+    });
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => {
+      await result.current.createChat(null, "fast", bot);
+    });
+
+    expect(client.newChat).toHaveBeenCalledWith(60_000, null, bot);
+    expect(result.current.sessions[0]).toMatchObject({
+      botId: "support",
+      modelPreset: "fast",
+      projectLocked: false,
+    });
   });
 
   it("passes through WebUI transcript user media as images and media", async () => {

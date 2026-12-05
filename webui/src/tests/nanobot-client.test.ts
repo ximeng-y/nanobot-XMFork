@@ -2443,14 +2443,106 @@ describe("NanobotClient", () => {
         access_mode: "restricted",
         restrict_to_workspace: true,
       },
+      bot_id: "support",
+      bot_name: "Support Bot",
+      bot_deleted: false,
+      bot_locked: true,
+      read_only: true,
+      source_channel: "telegram",
     });
 
     expect(globalHandler).toHaveBeenCalledWith(
       "chat-title",
       "metadata",
       expect.objectContaining({ project_path: "/tmp/project" }),
+      {
+        botId: "support",
+        botName: "Support Bot",
+        botDeleted: false,
+        botLocked: true,
+        readOnly: true,
+        sourceChannel: "telegram",
+      },
     );
     expect(chatHandler).not.toHaveBeenCalled();
+  });
+
+  it("keeps external session updates outside chat dispatch and attachments", () => {
+    const client = new NanobotClient({
+      url: "ws://test",
+      reconnect: false,
+      socketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,
+    });
+    const externalHandler = vi.fn();
+    const sessionHandler = vi.fn();
+    const chatHandler = vi.fn();
+    client.onExternalSessionUpdate(externalHandler);
+    client.onSessionUpdate(sessionHandler);
+    client.onChat("telegram:-100:topic-1", chatHandler);
+    client.connect();
+    lastSocket().fakeOpen();
+    const sentAfterOpen = [...lastSocket().sent];
+
+    lastSocket().fakeMessage({
+      event: "session_updated",
+      session_key: "telegram:-100:topic-1",
+    });
+
+    expect(externalHandler).toHaveBeenCalledWith("telegram:-100:topic-1");
+    expect(sessionHandler).not.toHaveBeenCalled();
+    expect(chatHandler).not.toHaveBeenCalled();
+    expect(lastSocket().sent).toEqual(sentAfterOpen);
+  });
+
+  it("sends Bot selection for new, temporary, and existing chats", async () => {
+    const client = new NanobotClient({
+      url: "ws://test",
+      reconnect: false,
+      socketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,
+    });
+    const workspaceScope = {
+      project_path: "/tmp/project",
+      project_name: "project",
+      access_mode: "restricted" as const,
+    };
+    client.connect();
+    lastSocket().fakeOpen();
+
+    const regular = client.newChat(1_000, workspaceScope, {
+      botId: "support",
+      accessMode: "full",
+    });
+    expect(JSON.parse(lastSocket().sent.at(-1)!)).toEqual({
+      type: "new_chat",
+      bot_id: "support",
+      access_mode: "full",
+      request_id: expect.any(String),
+    });
+    lastSocket().fakeMessage({ event: "attached", chat_id: "regular", request_id: lastRequestId() });
+    await expect(regular).resolves.toBe("regular");
+
+    const temporary = client.newTemporaryChat(1_000, { botId: "assistant" });
+    expect(JSON.parse(lastSocket().sent.at(-1)!)).toEqual({
+      type: "new_temporary_chat",
+      bot_id: "assistant",
+      request_id: expect.any(String),
+    });
+    lastSocket().fakeMessage({ event: "attached", chat_id: "temporary", temporary: true, request_id: lastRequestId() });
+    await expect(temporary).resolves.toBe("temporary");
+
+    client.setBot("regular", "support");
+    expect(JSON.parse(lastSocket().sent.at(-1)!)).toEqual({
+      type: "set_bot",
+      chat_id: "regular",
+      bot_id: "support",
+    });
+    client.setBot("regular", "assistant", "restricted");
+    expect(JSON.parse(lastSocket().sent.at(-1)!)).toEqual({
+      type: "set_bot",
+      chat_id: "regular",
+      bot_id: "assistant",
+      access_mode: "restricted",
+    });
   });
 
   it("resolves newChat() via the server-assigned chat_id", async () => {

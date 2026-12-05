@@ -1580,7 +1580,7 @@ describe("webui API helpers", () => {
       json: async () => ({
         sessions: [
           {
-            key: "websocket:chat-1",
+            key: "telegram:-100:topic-1",
             created_at: "2026-05-01T10:00:00",
             updated_at: "2026-05-01T10:01:00",
             title: "优化 WebUI 标题",
@@ -1592,6 +1592,12 @@ describe("webui API helpers", () => {
               id: "handle_0123456789abcdef0123456789abcdef",
               name: "mira-0123456789",
             },
+            bot_id: "support",
+            bot_name: "Support Bot",
+            bot_deleted: false,
+            bot_locked: true,
+            read_only: true,
+            source_channel: "telegram",
           },
         ],
       }),
@@ -1599,7 +1605,7 @@ describe("webui API helpers", () => {
 
     await expect(listSessions("tok")).resolves.toMatchObject([
       {
-        key: "websocket:chat-1",
+        key: "telegram:-100:topic-1",
         title: "优化 WebUI 标题",
         projectLocked: true,
         preview: "",
@@ -1611,6 +1617,12 @@ describe("webui API helpers", () => {
           id: "handle_0123456789abcdef0123456789abcdef",
           name: "mira-0123456789",
         },
+        botId: "support",
+        botName: "Support Bot",
+        botDeleted: false,
+        botLocked: true,
+        readOnly: true,
+        sourceChannel: "telegram",
       },
     ]);
   });

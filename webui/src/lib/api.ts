@@ -70,6 +70,7 @@ import type {
   WebuiThreadTraceDetailPayload,
   WorkspaceScopePayload,
 } from "./types";
+import { readBotSessionFields, type BotSessionFields } from "./bot-session";
 import { fetchWithTimeout } from "./http";
 import { isSubagentTask } from "./subagent-tasks";
 
@@ -254,7 +255,7 @@ function normalizeSessionHandle(value: unknown): SessionHandle | null {
 export async function listSessions(
   token: string,
   base: string = "",
-): Promise<ChatSummary[]> {
+): Promise<Array<ChatSummary & BotSessionFields>> {
   type Row = {
     key: string;
     created_at: string | null;
@@ -268,6 +269,12 @@ export async function listSessions(
     workspace_scope?: WorkspaceScopePayload | null;
     project_locked?: boolean;
     handle?: SessionHandle | null;
+    bot_id?: string | null;
+    bot_name?: string | null;
+    bot_deleted?: boolean;
+    bot_locked?: boolean;
+    read_only?: boolean;
+    source_channel?: string;
   };
   const body = await request<{ sessions: Row[] }>(
     `${base}/api/sessions`,
@@ -291,6 +298,7 @@ export async function listSessions(
       workspaceScope: s.workspace_scope ?? null,
       projectLocked: s.project_locked ?? true,
       handle,
+      ...readBotSessionFields(s),
     };
   });
 }

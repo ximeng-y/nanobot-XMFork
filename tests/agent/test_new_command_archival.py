@@ -54,11 +54,18 @@ class TestNewCommandArchival:
         call_count = 0
         expected_runtime = loop.llm_runtime()
 
-        async def _failing_summarize(session, *, archive_end, runtime) -> None:
+        async def _failing_summarize(
+            session,
+            *,
+            archive_end,
+            runtime,
+            snapshot: bool,
+        ) -> None:
             nonlocal call_count
             assert runtime is expected_runtime
             assert session.key == "cli:test"
             assert archive_end == len(session.messages)
+            assert snapshot is True
             call_count += 1
 
         loop.consolidator.archive_session = _failing_summarize  # type: ignore[method-assign]
@@ -125,10 +132,17 @@ class TestNewCommandArchival:
         loop.sessions.save(session)
         expected_runtime = loop.llm_runtime()
 
-        async def _ok_summarize(session, *, archive_end, runtime) -> str:
+        async def _ok_summarize(
+            session,
+            *,
+            archive_end,
+            runtime,
+            snapshot: bool,
+        ) -> str:
             assert runtime is expected_runtime
             assert session.key == "cli:test"
             assert archive_end == len(session.messages)
+            assert snapshot is True
             return "Summary."
 
         loop.consolidator.archive_session = _ok_summarize  # type: ignore[method-assign]
@@ -155,10 +169,17 @@ class TestNewCommandArchival:
         release_archive = asyncio.Event()
         expected_runtime = loop.llm_runtime()
 
-        async def _slow_summarize(session, *, archive_end, runtime) -> str:
+        async def _slow_summarize(
+            session,
+            *,
+            archive_end,
+            runtime,
+            snapshot: bool,
+        ) -> str:
             assert runtime is expected_runtime
             assert session.key == "cli:test"
             assert archive_end == len(session.messages)
+            assert snapshot is True
             await release_archive.wait()
             archived.set()
             return "Summary."

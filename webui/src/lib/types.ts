@@ -481,10 +481,24 @@ export interface ManagedAttachmentSettings {
   orphan_days: number;
 }
 
+export interface ManagedUploadSettings {
+  max_count: number;
+  max_file_bytes: number;
+  max_total_bytes: number;
+  max_video_count: number;
+  max_video_bytes: number;
+}
+
 export interface ManagedAttachmentsPayload {
   items: ManagedAttachment[];
   usage: ManagedAttachmentsUsage;
   settings: ManagedAttachmentSettings;
+  uploads: ManagedUploadSettings;
+  requires_restart?: boolean;
+}
+
+export interface ManagedAttachmentsUpdateResult extends ManagedAttachmentsPayload {
+  requires_restart: boolean;
 }
 
 export interface AttachmentDeleteFailure {
@@ -666,6 +680,17 @@ export interface SessionModelOptions {
   codex_fast_mode: CodexFastMode | null;
 }
 
+export interface SessionMemoryState {
+  use_memory: boolean;
+  generate_memory: boolean;
+  started: boolean;
+  contributed: boolean;
+}
+
+export type SessionMemoryPatch = Partial<
+  Pick<SessionMemoryState, "use_memory" | "generate_memory">
+>;
+
 export interface ModelOptionsCapability {
   reasoning_effort: { default: string | null; values: string[] };
   codex_fast_mode?: { default: CodexFastMode; ultrafast_supported?: boolean };
@@ -684,6 +709,7 @@ export interface ChatSummary {
   /** Model preset persisted for this session; null means it still follows the global default. */
   modelPreset?: string | null;
   modelOptions?: SessionModelOptions;
+  sessionMemory?: SessionMemoryState;
   /** Unix epoch seconds when this session currently has a turn in flight. */
   runStartedAt?: number | null;
   /** Durable recovery state that needs attention after an interrupted turn. */
@@ -1759,6 +1785,7 @@ export type InboundEvent =
       live_turn_ids?: string[];
       recovery_state?: RecoveryState;
       usage?: TurnUsage;
+      session_memory?: SessionMemoryState;
     }
   | {
       event: "message_accepted";
@@ -2071,6 +2098,7 @@ export interface PromptIndex {
 export interface WebuiThreadPersistedPayload {
   schemaVersion: number;
   sessionKey?: string;
+  session_memory?: SessionMemoryState;
   savedAt?: string;
   /** Cheap server revision used for application-managed conditional revalidation. */
   revision?: string;
@@ -2150,6 +2178,7 @@ export type Outbound =
       user_shell?: true;
       model_options?: SessionModelOptions;
       workspace_scope?: WorkspaceScopePayload;
+      session_memory?: SessionMemoryPatch;
       turn_id?: string;
       /** Marks messages sent by the embedded WebUI, without changing the
        * generic websocket protocol for other clients. */

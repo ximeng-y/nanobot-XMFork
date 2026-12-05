@@ -105,6 +105,13 @@ class RuntimeModelChanged(AgentEvent):
     model_preset: str | None
 
 
+@dataclass(frozen=True)
+class SessionMemoryContributed(AgentEvent):
+    """A durable session wrote its first automatic memory contribution."""
+
+    session_key: str
+
+
 class RuntimeEventPublisher:
     """Convenience publisher for turn-scoped runtime events.
 

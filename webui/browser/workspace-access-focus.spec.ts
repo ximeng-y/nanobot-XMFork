@@ -14,6 +14,8 @@ async function openWithKeyboard(page: Page, trigger: Locator) {
   await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "Attach files" })).toBeFocused();
   await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Memory settings" })).toBeFocused();
+  await page.keyboard.press("Tab");
   await expect(trigger).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("menuitemradio", { name: "Default Permission" })).toBeFocused();

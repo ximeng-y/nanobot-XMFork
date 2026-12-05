@@ -9,6 +9,7 @@ import { ToastProvider } from "@/components/ui/toast";
 import { ComposerDraftStore } from "@/lib/composer-draft";
 import { encodeImage } from "@/lib/imageEncode";
 import { SESSION_DRAG_TYPE } from "@/lib/session-drag";
+import type { BotSummary } from "@/lib/bots-types";
 import type {
   ChatSummary,
   CliAppInfo,
@@ -36,25 +37,24 @@ function ThreadComposer(props: ComponentProps<typeof ProductionThreadComposer>) 
   return <ProductionThreadComposer ingressLimits={ingressLimits()} {...props} />;
 }
 
-function workspacePickerProps(scope: WorkspaceScopePayload) {
-  const resolvePath = (path: string) => path.startsWith("~/") ? `/Users/test/${path.slice(2)}` : path;
+function botSummary(overrides: Partial<BotSummary> = {}): BotSummary {
   return {
-    onLoadWorkspaceProjects: async () => ({
-      schema_version: 1,
-      default_access_mode: "default" as const,
-      default_scope: scope,
-      recent_projects: [],
-      favorite_projects: [],
-      controls: { can_change_project: true },
-    }),
-    onBrowseWorkspaceDirectories: async (path: string) => ({
-      path: resolvePath(path), parent: null, entries: [], partial: false,
-      truncated: false, host: "test-host", platform: "Linux",
-    }),
-    onResolveWorkspaceProject: async (path: string) => ({
-      path: resolvePath(path), name: path.replace(/\\/g, "/").split("/").filter(Boolean).pop() || path,
-    }),
-    onFavoriteWorkspaceProject: async () => [],
+    id: "default",
+    name: "Default Bot",
+    kind: "default",
+    channel_origin: null,
+    avatar: { type: "svg", file: "", seed: "default", version: "v1" },
+    default_model_preset: null,
+    default_model_missing: false,
+    access_mode: "restricted",
+    memory: { use_global: true, contribute_global: false, enable_local: false },
+    persona_summary: "Default persona",
+    bound_channels: [],
+    has_local_memory: false,
+    created_at: "2026-12-05T00:00:00Z",
+    updated_at: "2026-12-05T00:00:00Z",
+    deleted_at: null,
+    ...overrides,
   };
 }
 
@@ -1297,7 +1297,7 @@ describe("ThreadComposer", () => {
     expect(onWorkspaceScopeChange).not.toHaveBeenCalled();
   });
 
-  it.each(["thread", "hero"] as const)("places %s mobile permission opposite workspace below the composer", async (variant) => {
+  it.each(["thread", "hero"] as const)("places %s mobile Bot selector opposite permission below the composer", async (variant) => {
     vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
       matches: query === "(max-width: 639px)" || query.includes("pointer: coarse"),
       media: query,
@@ -1306,17 +1306,19 @@ describe("ThreadComposer", () => {
     })));
     vi.spyOn(HTMLFormElement.prototype, "getBoundingClientRect").mockReturnValue(rect({ width: 320, height: 160 }));
     const scope = { project_path: "/srv/workspace", project_name: "workspace", access_mode: "full" as const };
+    const defaultBot = botSummary();
+    const onBotSelect = vi.fn();
     const onWorkspaceScopeChange = vi.fn();
     const { container } = render(<ComposerUsagePopover context={{ contextTokens: 500, contextWindowTokens: 1000 }} rounds={[]}>
       {(renderContextUsage) => <ThreadComposer variant={variant} onSend={vi.fn()} workspaceScope={scope}
-        workspaceDefaultScope={scope} {...workspacePickerProps(scope)} workspaceControls={{ can_change_project: true }}
+        bots={[defaultBot]} selectedBot={defaultBot} onBotSelect={onBotSelect}
         onWorkspaceScopeChange={onWorkspaceScopeChange} renderContextUsage={renderContextUsage} />}
     </ComposerUsagePopover>);
     const meta = container.querySelector(".thread-composer-meta")!;
-    const workspace = screen.getByRole("button", { name: "Switch directory" });
+    const selector = screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" });
     const access = screen.getByRole("button", { name: "Workspace access mode: Full Access" });
     expect(container.querySelector(".thread-composer-surface")!.nextElementSibling).toBe(meta);
-    expect(meta.querySelector(".thread-composer-workspace-group")).toContainElement(workspace);
+    expect(meta.querySelector(".thread-composer-bot-group")).toContainElement(selector);
     expect(meta).toContainElement(access);
     const usage = screen.getByTestId("composer-context-usage");
     expect(meta).toContainElement(usage);
@@ -1327,6 +1329,7 @@ describe("ThreadComposer", () => {
     await user.click(access);
     await user.click(screen.getByRole("menuitemradio", { name: "Default Permission" }));
     expect(onWorkspaceScopeChange).toHaveBeenCalledWith(expect.objectContaining({ access_mode: "restricted" }));
+    expect(onBotSelect).not.toHaveBeenCalled();
   });
 
   it.each(["handle tap", "Escape"])("opens narrow context usage as a bottom sheet and restores interaction after %s", async (dismissal) => {
@@ -1440,283 +1443,82 @@ describe("ThreadComposer", () => {
     expect(onWorkspaceScopeChange).toHaveBeenCalledTimes(2);
   });
 
-  it("opens project selection in a searchable dialog", async () => {
-    const user = userEvent.setup();
-    const onWorkspaceScopeChange = vi.fn();
-    const defaultScope = {
-      project_path: "/Users/test/.nanobot/workspace",
-      project_name: "workspace",
-      access_mode: "restricted" as const,
-      restrict_to_workspace: true,
-    };
-    render(
-      <ThreadComposer
-        onSend={vi.fn()}
-        placeholder="Ask anything..."
-        variant="hero"
-        workspaceScope={{
-          ...defaultScope,
-          access_mode: "full",
-          restrict_to_workspace: false,
-        }}
-        workspaceDefaultScope={defaultScope}
-        {...workspacePickerProps(defaultScope)}
-        workspaceControls={{ can_change_project: true, can_browse_directories: true, can_resolve_project: true }}
-        onWorkspaceScopeChange={onWorkspaceScopeChange}
-      />,
-    );
-
-    await user.click(screen.getByRole("button", { name: "Switch directory" }));
-
-    expect(await screen.findByRole("button", { name: "/Users/test/.nanobot/workspace" })).toBeInTheDocument();
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /^Edit path:/ }));
-    const input = screen.getByRole("combobox");
-    fireEvent.change(input, { target: { value: "relative/project" } });
-    expect(screen.queryByRole("option", { name: "relative/project" })).not.toBeInTheDocument();
-    expect(onWorkspaceScopeChange).not.toHaveBeenCalled();
-
-    fireEvent.change(input, { target: { value: "/Users/test/project-alpha" } });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeEnabled());
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
-
-    expect(onWorkspaceScopeChange).toHaveBeenCalledWith(expect.objectContaining({
-      project_path: "/Users/test/project-alpha",
-      project_name: "project-alpha",
-      access_mode: "full",
-      restrict_to_workspace: false,
-    }));
-
-    await user.click(screen.getByRole("button", { name: "Switch directory" }));
-    await user.click(screen.getByRole("button", { name: /^Edit path:/ }));
-    const reopenedInput = await screen.findByRole("combobox");
-    fireEvent.change(reopenedInput, { target: { value: "~/Pictures/Photos" } });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeEnabled());
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
-
-    expect(onWorkspaceScopeChange).toHaveBeenLastCalledWith(expect.objectContaining({
-      project_path: "/Users/test/Pictures/Photos",
-      project_name: "Photos",
-      access_mode: "full",
-      restrict_to_workspace: false,
-    }));
-  });
-
-  it.each([
-    ["Windows", "D:\\Users\\test\\.nanobot\\workspace", "D:\\path\\to\\project"],
-    ["Windows UNC", "\\\\server\\share\\workspace", "\\\\server\\share\\project"],
-    ["macOS", "/Users/test/.nanobot/workspace", "/Users/name/project"],
-    ["Linux", "/home/test/.nanobot/workspace", "/home/name/project"],
-  ])("accepts a %s project path", async (_, projectPath, selectedPath) => {
-    const user = userEvent.setup();
-    const onWorkspaceScopeChange = vi.fn();
-    const defaultScope = {
-      project_path: projectPath,
-      project_name: "workspace",
-      access_mode: "restricted" as const,
-      restrict_to_workspace: true,
-    };
-
-    render(
-      <ThreadComposer
-        onSend={vi.fn()}
-        placeholder="Ask anything..."
-        variant="hero"
-        workspaceScope={defaultScope}
-        workspaceDefaultScope={defaultScope}
-        {...workspacePickerProps(defaultScope)}
-        workspaceControls={{ can_change_project: true }}
-        onWorkspaceScopeChange={onWorkspaceScopeChange}
-      />,
-    );
-
-    await user.click(screen.getByRole("button", { name: "Switch directory" }));
-
-    fireEvent.change(await screen.findByRole("combobox"), { target: { value: selectedPath } });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeEnabled());
-    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
-    await waitFor(() => expect(onWorkspaceScopeChange).toHaveBeenCalledWith(expect.objectContaining({ project_path: selectedPath })));
-  });
-
-  it("locks project selection independently of the editable permission menu", async () => {
-    const user = userEvent.setup();
-    const onWorkspaceScopeChange = vi.fn();
-    const defaultScope = {
-      project_path: "/Users/test/.nanobot/workspace",
-      project_name: "workspace",
-      access_mode: "full" as const,
-      restrict_to_workspace: false,
-    };
-    const composer = (workspaceControlsHidden: boolean, variant: "hero" | "thread" = "hero", workspaceProjectLocked = false) => (
-      <ThreadComposer
-        onSend={vi.fn()}
-        placeholder="Ask anything..."
-        variant={variant}
-        workspaceControlsHidden={workspaceControlsHidden}
-        workspaceProjectLocked={workspaceProjectLocked}
-        workspaceScope={defaultScope}
-        workspaceDefaultScope={defaultScope}
-        {...workspacePickerProps(defaultScope)}
-        workspaceControls={{ can_change_project: true }}
-        onWorkspaceScopeChange={onWorkspaceScopeChange}
-      />
-    );
-    const { container, rerender } = render(composer(false));
-    const trigger = screen.getByRole("button", { name: "Switch directory" });
-    expect(trigger).toHaveTextContent("workspace");
-    const access = screen.getByRole("button", { name: "Workspace access mode: Full Access" });
-    const footer = container.querySelector(".thread-composer-footer-primary")!;
-    expect(Array.from(footer.querySelectorAll("button"))).toEqual([
-      screen.getByRole("button", { name: "Attach files" }), access,
-    ]);
-    const meta = container.querySelector(".thread-composer-meta")!;
-    expect(meta).toContainElement(trigger);
-    expect(container.querySelector(".thread-composer-surface")!.nextElementSibling).toBe(meta);
-    rerender(composer(true));
-    expect(screen.queryByRole("button", { name: "Switch directory" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Workspace access mode: Full Access" })).not.toBeInTheDocument();
-    rerender(composer(false));
-    expect(screen.getByRole("button", { name: "Switch directory" })).toBeEnabled();
-    rerender(composer(false, "thread"));
-    expect(screen.getByRole("button", { name: "Switch directory" })).toBeEnabled();
-    rerender(composer(false, "thread", true));
-    expect(screen.queryByRole("button", { name: "Switch directory" })).not.toBeInTheDocument();
-    const accessAfterLock = screen.getByRole("button", { name: "Workspace access mode: Full Access" });
-    await user.click(accessAfterLock);
-    await user.click(screen.getByRole("menuitemradio", { name: "Default Permission" }));
-    expect(onWorkspaceScopeChange).toHaveBeenCalledWith({
-      ...defaultScope, access_mode: "restricted", restrict_to_workspace: true,
-    });
-    rerender(composer(true, "thread", true));
-    expect(screen.queryByText("workspace")).not.toBeInTheDocument();
-  });
-
-  it("keeps the inline permission menu and directory picker mounted across composer widths", () => {
+  it("keeps the Bot selector and inline permission menu mounted across composer widths", () => {
     let width = 390;
     vi.stubGlobal("innerWidth", width);
     vi.spyOn(HTMLFormElement.prototype, "getBoundingClientRect").mockImplementation(() => rect({ width, height: 160 }));
-    const defaultScope = { project_path: "/srv/workspace", project_name: "workspace", access_mode: "full" as const };
+    const defaultScope = { project_path: "/srv/workspace", project_name: "workspace", access_mode: "restricted" as const };
+    const defaultBot = botSummary();
     const { container } = render(<ThreadComposer variant="hero" onSend={vi.fn()} workspaceScope={defaultScope}
-      workspaceDefaultScope={defaultScope}
-        {...workspacePickerProps(defaultScope)} workspaceControls={{ can_change_project: true }} onWorkspaceScopeChange={vi.fn()} />);
+      bots={[defaultBot]} selectedBot={defaultBot} onBotSelect={vi.fn()} onWorkspaceScopeChange={vi.fn()} />);
     const input = screen.getByRole("textbox");
     const row = container.querySelector(".thread-composer-meta")!;
-    const trigger = screen.getByRole("button", { name: "Switch directory" });
-    const access = screen.getByRole("button", { name: "Workspace access mode: Full Access" });
-    expect(row.querySelector(".thread-composer-workspace-group")).toContainElement(trigger);
+    const selector = screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" });
+    const access = screen.getByRole("button", { name: "Workspace access mode: Default Permission" });
+    expect(row.querySelector(".thread-composer-bot-group")).toContainElement(selector);
     expect(container.querySelector(".thread-composer-footer-primary")).toContainElement(access);
     width = 800;
     vi.stubGlobal("innerWidth", width);
     fireEvent(window, new Event("resize"));
     expect(container.querySelector(".thread-composer-meta")).toBe(row);
-    expect(screen.getByRole("button", { name: "Switch directory" })).toBe(trigger);
-    expect(screen.getByRole("button", { name: "Workspace access mode: Full Access" })).toBe(access);
+    expect(screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" })).toBe(selector);
+    expect(screen.getByRole("button", { name: "Workspace access mode: Default Permission" })).toBe(access);
     expect(screen.getByRole("textbox")).toBe(input);
   });
 
-  it("browses and selects the connected host's project in one dialog on a native client", async () => {
+  it("selects and creates Bots from the composer", async () => {
     const user = userEvent.setup();
-    const onWorkspaceScopeChange = vi.fn();
-    const defaultScope = {
-      project_path: "/Users/test/.nanobot/workspace",
-      project_name: "workspace",
-      access_mode: "full" as const,
-      restrict_to_workspace: false,
-    };
-    const project = { path: `${defaultScope.project_path}/project`, name: "project" };
-    const onBrowseWorkspaceDirectories = vi.fn((rawPath: string) => {
-      const path = rawPath.replace(/\/$/, "");
-      return Promise.resolve({
-        path, parent: path === defaultScope.project_path ? "/Users/test/.nanobot" : defaultScope.project_path,
-        entries: path === defaultScope.project_path ? [project] : [],
-        truncated: false, host: "dev-mac", platform: "Darwin",
-      });
-    });
-    const onResolveWorkspaceProject = vi.fn().mockResolvedValue(project);
-    Object.defineProperty(window, "nanobotHost", {
-      configurable: true,
-      value: {
-        getRuntimeInfo: vi.fn(),
-        restartEngine: vi.fn(),
-        openLogs: vi.fn(),
-        exportDiagnostics: vi.fn(),
-      },
-    });
-
+    const defaultBot = botSummary();
+    const researchBot = botSummary({ id: "research", name: "Research Bot", access_mode: "full" });
+    const onBotSelect = vi.fn();
+    const onCreateBot = vi.fn();
     render(
       <ThreadComposer
         onSend={vi.fn()}
-        placeholder="Ask anything..."
         variant="hero"
-        workspaceScope={defaultScope}
-        workspaceDefaultScope={defaultScope}
-        {...workspacePickerProps(defaultScope)}
-        workspaceControls={{
-          can_change_project: true,
-          can_browse_directories: true,
-          can_resolve_project: true,
-        }}
-        onBrowseWorkspaceDirectories={onBrowseWorkspaceDirectories}
-        onResolveWorkspaceProject={onResolveWorkspaceProject}
-        onWorkspaceScopeChange={onWorkspaceScopeChange}
+        bots={[defaultBot, researchBot]}
+        selectedBot={defaultBot}
+        onBotSelect={onBotSelect}
+        onCreateBot={onCreateBot}
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Switch directory" }));
-    expect(screen.getByRole("dialog", { name: "Choose directory" })).toBeInTheDocument();
-    await user.click(await screen.findByRole("option", { name: project.path }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeEnabled());
-    expect(onWorkspaceScopeChange).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose directory" })).not.toBeInTheDocument());
-    expect(onResolveWorkspaceProject).toHaveBeenCalledWith(project.path);
-    expect(onWorkspaceScopeChange).toHaveBeenCalledWith(expect.objectContaining({
-      project_path: project.path,
-      project_name: project.name,
-      access_mode: "full",
-      restrict_to_workspace: false,
-    }));
+    await user.click(screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" }));
+    await user.click(screen.getByRole("menuitemradio", { name: /Research Bot/ }));
+    expect(onBotSelect).toHaveBeenCalledWith(researchBot);
+    await user.click(screen.getByRole("button", { name: "Choose Bot. Current: Default Bot" }));
+    await user.click(screen.getByRole("menuitem", { name: "New Bot" }));
+    expect(onCreateBot).toHaveBeenCalledOnce();
   });
 
-  it("preserves Full Access when selecting an entered host path", async () => {
+  it("locks only the Bot selector while keeping permission changes available", async () => {
     const user = userEvent.setup();
+    const defaultBot = botSummary({ access_mode: "full" });
     const onWorkspaceScopeChange = vi.fn();
-    const defaultScope = {
-      project_path: "/srv/nanobot/workspace",
-      project_name: "workspace",
-      access_mode: "full" as const,
-      restrict_to_workspace: false,
-    };
     render(
       <ThreadComposer
         onSend={vi.fn()}
-        placeholder="Ask anything..."
         variant="hero"
-        workspaceScope={defaultScope}
-        workspaceDefaultScope={defaultScope}
-        {...workspacePickerProps(defaultScope)}
-        workspaceControls={{
-          can_change_project: true,
+        workspaceScope={{
+          project_path: "/srv/workspace",
+          project_name: "workspace",
+          access_mode: "full",
+          restrict_to_workspace: false,
         }}
+        bots={[defaultBot]}
+        selectedBot={defaultBot}
+        onBotSelect={vi.fn()}
+        botSelectionLocked
         onWorkspaceScopeChange={onWorkspaceScopeChange}
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Switch directory" }));
-
-    expect(await screen.findByRole("combobox")).toBeInTheDocument();
-
-    fireEvent.change(screen.getByRole("combobox"), {
-      target: { value: "/srv/nas-project" },
-    });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeEnabled());
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
-
+    expect(screen.getByRole("button", { name: "Current Bot: Default Bot" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Workspace access mode: Full Access" }));
+    await user.click(screen.getByRole("menuitemradio", { name: "Default Permission" }));
     expect(onWorkspaceScopeChange).toHaveBeenCalledWith(expect.objectContaining({
-      project_path: "/srv/nas-project",
-      access_mode: "full",
-      restrict_to_workspace: false,
+      access_mode: "restricted",
+      restrict_to_workspace: true,
     }));
   });
 

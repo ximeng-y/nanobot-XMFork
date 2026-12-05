@@ -211,14 +211,14 @@ def _build_sync_tools(source: MemoryStore, destination: MemoryStore) -> Any:
     file_states = FileStates()
     writable_files = [destination.memory_file, destination.user_file]
 
-    tools.register(ReadFileTool(
+    tools.register(ReadFileTool(  # pyright: ignore[reportAbstractUsage]
         workspace=destination.memory_dir,
         allowed_dir=destination.memory_dir,
         extra_read_allowed_dirs=[source.memory_dir],
         file_states=file_states,
     ))
     for tool_type in (EditFileTool, WriteFileTool, ApplyPatchTool):
-        tools.register(tool_type(
+        tools.register(tool_type(  # pyright: ignore[reportAbstractUsage]
             workspace=destination.memory_dir,
             allowed_dir=destination.wiki_dir,
             extra_write_allowed_files=writable_files,

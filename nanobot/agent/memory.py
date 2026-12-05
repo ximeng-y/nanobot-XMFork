@@ -79,7 +79,7 @@ class MemoryStore:
         self.wiki_dir = workspace / MEMORY_WIKI_PATH
         self.history_file = workspace / MEMORY_JOURNAL_PATH
         self.legacy_history_file = self.memory_dir / "HISTORY.md"
-        self.soul_file = workspace / "SOUL.md"
+        self.soul_file: Path | None = workspace / "SOUL.md"
         self.persona_file: Path | None = None
         self.user_file = workspace / "USER.md"
         self._cursor_file = workspace / MEMORY_CURSOR_PATH
@@ -723,7 +723,7 @@ class MemoryStore:
             workspace / "AGENTS.md" if self.layout == "bot" else None
         )
         if self.layout == "legacy":
-            editable_files.append(self.soul_file)
+            editable_files.append(cast(Path, self.soul_file))
         else:
             extra_read_dirs.append(skills_dir)
         if persona_file is not None:

@@ -234,7 +234,16 @@ def onboard(
         workspace_path.mkdir(parents=True, exist_ok=True)
         console.print(f"[green]✓[/green] Created workspace at {workspace_path}")
 
-    sync_workspace_templates(workspace_path)
+    from nanobot.agent.bot_runtime import migrate_bot_workspace
+
+    workspace_registry = migrate_bot_workspace(
+        workspace_path,
+        default_access_mode=(
+            "restricted" if loaded_config.tools.restrict_to_workspace else "full"
+        ),
+    )
+    if workspace_registry is None:
+        sync_workspace_templates(workspace_path)
 
     webui_cmd = "nanobot webui"
     if explicit_config:

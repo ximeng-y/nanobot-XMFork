@@ -20,7 +20,7 @@ from nanobot.config.paths import (
     MEMORY_JOURNAL_PATH,
     get_media_dir,
 )
-from nanobot.security.workspace_access import current_tool_workspace
+from nanobot.security.workspace_access import current_scope_read_grants, current_tool_workspace
 from nanobot.security.workspace_policy import (
     WorkspaceBoundaryError,
     resolve_allowed_path,
@@ -537,8 +537,12 @@ class WorkspaceFiles:
     def _read_path(self, path: str | Path, *, include_file_grants: bool = True) -> Path:
         workspace, root = self._roots()
         extra_roots: list[Path] = []
+        extra_files: list[Path] = []
         if root is not None:
             extra_roots = [get_media_dir(), *self._read_dirs]
+            scope_roots, scope_files = current_scope_read_grants()
+            extra_roots.extend(scope_roots)
+            extra_files.extend(scope_files)
             if self._workspace is not None:
                 try:
                     extra_roots.extend(self._plugin_skill_roots(self._workspace, resolve_path(path, workspace)))
@@ -549,7 +553,11 @@ class WorkspaceFiles:
             workspace=workspace,
             allowed_root=root,
             extra_allowed_roots=extra_roots,
-            extra_allowed_files=self._read_files if root is not None and include_file_grants else (),
+            extra_allowed_files=(
+                (*self._read_files, *extra_files)
+                if root is not None and include_file_grants
+                else ()
+            ),
         )
         return _require_visible(target, _FILE_EXCLUSIONS.get())
 

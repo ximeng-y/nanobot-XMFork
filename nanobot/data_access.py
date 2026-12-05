@@ -29,7 +29,7 @@ _DATA_STORES = (
     "whatsapp-auth", "weixin", "matrix-store", "linear", "mochat", "cli-apps/installed.json",
 )
 _WORKSPACE_STORES = (
-    ".nanobot", "memory", "skills", "sessions", "cron", "triggers",
+    ".agents", ".nanobot", "memory", "skills", "sessions", "cron", "triggers",
     "AGENTS.md", "TOOLS.md", "SOUL.md", "USER.md", "HEARTBEAT.md",
 )
 _MAX_RESERVATION_BYTES = 16 * 1024 * 1024
@@ -221,7 +221,29 @@ def _canonical_roots(paths: Iterable[str | Path]) -> tuple[str, ...]:
     return tuple(sorted(roots))
 
 
-def profile_data_paths(*, home: Path, data_dir: Path, config: Path, workspace: Path) -> tuple[Path, ...]:
+def _registered_bot_dirs(workspace: Path) -> tuple[Path, ...]:
+    """Discover all active and deleted Bot stores for receipt/backup coverage."""
+    try:
+        from nanobot.bots import BotRegistry
+    except ModuleNotFoundError as exc:
+        if exc.name == "nanobot.bots":
+            return ()
+        raise
+    registry = BotRegistry(workspace)
+    return tuple(
+        registry.bot_dir(profile.id)
+        for profile in registry.list(include_deleted=True)
+    )
+
+
+def profile_data_paths(
+    *,
+    home: Path,
+    data_dir: Path,
+    config: Path,
+    workspace: Path,
+    bot_dirs: Iterable[str | Path] = (),
+) -> tuple[Path, ...]:
     """One store inventory for runtime leases and scoped update backups.
 
     Keep store symlinks visible here: backup must reject them, not silently expand
@@ -233,12 +255,21 @@ def profile_data_paths(*, home: Path, data_dir: Path, config: Path, workspace: P
         config, home / "history" / "cli_history", home / "sessions",
         *(data_dir / name for name in _DATA_STORES),
         *(workspace / name for name in _WORKSPACE_STORES),
+        *_registered_bot_dirs(workspace),
+        *(Path(path) for path in bot_dirs),
     ))
 
 
 @contextmanager
-def profile_data_access(*, home: Path, data_dir: Path, config: Path, workspace: Path,
-                        grant: DataStartupGrant | None = None) -> Generator[None]:
+def profile_data_access(
+    *,
+    home: Path,
+    data_dir: Path,
+    config: Path,
+    workspace: Path,
+    grant: DataStartupGrant | None = None,
+    bot_dirs: Iterable[str | Path] = (),
+) -> Generator[None]:
     """Lease current stores without expanding an older updater's startup grant.
 
     Protocol 1 predates the delivery store. That owner is lazy and cannot open
@@ -247,7 +278,13 @@ def profile_data_access(*, home: Path, data_dir: Path, config: Path, workspace: 
     migration or delivery write is permitted before activation. New updaters
     include it in the ordinary full backup/reservation scope.
     """
-    paths = profile_data_paths(home=home, data_dir=data_dir, config=config, workspace=workspace)
+    paths = profile_data_paths(
+        home=home,
+        data_dir=data_dir,
+        config=config,
+        workspace=workspace,
+        bot_dirs=bot_dirs,
+    )
     delivery = (data_dir / "delivery").absolute()
     legacy = tuple(path for path in paths if path != delivery)
     if grant is not None:

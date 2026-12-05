@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 import uuid
 import warnings
 from collections.abc import Awaitable, Callable, Collection, Mapping
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -14,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 from loguru import logger
 
+from nanobot.agent.bot_runtime import bot_turn_context
 from nanobot.agent.hook import AgentHook, AgentHookContext
 from nanobot.agent.hooks import create_file_edit_activity_hook
 from nanobot.agent.runner import AgentCheckpoint, AgentRunner, AgentRunSpec
@@ -40,6 +43,7 @@ from nanobot.config.network import NetworkConfig
 from nanobot.config.schema import AgentDefaults, ToolsConfig
 from nanobot.context_sources import without_source_capture
 from nanobot.events import AgentEvent, EventSink
+from nanobot.execution.files import exclude_file_paths
 from nanobot.llm_usage.context import LLMUsageSource, current_llm_usage_source
 from nanobot.providers.base import LLMProvider, ToolCallRequest
 from nanobot.security.workspace_access import (
@@ -54,6 +58,7 @@ from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.prompt_templates import render_template
 
 if TYPE_CHECKING:
+    from nanobot.agent.bot_runtime import BotTurnBinding
     from nanobot.agent.memory import Consolidator
 
 
@@ -97,6 +102,7 @@ class _SubagentTask:
     origin: _SubagentOrigin
     origin_message_id: str | None = None
     workspace_scope: WorkspaceScope | None = None
+    bot: BotTurnBinding | None = None
     announce: bool = True
     begun: bool = False
     suppress_notice: bool = False
@@ -583,7 +589,7 @@ class SubagentManager:
         session_key: str | None, origin_message_id: str | None,
         temperature: float | None, workspace_scope: WorkspaceScope | None,
         runtime: LLMRuntime | None, *, announce: bool, origin_turn_id: str | None,
-        session_policy: SessionPolicy | None,
+        session_policy: SessionPolicy | None, bot: BotTurnBinding | None = None,
     ) -> _SubagentTask:
         self.bus.admission.check()
         if runtime is None:
@@ -623,6 +629,15 @@ class SubagentManager:
                 child.add_message("user", task)
         finally:
             self._admitting -= 1
+        if bot is not None:
+            identity = bot.identity_metadata(locked=True, channel=origin_channel)
+            child.metadata.update(identity)
+            if self.sessions is not None:
+                await self.sessions.sessions.state.update_metadata(
+                    child.key,
+                    identity,
+                    expected_generation=child.generation,
+                )
         if self._closed:
             if self.sessions is not None:
                 await self.sessions.sessions.state.delete(child.key, expected_generation=child.generation)
@@ -637,6 +652,7 @@ class SubagentManager:
             },
             origin_message_id=origin_message_id,
             workspace_scope=workspace_scope,
+            bot=bot,
             announce=announce,
         )
         self._tasks[task_id] = record
@@ -663,13 +679,14 @@ class SubagentManager:
         runtime: LLMRuntime | None = None,
         origin_turn_id: str | None = None,
         session_policy: SessionPolicy | None = None,
+        bot: BotTurnBinding | None = None,
     ) -> str:
         """Start background work and route its terminal result to the parent."""
         try:
             record = await self._create_task(
                 task, label, origin_channel, origin_chat_id, session_key,
                 origin_message_id, temperature, workspace_scope, runtime, announce=True, origin_turn_id=origin_turn_id,
-                session_policy=session_policy,
+                session_policy=session_policy, bot=bot,
             )
         except SubagentControlError as exc:
             return ToolResult.error(f"Error: {exc}")
@@ -691,13 +708,14 @@ class SubagentManager:
         runtime: LLMRuntime | None = None,
         origin_turn_id: str | None = None,
         session_policy: SessionPolicy | None = None,
+        bot: BotTurnBinding | None = None,
     ) -> str:
         """Wait for the same task lifecycle without a background notice."""
         try:
             record = await self._create_task(
                 task, label, origin_channel, origin_chat_id, session_key,
                 origin_message_id, temperature, workspace_scope, runtime, announce=False, origin_turn_id=origin_turn_id,
-                session_policy=session_policy,
+                session_policy=session_policy, bot=bot,
             )
         except SubagentControlError as exc:
             return ToolResult.error(f"Error: {exc}")
@@ -813,7 +831,12 @@ class SubagentManager:
             cfg.restrict_to_workspace = workspace_scope.restrict_to_workspace
         # Construct from the agent workspace; the bound scope below supplies the project cwd.
         tools = self._build_tools(tools_config=cfg, exec_manager=record.exec_manager)
-        system_prompt = self._build_subagent_prompt(workspace=root)
+        system_prompt = self._build_subagent_prompt(
+            workspace=root,
+            bot=record.bot,
+            channel=origin["channel"],
+            has_cron=tools.has("cron"),
+        )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             *record.session.get_history(),
@@ -849,17 +872,32 @@ class SubagentManager:
             log_content=record.session.policy.log_content,
         ))
 
-        request_token = bind_request_context(RequestContext(
-            channel=origin["channel"],
-            chat_id=origin["chat_id"],
-            message_id=origin_message_id,
-            session_key=record.session.key,
-            runtime=runtime,
-            log_content=record.session.policy.log_content,
-            persist_session=record.session.policy.persist,
-        ))
-        token = bind_workspace_scope(workspace_scope) if workspace_scope is not None else None
-        try:
+        with ExitStack() as task_scope_stack:
+            task_scope_stack.callback(reset_request_context, bind_request_context(RequestContext(
+                channel=origin["channel"],
+                chat_id=origin["chat_id"],
+                message_id=origin_message_id,
+                session_key=record.session.key,
+                runtime=runtime,
+                workspace=root,
+                workspace_scope=workspace_scope,
+                bot_id=record.bot.bot_id if record.bot is not None else None,
+                bot_name=record.bot.bot_name if record.bot is not None else None,
+                log_content=record.session.policy.log_content,
+                persist_session=record.session.policy.persist,
+            )))
+            if workspace_scope is not None:
+                task_scope_stack.callback(reset_workspace_scope, bind_workspace_scope(workspace_scope))
+            if record.bot is not None:
+                task_scope_stack.enter_context(bot_turn_context(record.bot))
+                if record.bot.memory_exclusions:
+                    task_scope_stack.enter_context(
+                        exclude_file_paths(*record.bot.memory_exclusions)
+                    )
+                if record.bot.memory_write_exclusions:
+                    task_scope_stack.enter_context(
+                        exclude_file_paths(*record.bot.memory_write_exclusions, writes_only=True)
+                    )
             tool_definitions = tools.get_definitions()
             consolidate_history = partial(
                 self.consolidator.summarize_transcript,
@@ -897,10 +935,6 @@ class SubagentManager:
                 consolidate_provider_compaction=consolidate_provider_compaction,
                 events=events,
             ))
-        finally:
-            if token is not None:
-                reset_workspace_scope(token)
-            reset_request_context(request_token)
         status.usage = result.usage
         if result.messages:
             record.session.messages = activity.transcript(result.messages)
@@ -985,11 +1019,51 @@ class SubagentManager:
         await self.bus.publish_inbound(msg)
         logger.debug("Subagent [{}] announced result to {}:{}", task_id, origin['channel'], origin['chat_id'])
 
-    def _build_subagent_prompt(self, workspace: Path | None = None) -> str:
+    def _build_subagent_prompt(
+        self,
+        workspace: Path | None = None,
+        *,
+        bot: BotTurnBinding | None = None,
+        channel: str | None = None,
+        has_cron: bool = True,
+    ) -> str:
         from nanobot.agent.skills import SkillsLoader
 
         agent_workspace = self.workspace.expanduser().resolve()
         project_workspace = workspace.expanduser().resolve() if workspace else agent_workspace
+        if bot is not None and bot.context_builder is not None:
+            prompt_context = bot.context_builder
+            prompt_kwargs: dict[str, Any] = {
+                "channel": channel,
+                "workspace": project_workspace,
+                "include_memory": bot.include_memory,
+                "has_cron": has_cron,
+            }
+            if "include_persona" in inspect.signature(
+                prompt_context.build_system_prompt
+            ).parameters:
+                prompt_kwargs["include_persona"] = bot.include_persona
+            bot_prompt = prompt_context.build_system_prompt(**prompt_kwargs)
+            memory_store = bot.local_store or bot.global_store
+            memory_dir = getattr(memory_store, "memory_dir", None)
+            role_prompt = render_template(
+                "agent/subagent_system.md",
+                workspace=str(project_workspace),
+                agent_workspace=str(project_workspace),
+                history_log=(
+                    str(Path(memory_dir) / "history.jsonl")
+                    if memory_dir is not None
+                    else ""
+                ),
+                memory_wiki=(
+                    str(Path(memory_dir) / "wiki")
+                    if memory_dir is not None
+                    else ""
+                ),
+                skills_summary="",
+            )
+            return f"{bot_prompt}\n\n---\n\n{role_prompt}"
+
         skills_summary = SkillsLoader(
             self.workspace,
             disabled_skills=self.disabled_skills,
@@ -1004,6 +1078,11 @@ class SubagentManager:
             workspace=str(project_workspace),
             agent_workspace=str(agent_workspace),
             history_log=history_log,
+            memory_wiki=(
+                f"{agent_workspace}/memory/wiki"
+                if agent_workspace != project_workspace
+                else "memory/wiki"
+            ),
             skills_summary=skills_summary or "",
         )
 

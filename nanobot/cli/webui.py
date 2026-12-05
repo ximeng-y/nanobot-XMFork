@@ -180,7 +180,16 @@ def webui(
 
     workspace_path = get_workspace_path(setup_config.workspace_path)
     workspace_path.mkdir(parents=True, exist_ok=True)
-    sync_workspace_templates(workspace_path, silent=True)
+    from nanobot.agent.bot_runtime import migrate_bot_workspace
+
+    workspace_registry = migrate_bot_workspace(
+        workspace_path,
+        default_access_mode=(
+            "restricted" if setup_config.tools.restrict_to_workspace else "full"
+        ),
+    )
+    if workspace_registry is None:
+        sync_workspace_templates(workspace_path, silent=True)
 
     runtime_config = resolved_webui_config
     effective_gateway_port = gateway_port if gateway_port is not None else runtime_config.gateway.port

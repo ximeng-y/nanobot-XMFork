@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import os
 import time
 import weakref
@@ -20,7 +21,14 @@ from loguru import logger
 from nanobot.agent import context as agent_context
 from nanobot.agent import model_presets as preset_helpers
 from nanobot.agent.autocompact import AutoCompact
-from nanobot.agent.context import ContextBuilder, PersistedPromptContextResolver, TranscriptInput
+from nanobot.agent.bot_runtime import (
+    BotLockedError,
+    BotRuntimeError,
+    BotRuntimeResolver,
+    BotTurnBinding,
+    bot_turn_context,
+)
+from nanobot.agent.context import ContextBuilder, TranscriptInput
 from nanobot.agent.cron_turns import CronTurnCoordinator
 from nanobot.agent.execution_policy import ExecutionControlError, ExecutionPolicy, ExecutionScope
 from nanobot.agent.hook import AgentHook, AgentTurnHookFactory
@@ -79,12 +87,20 @@ from nanobot.runtime_context import (
 )
 from nanobot.security.workspace_access import (
     WORKSPACE_SCOPE_METADATA_KEY,
+    WorkspaceScope,
     WorkspaceScopeResolver,
     bind_workspace_scope,
     reset_workspace_scope,
 )
 from nanobot.session import turn_continuation
 from nanobot.session.automation_turns import automation_history_overrides
+from nanobot.session.bot_identity import (
+    BOT_LOCKED_METADATA_KEY,
+    bot_identity_is_locked,
+    mark_trusted_bot_id,
+    trusted_bot_id_from_metadata,
+)
+from nanobot.session.keys import channel_base_name, is_dream_session
 from nanobot.session.conversation import (
     CONVERSATION_OPERATION_META,
     CONVERSATION_REPLAY_NODE_META,
@@ -198,6 +214,7 @@ class TurnContext:
     hooks: list[AgentHook] = field(default_factory=list)
     hook_factories: list[AgentTurnHookFactory] = field(default_factory=list)
     tools: ToolRegistry | None = None
+    bot: BotTurnBinding | None = None
 
     turn_wall_started_at: float = field(default_factory=time.time)
     run_started_at: float = field(init=False, repr=False)
@@ -338,6 +355,7 @@ class AgentLoop:
         topic_model_preset: str | None = None,
         background_model_loader: preset_helpers.BackgroundModelLoader | None = None,
         single_preset_snapshot_loader: preset_helpers.SinglePresetSnapshotLoader | None = None,
+        bot_runtime: BotRuntimeResolver | None = None,
     ):
         from nanobot.config.schema import ToolsConfig
 
@@ -404,6 +422,11 @@ class AgentLoop:
             default_workspace=workspace,
             default_restrict_to_workspace=restrict_to_workspace,
         )
+        self.bot_runtime = (
+            bot_runtime
+            if bot_runtime is not None and bot_runtime.enabled
+            else None
+        )
         self._start_time = time.time()
         self._extra_hooks: list[AgentHook] = hooks or []
         self._hook_factories: list[AgentTurnHookFactory] = hook_factories or []
@@ -420,15 +443,16 @@ class AgentLoop:
         self.tools = tool_registry if tool_registry is not None else ToolRegistry()
         self._exec_session_manager = ExecSessionManager()
         self.runner = AgentRunner()
-        self.consolidator = Consolidator(
-            store=self.context.memory,
-            sessions=self.sessions,
-            build_messages=self._build_compaction_messages,
-            get_tool_definitions=self.tools.get_definitions,
-            resolve_prompt_context=PersistedPromptContextResolver(
-                workspace_scopes=self.workspace_scopes,
-            ),
-        )
+        consolidator_kwargs: dict[str, Any] = {
+            "store": self.context.memory,
+            "sessions": self.sessions,
+            "build_messages": self._build_compaction_messages,
+            "get_tool_definitions": self.tools.get_definitions,
+            "resolve_prompt_context": self._resolve_persisted_prompt_context,
+        }
+        if "archive_targets" in inspect.signature(Consolidator).parameters:
+            consolidator_kwargs["archive_targets"] = self._archive_targets_for_session
+        self.consolidator = Consolidator(**consolidator_kwargs)
         self.subagents = SubagentManager(
             workspace=workspace,
             bus=bus,
@@ -483,6 +507,48 @@ class AgentLoop:
         if builtin_assembly is not None:
             self.execution_policy = builtin_assembly(self.sessions, self.bus, self.tools, self.commands)
         self._register_default_tools(provider_snapshot_loader=provider_snapshot_loader)
+
+    def _archive_targets_for_session(
+        self,
+        session_key: str,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> tuple[Any, ...]:
+        """Resolve archive stores at the consolidation boundary, not at startup."""
+        if self.bot_runtime is None or is_dream_session(session_key):
+            return ()
+        session = self.sessions.state.peek_header(session_key)
+        if session is None or not session.policy.persist:
+            return ()
+        return self.bot_runtime.archive_targets_for_session(session_key, metadata)
+
+    def _resolve_persisted_prompt_context(
+        self,
+        session: Session,
+    ) -> tuple[str | None, Path]:
+        """Restore the Bot prompt workspace when no inbound message is available."""
+        channel = channel_base_name(session.key)
+        if self.bot_runtime is not None:
+            try:
+                binding = self.bot_runtime.latest_binding_for_session(
+                    session.metadata,
+                    channel=channel,
+                    session_key=session.key,
+                    messages=session.messages,
+                    include_memory=True,
+                )
+                return channel, binding.bot_dir
+            except BotRuntimeError:
+                logger.warning(
+                    "Persisted session {} no longer resolves to an active Bot; "
+                    "using the shared maintenance scope",
+                    session.key,
+                )
+        scope = self.workspace_scopes.for_turn(
+            channel=channel,
+            message_metadata=None,
+            session_metadata=session.metadata,
+        )
+        return channel, scope.project_path
 
     @classmethod
     def from_config(
@@ -598,6 +664,118 @@ class AgentLoop:
             self.topic_model_preset = selection.topic_model_preset
         self._background_model_refresh_required = False
 
+    def _context_for_bot(self, ctx: TurnContext) -> ContextBuilder:
+        """Return the immutable prompt builder captured for this turn."""
+        if ctx.bot is not None and ctx.bot.context_builder is not None:
+            return cast(ContextBuilder, ctx.bot.context_builder)
+        return self.context
+
+    def _effective_turn_scope(
+        self,
+        ctx: TurnContext,
+    ) -> WorkspaceScope:
+        if ctx.bot is not None:
+            return ctx.bot.workspace_scope
+        return self.workspace_scopes.default()
+
+    def _capture_bot_binding(
+        self,
+        *,
+        session: Session,
+        msg: InboundMessage,
+        session_key: str,
+        ephemeral: bool,
+    ) -> BotTurnBinding | None:
+        if self.bot_runtime is None:
+            return None
+        if is_dream_session(session_key):
+            dream_binding = self.bot_runtime.current_dream_binding()
+            if dream_binding is not None:
+                return dream_binding
+        # ``allow_memory`` is an internal Dream import escape hatch. User-facing
+        # temporary chats must always stay ephemeral, even if a caller sets it.
+        temporary = bool(
+            ephemeral
+            and not (is_dream_session(session_key) and session.policy.allow_memory)
+        )
+        include_memory = bool(session.policy.include_memory and not temporary)
+        return self.bot_runtime.resolve_for_turn(
+            session.metadata,
+            channel=msg.channel,
+            session_key=session_key,
+            message_metadata=msg.metadata,
+            messages=session.messages,
+            temporary=temporary,
+            include_memory=include_memory,
+            include_persona=session.policy.include_persona,
+        )
+
+    async def _persist_bot_header(
+        self,
+        *,
+        session: Session,
+        binding: BotTurnBinding,
+        channel: str,
+        external: bool,
+    ) -> None:
+        """Persist the non-transcript identity header without locking a draft."""
+        locked = not external and bot_identity_is_locked(session.metadata, session.messages)
+        self.bot_runtime.apply_session_identity(
+            session.metadata,
+            binding,
+            locked=locked,
+            channel=channel,
+        )
+        if not session.policy.persist or not session.persisted:
+            return
+        updates = {
+            key: value
+            for key, value in session.metadata.items()
+            if key in {
+                "bot_id",
+                "bot_name_snapshot",
+                "workspace_scope",
+                BOT_LOCKED_METADATA_KEY,
+                "_nanobot_bot_channel",
+            }
+        }
+        try:
+            await self.sessions.state.update_metadata(
+                session.key,
+                updates,
+                expected_generation=session.generation,
+            )
+        except Exception:
+            # A session header is an optimization for commands; the first
+            # user-message commit remains the durable lock boundary.
+            logger.exception("Could not persist Bot identity header for {}", session.key)
+
+    async def _bot_binding_for_message(
+        self,
+        msg: InboundMessage,
+        session_key: str,
+    ) -> BotTurnBinding | None:
+        """Resolve the same Bot identity for commands handled outside a turn."""
+        if self.bot_runtime is None:
+            return None
+        session = self.sessions.state.peek_header(session_key)
+        if session is None:
+            session = await self.sessions.state.read(session_key)
+        if session is None:
+            return self.bot_runtime.resolve_for_turn(
+                {},
+                channel=msg.channel,
+                session_key=session_key,
+                message_metadata=msg.metadata,
+                temporary=True,
+            )
+        return self._capture_bot_binding(
+            session=session,
+            msg=msg,
+            session_key=session_key,
+            ephemeral=not session.policy.persist,
+        )
+
     def _resolve_session_runtime(
         self,
         session: Session,
@@ -627,18 +805,53 @@ class AgentLoop:
         *,
         recover_removed: bool = True,
         input_metadata: Mapping[str, Any] | None = None,
+        bot: BotTurnBinding | None = None,
     ) -> LLMRuntime:
         """Capture this input's choices independently of later session updates."""
         selection = SessionModelPreset.from_metadata(session.metadata)
-        runtime = self._resolve_session_runtime(session, selection.base_preset, recover_removed=recover_removed)
-        if runtime is None:
-            await self.sessions.state.update_metadata(
-                session.key,
-                {},
-                remove=SESSION_MODEL_KEYS,
-                expected_generation=session.generation,
+        desired_preset = selection.base_preset
+        bot_fallback = (
+            bot.default_model_preset
+            if bot is not None and bot.default_model_preset and not bot.default_model_missing
+            else None
+        )
+        if desired_preset is None:
+            desired_preset = bot_fallback
+        try:
+            runtime = (
+                self.runtime_resolver.resolve_preset(desired_preset)
+                if desired_preset is not None
+                else self.llm_runtime()
             )
-            return self.llm_runtime()
+        except KeyError:
+            if not recover_removed or desired_preset in self.runtime_resolver.model_presets:
+                raise
+            logger.warning(
+                "Session '{}' references removed model preset '{}'; falling back{}",
+                session.key,
+                desired_preset,
+                " to the Bot default" if bot_fallback else " to the global default",
+            )
+            if selection.base_preset is not None:
+                for key in SESSION_MODEL_KEYS:
+                    session.metadata.pop(key, None)
+                await self.sessions.state.update_metadata(
+                    session.key,
+                    {},
+                    remove=SESSION_MODEL_KEYS,
+                    expected_generation=session.generation,
+                )
+            runtime = (
+                self.runtime_resolver.resolve_preset(bot_fallback)
+                if bot_fallback is not None
+                else self.llm_runtime()
+            )
+        if desired_preset is None and bot is not None and bot.default_model_missing:
+            logger.warning(
+                "Bot '{}' references missing model preset '{}'; using the global default",
+                bot.bot_id,
+                bot.default_model_preset,
+            )
         options = (
             ModelOptions.parse(input_metadata[INBOUND_META_MODEL_OPTIONS])
             if input_metadata is not None and INBOUND_META_MODEL_OPTIONS in input_metadata
@@ -798,7 +1011,14 @@ class AgentLoop:
         session_summary: SessionSummary | None = None,
         workspace: Path | None = None,
     ) -> list[dict[str, Any]]:
-        return self.context.build_messages(
+        context = None
+        if self.bot_runtime is not None:
+            if workspace is not None:
+                context = self.bot_runtime.context_for_workspace(workspace)
+            else:
+                binding = self.bot_runtime.current_turn_binding()
+                context = binding.context_builder if binding is not None else None
+        return (context or self.context).build_messages(
             history=history,
             current_message=current_message,
             channel=channel,
@@ -843,6 +1063,7 @@ class AgentLoop:
         msg: InboundMessage,
         session: Session,
         runtime_context_blocks: list[RuntimeContextBlock] | None = None,
+        bot: BotTurnBinding | None = None,
         **kwargs: Any,
     ) -> bool:
         if not turn_continuation.should_persist_user_message(msg.metadata):
@@ -855,6 +1076,14 @@ class AgentLoop:
         content_value = cast(object, msg.content)
         has_text = isinstance(content_value, str) and content_value.strip()
         if has_text or media_paths or runtime_context_blocks:
+            if bot is not None and self.bot_runtime is not None:
+                external = self.bot_runtime.session_is_external(msg.channel)
+                self.bot_runtime.apply_session_identity(
+                    session.metadata,
+                    bot,
+                    locked=not external and not bot.temporary,
+                    channel=msg.channel,
+                )
             extra = input_history_metadata(msg) | ({"media": list(media_paths)} if media_paths else {}) | agent_context.session_extra(msg.metadata)
             extra.update(kwargs)
             if HIDDEN_HISTORY_META in msg.metadata:
@@ -865,7 +1094,13 @@ class AgentLoop:
                 text = text_override
             extra.update(automation_extra)
             user_content = await self.runner.prepare_prompt(
-                self.context.build_user_content, text, image_paths=media_paths,
+                (
+                    cast(ContextBuilder, bot.context_builder).build_user_content
+                    if bot is not None and bot.context_builder is not None
+                    else self.context.build_user_content
+                ),
+                text,
+                image_paths=media_paths,
             ) if media_paths else text
             if isinstance(user_content, list) and session.policy.persist:
                 user_content = await shield_and_drain(asyncio.to_thread(
@@ -926,11 +1161,15 @@ class AgentLoop:
                     {REQUEST_ORIGIN_METADATA_KEY: origin},
                     expected_generation=ctx.session.generation,
                 )
-        scope = await self.runner.prepare_prompt(
-            self.workspace_scopes.for_turn,
-            channel=ctx.delivery.route.channel,
-            message_metadata=_prompt_scope_metadata(ctx.msg.metadata),
-            session_metadata=_prompt_scope_metadata(ctx.session.metadata),
+        scope = (
+            ctx.bot.workspace_scope
+            if ctx.bot is not None
+            else await self.runner.prepare_prompt(
+                self.workspace_scopes.for_turn,
+                channel=ctx.delivery.route.channel,
+                message_metadata=_prompt_scope_metadata(ctx.msg.metadata),
+                session_metadata=_prompt_scope_metadata(ctx.session.metadata),
+            )
         )
         return RequestContext(
             channel=ctx.delivery.route.channel,
@@ -946,6 +1185,8 @@ class AgentLoop:
             turn_id=origin["turn_id"],
             workspace=scope.project_path,
             workspace_scope=scope,
+            bot_id=ctx.bot.bot_id if ctx.bot is not None else None,
+            bot_name=ctx.bot.bot_name if ctx.bot is not None else None,
             log_content=ctx.session.policy.log_content and not ctx.ephemeral,
             persist_session=ctx.session.policy.persist and not ctx.ephemeral,
             can_receive_background_results=self._running,
@@ -959,7 +1200,12 @@ class AgentLoop:
         return await self._resolve_runtime_context_for_request(
             ctx.request_context,
             ctx.tools if ctx.tools is not None else self.tools,
-            include_memory=ctx.session.policy.include_memory,
+            include_memory=(
+                ctx.bot.include_memory
+                if ctx.bot is not None
+                else ctx.session.policy.include_memory
+            ),
+            context=self._context_for_bot(ctx),
         )
 
     async def _resolve_runtime_context_for_request(
@@ -968,6 +1214,7 @@ class AgentLoop:
         tools: ToolRegistry,
         *,
         include_memory: bool,
+        context: ContextBuilder | None = None,
     ) -> list[RuntimeContextBlock]:
         providers = [
             *tools.get_runtime_context_providers(),
@@ -976,9 +1223,10 @@ class AgentLoop:
         blocks = runtime_context_blocks_from_metadata(request.metadata)
         blocks.extend(await resolve_runtime_context(providers, request))
         text = request.original_user_text or ""
+        prompt_context = context or self.context
         skill_context = (
             await self.runner.prepare_prompt(
-                self.context.build_explicit_skill_context, text,
+                prompt_context.build_explicit_skill_context, text,
                 include_memory=include_memory, has_cron=tools.has("cron"),
             )
             if "$" in text else None
@@ -1025,6 +1273,7 @@ class AgentLoop:
 
         async def dispatch_and_publish() -> None:
             _, automation_metadata = automation_history_overrides(msg.metadata)
+            bot = await self._bot_binding_for_message(msg, msg.session_key)
             ctx = CommandContext(
                 msg=msg, session=None, key=msg.session_key, raw=raw, loop=self,
                 is_user_turn=(
@@ -1032,6 +1281,7 @@ class AgentLoop:
                     and msg.sender_id != "subagent" and not automation_metadata
                     and not turn_continuation.internal_continuation_inbound(msg.metadata)
                 ),
+                bot=bot,
             )
             result = await dispatch_fn(ctx)
             if isinstance(result, CommandExpansion):
@@ -1172,6 +1422,8 @@ class AgentLoop:
         runtime: LLMRuntime,
         session: Session | None,
         tools: ToolRegistry,
+        context: ContextBuilder | None = None,
+        bot: BotTurnBinding | None = None,
     ) -> dict[str, Any] | None:
         # Commands and independent turns retain their own worker and completion.
         if not self._can_inject_message(message):
@@ -1181,8 +1433,9 @@ class AgentLoop:
         if image_paths:
             content, image_paths = reference_non_image_attachments(content, image_paths)
             image_paths = image_paths or None
+        prompt_context = context or self.context
         user_content = await self.runner.prepare_prompt(
-            self.context.build_user_content, content, image_paths=image_paths,
+            prompt_context.build_user_content, content, image_paths=image_paths,
         ) if image_paths else content
         row: dict[str, Any] = {
             "role": "user", "content": user_content,
@@ -1197,15 +1450,39 @@ class AgentLoop:
         if message.is_user_input:
             active_session_key = session.key if session is not None else request.session_key
             route = self.turn_delivery_factory.input_route(message, active_session_key or message.session_key)
-            scope = await self.runner.prepare_prompt(
-                self.workspace_scopes.for_turn,
-                channel=route.channel,
-                message_metadata=_prompt_scope_metadata(metadata),
-                session_metadata=_prompt_scope_metadata(session.metadata) if session is not None else None,
-            )
+            if request.bot_id is not None and self.bot_runtime is not None:
+                incoming_bot_id = trusted_bot_id_from_metadata(metadata)
+                if (
+                    incoming_bot_id is not None
+                    and incoming_bot_id != request.bot_id
+                    and not self.bot_runtime.session_is_external(route.channel)
+                ):
+                    return None
+                if session is not None:
+                    current_binding = self._capture_bot_binding(
+                        session=session,
+                        msg=message,
+                        session_key=active_session_key or message.session_key,
+                        ephemeral=bot.temporary if bot is not None else False,
+                    )
+                    if current_binding is None or current_binding.bot_id != request.bot_id:
+                        return None
+                    bot = current_binding
+                scope = request.workspace_scope
+            else:
+                scope = await self.runner.prepare_prompt(
+                    self.workspace_scopes.for_turn,
+                    channel=route.channel,
+                    message_metadata=_prompt_scope_metadata(metadata),
+                    session_metadata=(
+                        _prompt_scope_metadata(session.metadata)
+                        if session is not None
+                        else None
+                    ),
+                )
             # A follow-up cannot inherit another input's tool authority.
             # Leave it for the FIFO worker to run with its own scope.
-            if scope != request.workspace_scope:
+            if scope is None or scope != request.workspace_scope:
                 return None
             pending_request = RequestContext(
                 channel=route.channel,
@@ -1221,12 +1498,23 @@ class AgentLoop:
                 turn_id=request.turn_id,
                 workspace=scope.project_path,
                 workspace_scope=request.workspace_scope,
+                bot_id=request.bot_id,
+                bot_name=request.bot_name,
                 log_content=request.log_content,
             )
             blocks = await self._resolve_runtime_context_for_request(
                 pending_request,
                 tools,
-                include_memory=session is None or session.policy.include_memory,
+                include_memory=(
+                    bot.include_memory
+                    if bot is not None
+                    else session is None or session.policy.include_memory
+                ),
+                context=(
+                    cast(ContextBuilder, bot.context_builder)
+                    if bot is not None and bot.context_builder is not None
+                    else prompt_context
+                ),
             )
             row["content"], runtime_marker = append_runtime_context(user_content, blocks)
             if runtime_marker is not None:
@@ -1283,6 +1571,7 @@ class AgentLoop:
         provider_state: ProviderConversationState | None = None,
         initial_message: InboundMessage | None = None,
         commit_session: bool = True,
+        bot: BotTurnBinding | None = None,
     ) -> AgentRunResult:
         self._sync_subagent_runtime_limits()
 
@@ -1301,22 +1590,52 @@ class AgentLoop:
         )
         active_session_key = session.key if session else request_ctx.session_key
         consolidation_session_key = active_session_key or "agent:transient"
+        is_dream_turn = (active_session_key or "").startswith("dream:")
         request_metadata = request_ctx.metadata
-        effective_scope = await self.runner.prepare_prompt(
-            self.workspace_scopes.for_turn,
-            channel=request_ctx.channel,
-            message_metadata=_prompt_scope_metadata(request_metadata),
-            session_metadata=_prompt_scope_metadata(session.metadata) if session is not None else None,
+        effective_scope = (
+            bot.workspace_scope
+            if bot is not None
+            else await self.runner.prepare_prompt(
+                self.workspace_scopes.for_turn,
+                channel=request_ctx.channel,
+                message_metadata=_prompt_scope_metadata(request_metadata),
+                session_metadata=(
+                    _prompt_scope_metadata(session.metadata)
+                    if session is not None
+                    else None
+                ),
+            )
         )
-        include_memory = session is None or session.policy.include_memory
+        include_memory = (
+            bot.include_memory
+            if bot is not None
+            else session is None or session.policy.include_memory
+        )
+        include_persona = (
+            bot.include_persona
+            if bot is not None
+            else session is None or session.policy.include_persona
+        )
         effective_tools = tools if tools is not None else self.tools
         has_cron = effective_tools.has("cron")
+        prompt_context = (
+            cast(ContextBuilder, bot.context_builder)
+            if bot is not None and bot.context_builder is not None
+            else self.context
+        )
+        transcript_kwargs: dict[str, Any] = {
+            "channel": request_ctx.channel,
+            "workspace": effective_scope.project_path,
+            "include_memory": include_memory,
+            "has_cron": has_cron,
+        }
+        if "include_persona" in inspect.signature(
+            prompt_context.build_transcript
+        ).parameters:
+            transcript_kwargs["include_persona"] = include_persona
         transcript_builder = partial(
-            self.context.build_transcript,
-            channel=request_ctx.channel,
-            workspace=effective_scope.project_path,
-            include_memory=include_memory,
-            has_cron=has_cron,
+            prompt_context.build_transcript,
+            **transcript_kwargs,
         )
         if initial_message is not None and turn_continuation.internal_continuation_inbound(initial_message.metadata):
             build_transcript = transcript_builder
@@ -1353,17 +1672,30 @@ class AgentLoop:
             )
             turn_scope_stack.callback(reset_request_context, bind_request_context(request_ctx))
             turn_scope_stack.callback(reset_workspace_scope, bind_workspace_scope(effective_scope))
-            if not include_memory:
+            if bot is not None:
+                turn_scope_stack.enter_context(bot_turn_context(bot))
+            if bot is not None and bot.memory_exclusions and not is_dream_turn:
+                turn_scope_stack.enter_context(exclude_file_paths(*bot.memory_exclusions))
+            elif not include_memory and not is_dream_turn:
                 memory = self.context.memory
                 skills = self.context.skills
                 turn_scope_stack.enter_context(exclude_file_paths(
                     memory.soul_file, memory.user_file, memory.memory_dir,
                     skills.workspace_skills / "memory", skills.builtin_skills / "memory",
                 ))
-                if not has_cron:
-                    turn_scope_stack.enter_context(exclude_file_paths(
-                        self.workspace / "HEARTBEAT.md", writes_only=True,
-                    ))
+            if bot is not None and bot.memory_write_exclusions and not is_dream_turn:
+                turn_scope_stack.enter_context(
+                    exclude_file_paths(*bot.memory_write_exclusions, writes_only=True)
+                )
+            heartbeat_file = (
+                bot.bot_dir / "HEARTBEAT.md"
+                if bot is not None
+                else self.workspace / "HEARTBEAT.md"
+            )
+            if not include_memory and not has_cron:
+                turn_scope_stack.enter_context(
+                    exclude_file_paths(heartbeat_file, writes_only=True)
+                )
             execution_scope: ExecutionScope | None = None
             if self.execution_policy is not None:
                 execution_scope = turn_scope_stack.enter_context(self.execution_policy.scope(
@@ -1378,7 +1710,12 @@ class AgentLoop:
                 queue=pending_queue,
                 prepare=partial(
                     self._prepare_injected_input,
-                    request=request_ctx, runtime=runtime, session=session, tools=effective_tools,
+                    request=request_ctx,
+                    runtime=runtime,
+                    session=session,
+                    tools=effective_tools,
+                    context=prompt_context,
+                    bot=bot,
                 ),
                 consume=execution_scope.consume_inputs if execution_scope is not None else None,
                 session_key=session.key if session is not None else None,
@@ -2174,6 +2511,20 @@ class AgentLoop:
         session = ctx.session
         await ctx.delivery.bind_session_generation(session.generation)
         ctx.ephemeral = ctx.ephemeral or not session.policy.persist
+        if self.bot_runtime is not None:
+            ctx.bot = self._capture_bot_binding(
+                session=session,
+                msg=msg,
+                session_key=ctx.session_key,
+                ephemeral=ctx.ephemeral,
+            )
+            external = self.bot_runtime.session_is_external(msg.channel)
+            await self._persist_bot_header(
+                session=session,
+                binding=ctx.bot,
+                channel=msg.channel,
+                external=external,
+            )
         tools = ctx.tools if ctx.tools is not None else self.tools
         if session.policy.disabled_tools:
             restricted = ToolRegistry()
@@ -2199,7 +2550,7 @@ class AgentLoop:
             is_user_turn=ctx.original_user_text is not None,
         )
         await ctx.delivery.started()
-        if ctx.kind is TurnKind.USER:
+        if ctx.kind is TurnKind.USER and self.bot_runtime is None:
             self.workspace_scopes.persist_message_scope(session, msg)
 
         if restore_runtime_checkpoint(session) and ctx.commit_session:
@@ -2241,6 +2592,7 @@ class AgentLoop:
             loop=self,
             runtime=ctx.runtime,
             is_user_turn=is_user_turn,
+            bot=ctx.bot,
         )
         command_matched = self.commands.command_name(raw) is not None
         result = await self.commands.dispatch(cmd_ctx)
@@ -2262,7 +2614,7 @@ class AgentLoop:
             # intentionally clears the session.
             if cmd_ctx.raw.lower() != "/new" and ctx.commit_session:
                 ctx.input_persisted_early = await self._persist_user_message_early(
-                    ctx.msg, session, _command=True
+                    ctx.msg, session, bot=ctx.bot, _command=True
                 )
                 session.add_message(
                     "assistant", result.content, _command=True
@@ -2289,12 +2641,26 @@ class AgentLoop:
             and isinstance(request_descriptor, Mapping)
             and request_descriptor
         ):
+            descriptor_data = cast(Mapping[str, Any], request_descriptor)
+            descriptor_bot_id = descriptor_data.get("bot_id")
+            if (
+                ctx.bot is not None
+                and isinstance(descriptor_bot_id, str)
+                and descriptor_bot_id
+                and descriptor_bot_id != ctx.bot.bot_id
+            ):
+                raise BotLockedError(
+                    f"saved request belongs to Bot {descriptor_bot_id!r}, "
+                    f"not {ctx.bot.bot_id!r}"
+                )
             runtime = await self.runtime_for_descriptor(
-                session, cast(Mapping[str, Any], request_descriptor),
+                session, descriptor_data,
             )
         elif runtime is None:
             runtime = await self.runtime_for_session(
-                session, input_metadata=ctx.msg.metadata if ctx.kind is TurnKind.USER else None,
+                session,
+                input_metadata=ctx.msg.metadata if ctx.kind is TurnKind.USER else None,
+                bot=ctx.bot,
             )
         ctx.runtime = runtime
         if ctx.session_key.startswith("dream:"):
@@ -2381,6 +2747,13 @@ class AgentLoop:
                 "mcp_presets": ctx.msg.metadata.get("mcp_presets"),
                 "session_mentions": ctx.msg.metadata.get("session_mentions"),
                 "skills": ctx.msg.metadata.get("skills"),
+                "bot_id": ctx.bot.bot_id if ctx.bot is not None else None,
+                "bot_name_snapshot": ctx.bot.bot_name if ctx.bot is not None else None,
+                "workspace_scope": (
+                    ctx.bot.workspace_scope.metadata()
+                    if ctx.bot is not None
+                    else None
+                ),
             }
             if isinstance(request_descriptor, Mapping):
                 descriptor = {
@@ -2395,11 +2768,16 @@ class AgentLoop:
             stored_state,
             runtime.model,
         ):
+            prompt_context = self._context_for_bot(ctx)
             current_provider_message = await self.runner.prepare_prompt(
-                self.context.build_current_message, ctx.msg.content,
+                prompt_context.build_current_message, ctx.msg.content,
                 media=ctx.msg.media if ctx.kind is TurnKind.USER else None,
                 runtime_context_blocks=ctx.runtime_context_blocks,
-                include_memory=session.policy.include_memory,
+                include_memory=(
+                    ctx.bot.include_memory
+                    if ctx.bot is not None
+                    else session.policy.include_memory
+                ),
                 has_cron=(ctx.tools if ctx.tools is not None else self.tools).has("cron"),
             )
             task_id = ctx.msg.metadata.get("subagent_task_id") if is_subagent else None
@@ -2443,6 +2821,7 @@ class AgentLoop:
                 ctx.msg,
                 session,
                 runtime_context_blocks=ctx.runtime_context_blocks,
+                bot=ctx.bot,
             )
             if staged_provider_state and not ctx.input_persisted_early:
                 session.provider_state = stored_state
@@ -2477,6 +2856,7 @@ class AgentLoop:
                 initial_message=ctx.msg,
                 events=ctx.events,
                 commit_session=ctx.commit_session,
+                bot=ctx.bot,
             )
         ctx.final_content = result.final_content
         ctx.all_messages = result.messages
@@ -2797,6 +3177,7 @@ class AgentLoop:
         on_runtime_admitted: Callable[[LLMRuntime], Awaitable[None]] | None = None,
         attributes: Mapping[str, Any] | None = None,
         _session_policy: SessionPolicy | None = None,
+        bot_id: str | None = None,
     ) -> OutboundMessage | None:
         """Process an external message directly and return the outbound payload.
 
@@ -2805,9 +3186,13 @@ class AgentLoop:
         """
         if channel == "system":
             raise ValueError("channel 'system' is reserved for internal messages")
+        metadata: dict[str, Any] = {}
+        if bot_id:
+            mark_trusted_bot_id(metadata, bot_id)
         msg = InboundMessage(
             channel=channel, sender_id=sender_id, chat_id=chat_id,
             content=content, media=media or [],
+            metadata=metadata,
         )
         # Share the dispatch lock so direct calls serialize with bus turns.
         lock = self._get_session_lock(session_key)
@@ -2835,6 +3220,10 @@ class AgentLoop:
                             log_content=session.policy.log_content and _session_policy.log_content,
                             disabled_tools=session.policy.disabled_tools | _session_policy.disabled_tools,
                             allow_memory=_session_policy.allow_memory,
+                            include_persona=(
+                                session.policy.include_persona
+                                and _session_policy.include_persona
+                            ),
                         )
                         kwargs["session"] = session
                     if _run_extra_hooks_for_ephemeral:

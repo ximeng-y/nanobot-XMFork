@@ -189,7 +189,7 @@ async def cmd_status(ctx: CommandContext) -> OutboundMessage:
     """Build an outbound status message for a session."""
     loop = ctx.loop
     session = ctx.session or await loop.sessions.state.get(ctx.key)
-    runtime = ctx.runtime or await loop.runtime_for_session(session)
+    runtime = ctx.runtime or await loop.runtime_for_session(session, bot=ctx.bot)
     ctx_est = 0
     with suppress(Exception):
         ctx_est, _ = loop.consolidator.estimate_session_prompt_tokens(
@@ -242,15 +242,33 @@ async def cmd_new(ctx: CommandContext) -> OutboundMessage:
     archive_snapshot = None
     runtime = None
     if session.last_archived < len(snapshot):
-        runtime = ctx.runtime or await loop.runtime_for_session(session)
+        runtime = ctx.runtime or await loop.runtime_for_session(session, bot=ctx.bot)
         archive_snapshot = replace(
             session,
             messages=snapshot,
             metadata=dict(session.metadata),
             provider_state=None,
         )
+    bot_metadata = None
+    if ctx.bot is not None and loop.bot_runtime is not None:
+        bot_metadata = ctx.bot.identity_metadata(
+            locked=(
+                not loop.bot_runtime.session_is_external(ctx.msg.channel)
+                and not ctx.bot.temporary
+            ),
+            channel=ctx.msg.channel,
+        )
+
     async def reset_and_schedule_archive() -> None:
         await loop.sessions.state.reset(session.key)
+        if bot_metadata:
+            # A new transcript starts as an unlocked draft, but the selected
+            # Bot identity survives the reset boundary.
+            await loop.sessions.state.update_metadata(
+                session.key,
+                bot_metadata,
+                create_if_missing=True,
+            )
         if archive_snapshot is not None and runtime is not None:
             loop.schedule_background(
                 loop.consolidator.archive_session(  # pyright: ignore[reportUnknownMemberType]
@@ -272,7 +290,7 @@ async def cmd_compact(ctx: CommandContext) -> None:
     """Compact the current session without resetting the conversation."""
     loop = ctx.loop
     session = ctx.session or await loop.sessions.state.get(ctx.key)
-    runtime = ctx.runtime or await loop.runtime_for_session(session)
+    runtime = ctx.runtime or await loop.runtime_for_session(session, bot=ctx.bot)
     delivery = loop.turn_delivery_factory.create(ctx.msg, ctx.key)
 
     try:
@@ -303,10 +321,19 @@ def _command_error_message(exc: Exception) -> str:
     return str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
 
 
-async def _model_command_status(loop: AgentLoop, session: Session) -> str:
+async def _model_command_status(
+    loop: AgentLoop,
+    session: Session,
+    *,
+    bot: Any = None,
+) -> str:
     names = _model_preset_names(loop)
     try:
-        runtime = await loop.runtime_for_session(session, recover_removed=False)
+        runtime = await loop.runtime_for_session(
+            session,
+            recover_removed=False,
+            bot=bot,
+        )
     except (KeyError, ValueError) as exc:
         return "\n".join([
             "## Model",
@@ -334,7 +361,7 @@ async def cmd_model(ctx: CommandContext) -> OutboundMessage:
         return OutboundMessage(
             channel=ctx.msg.channel,
             chat_id=ctx.msg.chat_id,
-            content=await _model_command_status(loop, session),
+            content=await _model_command_status(loop, session, bot=ctx.bot),
             metadata=metadata,
         )
 
@@ -384,29 +411,86 @@ async def cmd_dream(ctx: CommandContext) -> OutboundMessage:
     import time
 
     loop = ctx.loop
+    target = (ctx.args.strip().lower() or "bot")
+    if target not in {"bot", "global", "all"}:
+        return _side_channel_reply(
+            ctx.msg,
+            "Usage: /dream [bot|global|all]",
+            render_as="text",
+        )
     acknowledgement = _side_channel_reply(ctx.msg, "Dreaming...")
     metadata = dict(acknowledgement.metadata)
 
     async def _run_dream():
-        from nanobot.agent.dream import run_dream
+        from nanobot.agent.bot_runtime import run_dream_for_store
 
         t0 = time.monotonic()
-        result = await run_dream(loop, commit_prefix="dream: manual run")
+        targets: list[tuple[Any, str | None, bool]] = []
+        runtime = getattr(loop, "bot_runtime", None)
+        if runtime is not None and runtime.enabled:
+            if target in {"bot", "all"} and ctx.bot is not None:
+                if ctx.bot.local_store is not None:
+                    targets.append((ctx.bot.local_store, ctx.bot.bot_id, False))
+            include_global = target in {"global", "all"} or (
+                target == "bot"
+                and ctx.bot is not None
+                and ctx.bot.profile.contribute_global
+            )
+            if include_global:
+                global_store = runtime.global_store()
+                if global_store is not None:
+                    targets.append((global_store, None, True))
+        else:
+            consolidator = getattr(loop, "consolidator", None)
+            base_store = getattr(consolidator, "store", None)
+            if base_store is None:
+                context = getattr(loop, "context", None)
+                base_store = getattr(context, "memory", None)
+            if base_store is not None:
+                targets = [(base_store, None, True)]
+
+        combined = None
+        for store, bot_id, global_memory in targets:
+            part = await run_dream_for_store(
+                loop,
+                store,
+                commit_prefix="dream: manual run",
+                bot_id=bot_id,
+                global_memory=global_memory,
+            )
+            if part is None:
+                continue
+            if combined is None:
+                combined = part
+            else:
+                combined.had_input = combined.had_input or part.had_input
+                combined.changed = combined.changed or part.changed
+                if part.error:
+                    combined.error = (
+                        f"{combined.error}; {part.error}"
+                        if combined.error
+                        else part.error
+                    )
+                combined.commit_sha = part.commit_sha or combined.commit_sha
         elapsed = time.monotonic() - t0
-        if result.error:
-            content = f"Dream did not complete after {elapsed:.1f}s ({result.error})."
-        elif not result.had_input:
+        if combined is not None and combined.error:
+            content = f"Dream did not complete after {elapsed:.1f}s ({combined.error})."
+        elif combined is None or not combined.had_input:
             content = _format_dream_no_input_message()
-        elif result.changed:
+        elif combined.changed:
             content = f"Dream completed in {elapsed:.1f}s."
         else:
             content = f"Dream completed in {elapsed:.1f}s; no memory changes."
-        if result.commit_sha:
-            content += f" (commit {result.commit_sha})"
+        if combined is not None and combined.commit_sha:
+            content += f" (commit {combined.commit_sha})"
         await loop.bus.publish_outbound(replace(
             acknowledgement,
             content=content,
-            metadata=metadata if result.had_input else {**metadata, "render_as": "text"},
+            metadata=(
+                metadata
+                if combined is not None and combined.had_input
+                else {**metadata, "render_as": "text"}
+            ),
             event=SideChannelReplyEvent(notification_id=f"command-result:{uuid4().hex}"),
         ))
 
@@ -416,7 +500,11 @@ async def cmd_dream(ctx: CommandContext) -> OutboundMessage:
 
 async def cmd_dream_prompt(ctx: CommandContext) -> OutboundMessage:
     """Show or set up the workspace Dream memory instructions."""
-    store = ctx.loop.context.memory
+    store = (
+        ctx.bot.local_store
+        if ctx.bot is not None and ctx.bot.local_store is not None
+        else ctx.loop.context.memory
+    )
     path = store.dream_prompt_file
     display_path = path.relative_to(store.workspace).as_posix()
     args = ctx.args.strip().lower()
@@ -610,7 +698,11 @@ async def cmd_dream_log(ctx: CommandContext) -> OutboundMessage:
     Default: diff of the latest Dream commit versus its parent.
     With /dream-log <sha>: diff of that specific commit.
     """
-    store = ctx.loop.consolidator.store
+    store = (
+        ctx.bot.local_store
+        if ctx.bot is not None and ctx.bot.local_store is not None
+        else ctx.loop.consolidator.store
+    )
     git = store.git
 
     if not git.is_initialized():
@@ -666,7 +758,11 @@ async def cmd_dream_restore(ctx: CommandContext) -> OutboundMessage:
         /dream-restore          — list recent commits
         /dream-restore <sha>    — revert a specific commit
     """
-    store = ctx.loop.consolidator.store
+    store = (
+        ctx.bot.local_store
+        if ctx.bot is not None and ctx.bot.local_store is not None
+        else ctx.loop.consolidator.store
+    )
     git = store.git
     if not git.is_initialized():
         return _side_channel_reply(

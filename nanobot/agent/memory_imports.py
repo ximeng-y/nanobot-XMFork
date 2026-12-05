@@ -103,14 +103,20 @@ class MemoryImportStore:
 
     MAX_IMPORT_BYTES = MAX_IMPORT_BYTES
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, *, memory_dir: Path | None = None):
         self.workspace = Path(workspace).expanduser().resolve()
-        self.root = self.workspace / "memory" / "imports"
+        if memory_dir is None:
+            self.memory_dir = self.workspace / "memory"
+        else:
+            self.memory_dir = Path(memory_dir).expanduser()
+            if not self.memory_dir.is_absolute():
+                self.memory_dir = self.workspace / self.memory_dir
+        self.root = self.memory_dir / "imports"
         self.pending_dir = self.root / "pending"
         self.archive_dir = self.root / "archive"
         self._staging_dir = self.root / ".staging"
         for path in (
-            self.workspace / "memory",
+            self.memory_dir,
             self.root,
             self.pending_dir,
             self.archive_dir,

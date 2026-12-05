@@ -128,8 +128,9 @@ async def test_one_dream_reads_full_pages_and_defers_new_history(tmp_path):
             assert str(store.history_file.resolve()) in task
             assert "Read lines 1-26" in task and "0 < cursor <= 26" in task
             request = "\n".join(str(message.get("content", "")) for message in messages)
+            assert "You are running Dream." in messages[0]["content"]
             for marker in markers:
-                assert marker in messages[0]["content"] and request.count(marker) == 1
+                assert marker not in request
             assert "TAIL-0" not in request and "queued record 22" not in request
             store.append_history("Arrived while Dream was running")
             return call("read_file", path=str(store.history_file), offset=1, limit=26)
@@ -355,7 +356,8 @@ async def test_import_turn_does_not_persist_a_dream_session(tmp_path):
         messages = kwargs["messages"]
         prompt = "\n".join(str(message.get("content", "")) for message in messages)
         if model_calls == 1:
-            assert existing_memory in messages[0]["content"]
+            assert "You are running Dream." in messages[0]["content"]
+            assert existing_memory not in messages[0]["content"]
             return LLMResponse(content=None, finish_reason="tool_calls", tool_calls=[
                 ToolCallRequest(id="read-soul", name="read_file", arguments={"path": "SOUL.md"}),
                 ToolCallRequest(id="read-user", name="read_file", arguments={"path": "USER.md"}),

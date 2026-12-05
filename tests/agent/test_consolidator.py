@@ -6,7 +6,10 @@ import pytest
 from nanobot.agent.memory import (
     _ARCHIVE_TOOL_RESULT,
     _HISTORY_ENTRY_HARD_CAP,
+    ArchiveOrigin,
+    ArchiveTarget,
     Consolidator,
+    MemoryArchiver,
     MemoryStore,
 )
 from nanobot.events import AgentEvent, ContextCompactionEvent, EventSink
@@ -22,7 +25,7 @@ from nanobot.runtime_context import (
     append_runtime_context,
 )
 from nanobot.session.conversation import ConversationTree
-from nanobot.session.manager import Session
+from nanobot.session.manager import Session, SessionManager
 from nanobot.session.memory_settings import (
     SESSION_MEMORY_METADATA_KEY,
     parse_session_memory_settings,
@@ -639,6 +642,7 @@ class TestCompactIdleSession:
             session_key=None,
             source_node_ids=(),
             source_record_ids=(),
+            metadata=None,
         ):
             nonlocal writes
             writes += 1
@@ -649,6 +653,7 @@ class TestCompactIdleSession:
                 session_key=session_key,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                metadata=metadata,
             )
 
         with monkeypatch.context() as patcher:
@@ -1867,3 +1872,279 @@ class TestArchivePersistence:
         assert len(entry["content"]) <= _HISTORY_ENTRY_HARD_CAP + 50
         assert summary is not None
         assert summary == entry["content"]
+
+
+class TestArchiveTargets:
+    @staticmethod
+    def _archiver(store, archive_targets=None):
+        return MemoryArchiver(
+            store=store,
+            build_messages=MagicMock(return_value=[]),
+            get_tool_definitions=MagicMock(return_value=[]),
+            archive_targets=archive_targets,
+        )
+
+    @pytest.mark.parametrize("target_count", [0, 2])
+    @pytest.mark.parametrize("response", ["shared checkpoint", ""])
+    async def test_memory_generation_locks_only_after_a_target_write(
+        self, tmp_path, mock_provider, runtime, target_count, response,
+    ):
+        primary = MemoryStore(tmp_path / "primary")
+        stores = [MemoryStore(tmp_path / "global"), MemoryStore(tmp_path / "local")]
+        targets = [ArchiveTarget(store) for store in stores[:target_count]]
+        sessions = SessionManager(tmp_path / "sessions")
+        contributed = MagicMock()
+        consolidator = Consolidator(
+            store=primary,
+            sessions=sessions,
+            build_messages=MagicMock(side_effect=_build_test_messages),
+            get_tool_definitions=MagicMock(return_value=[]),
+            archive_targets=MagicMock(return_value=targets),
+            on_memory_contributed=contributed,
+        )
+        session = sessions.get_or_create("webui:bot-memory")
+        session.metadata[SESSION_MEMORY_METADATA_KEY] = (
+            parse_session_memory_settings({}).metadata_value()
+        )
+        session.add_message("user", "remember this")
+        sessions.save(session)
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(content=response)
+
+        summary = await consolidator.compact_idle_session(
+            session.key, runtime=replace(runtime, context_window_tokens=4096),
+        )
+
+        assert summary
+        updated = await sessions.state.read_metadata(session.key)
+        assert updated is not None
+        settings = parse_session_memory_settings(updated["metadata"])
+        assert settings.contributed is bool(target_count)
+        assert contributed.call_count == bool(target_count)
+        for store in stores:
+            assert bool(store.read_unprocessed_history(since_cursor=0)) is bool(target_count)
+
+    @pytest.mark.parametrize("target_count", [0, 1, 2])
+    async def test_archive_target_count_controls_write_fanout(
+        self,
+        tmp_path,
+        mock_provider,
+        runtime,
+        target_count,
+    ):
+        primary = MemoryStore(tmp_path / "primary")
+        global_store = MemoryStore(tmp_path / "global")
+        local_store = MemoryStore(tmp_path / "local")
+        origin = ArchiveOrigin("bot-1", "Alpha", "wechat")
+        targets = [
+            ArchiveTarget(global_store, origin),
+            ArchiveTarget(local_store),
+        ][:target_count]
+        resolve_targets = MagicMock(return_value=targets)
+        archiver = self._archiver(primary, resolve_targets)
+        session_metadata = {"bot_id": "bot-1", "channel": "wechat"}
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(
+            content="shared checkpoint",
+        )
+
+        summary = await archiver.archive(
+            [{"role": "user", "content": "archive me"}],
+            runtime=runtime,
+            session_key="wechat:session-1",
+            history=[{"role": "system", "content": "system"}],
+            request_tools=[],
+            source_node_ids=("node-1",),
+            source_record_ids=("record-1",),
+            session_metadata=session_metadata,
+        )
+
+        assert summary == "shared checkpoint"
+        assert mock_provider.chat_stream_with_retry.await_count == 1
+        resolve_targets.assert_called_once_with("wechat:session-1", session_metadata)
+        assert primary.read_unprocessed_history(since_cursor=0) == []
+
+        global_entries = global_store.read_unprocessed_history(since_cursor=0)
+        local_entries = local_store.read_unprocessed_history(since_cursor=0)
+        assert len(global_entries) == (1 if target_count else 0)
+        assert len(local_entries) == (1 if target_count == 2 else 0)
+        if global_entries:
+            entry = global_entries[0]
+            assert entry["content"] == (
+                "[Archive source: Alpha (bot-1) via wechat]\nshared checkpoint"
+            )
+            assert entry["bot_id"] == "bot-1"
+            assert entry["bot_name"] == "Alpha"
+            assert entry["channel"] == "wechat"
+            assert entry["source_node_ids"] == ["node-1"]
+            assert entry["source_record_ids"] == ["record-1"]
+        if local_entries:
+            entry = local_entries[0]
+            assert entry["content"] == "shared checkpoint"
+            assert "bot_id" not in entry
+            assert "bot_name" not in entry
+            assert "channel" not in entry
+            assert entry["source_node_ids"] == ["node-1"]
+            assert entry["source_record_ids"] == ["record-1"]
+
+    async def test_no_callback_keeps_default_store_archive_behavior(
+        self,
+        tmp_path,
+        mock_provider,
+        runtime,
+    ):
+        store = MemoryStore(tmp_path)
+        archiver = self._archiver(store)
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(
+            content="legacy checkpoint",
+        )
+
+        summary = await archiver.archive(
+            [{"role": "user", "content": "archive me"}],
+            runtime=runtime,
+            session_key="cli:session",
+            history=[{"role": "system", "content": "system"}],
+            request_tools=[],
+        )
+
+        assert summary == "legacy checkpoint"
+        entries = store.read_unprocessed_history(since_cursor=0)
+        assert entries[0]["content"] == summary
+        assert "bot_id" not in entries[0]
+        assert "bot_name" not in entries[0]
+        assert "channel" not in entries[0]
+
+    @pytest.mark.parametrize("response_content", ["summary", ""])
+    async def test_persist_false_skips_target_writes(
+        self,
+        tmp_path,
+        mock_provider,
+        runtime,
+        response_content,
+    ):
+        primary = MemoryStore(tmp_path / "primary")
+        global_store = MemoryStore(tmp_path / "global")
+        local_store = MemoryStore(tmp_path / "local")
+        origin = ArchiveOrigin("bot-1", "Alpha", "wechat")
+        targets = [
+            ArchiveTarget(global_store, origin),
+            ArchiveTarget(local_store),
+        ]
+        archiver = self._archiver(primary, MagicMock(return_value=targets))
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(
+            content=response_content,
+        )
+        global_store.append_history = MagicMock()
+        global_store.raw_archive = MagicMock()
+        local_store.append_history = MagicMock()
+        local_store.raw_archive = MagicMock()
+
+        result = await archiver.archive(
+            [{"role": "user", "content": "archive me"}],
+            runtime=runtime,
+            session_key="wechat:session-1",
+            history=[{"role": "system", "content": "system"}],
+            request_tools=[],
+            persist=False,
+        )
+
+        assert result is not None
+        global_store.append_history.assert_not_called()
+        global_store.raw_archive.assert_not_called()
+        local_store.append_history.assert_not_called()
+        local_store.raw_archive.assert_not_called()
+
+    async def test_raw_fallback_builds_once_and_keeps_origin_out_of_local_checkpoint(
+        self,
+        tmp_path,
+        mock_provider,
+        runtime,
+    ):
+        primary = MemoryStore(tmp_path / "primary")
+        global_store = MemoryStore(tmp_path / "global")
+        local_store = MemoryStore(tmp_path / "local")
+        origin = ArchiveOrigin("bot-1", "Alpha", "wechat")
+        targets = [
+            ArchiveTarget(global_store, origin),
+            ArchiveTarget(local_store),
+        ]
+        archiver = self._archiver(primary, MagicMock(return_value=targets))
+        build_raw_checkpoint = MagicMock(wraps=primary._build_raw_checkpoint)
+        primary._build_raw_checkpoint = build_raw_checkpoint
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(
+            content="",
+        )
+
+        result = await archiver.archive(
+            [{"role": "user", "content": "archive me"}],
+            runtime=runtime,
+            session_key="wechat:session-1",
+            history=[{"role": "system", "content": "system"}],
+            request_tools=[],
+            source_node_ids=("node-1",),
+            source_record_ids=("record-1",),
+        )
+
+        assert result is not None
+        assert "[RAW]" in result
+        assert "Archive source" not in result
+        build_raw_checkpoint.assert_called_once()
+
+        global_entry = global_store.read_unprocessed_history(since_cursor=0)[0]
+        local_entry = local_store.read_unprocessed_history(since_cursor=0)[0]
+        assert global_entry["content"].startswith(
+            "[Archive source: Alpha (bot-1) via wechat]\n[RAW]"
+        )
+        assert global_entry["bot_id"] == "bot-1"
+        assert global_entry["bot_name"] == "Alpha"
+        assert global_entry["channel"] == "wechat"
+        assert local_entry["content"].startswith("[RAW]")
+        assert "Archive source" not in local_entry["content"]
+        assert "bot_id" not in local_entry
+        assert global_entry["source_node_ids"] == local_entry["source_node_ids"] == ["node-1"]
+        assert global_entry["source_record_ids"] == local_entry["source_record_ids"] == [
+            "record-1"
+        ]
+
+    async def test_consolidator_archive_session_forwards_metadata_to_targets(
+        self,
+        tmp_path,
+        mock_provider,
+        runtime,
+    ):
+        primary = MemoryStore(tmp_path / "primary")
+        target_store = MemoryStore(tmp_path / "target")
+        origin = ArchiveOrigin("bot-1", "Alpha", "wechat")
+        resolve_targets = MagicMock(
+            return_value=[ArchiveTarget(target_store, origin)]
+        )
+        consolidator = Consolidator(
+            store=primary,
+            sessions=MagicMock(),
+            build_messages=MagicMock(side_effect=_build_test_messages),
+            get_tool_definitions=MagicMock(return_value=[]),
+            archive_targets=resolve_targets,
+        )
+        runtime = replace(runtime, context_window_tokens=4096)
+        session = Session(key="wechat:session-1")
+        session.metadata.update({
+            "bot_id": "bot-1",
+            "bot_name_snapshot": "Alpha",
+            "channel": "wechat",
+        })
+        session.add_message("user", "archive me")
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(
+            content="session checkpoint",
+        )
+
+        summary = await consolidator.archive_session(
+            session,
+            archive_end=len(session.messages),
+            runtime=runtime,
+        )
+
+        assert summary == "session checkpoint"
+        resolve_targets.assert_called_once_with(session.key, session.metadata)
+        entry = target_store.read_unprocessed_history(since_cursor=0)[0]
+        assert entry["content"] == (
+            "[Archive source: Alpha (bot-1) via wechat]\nsession checkpoint"
+        )
+        assert entry["bot_id"] == "bot-1"

@@ -44,9 +44,17 @@ class SkillsLoader:
     specific tools or perform certain tasks.
     """
 
-    def __init__(self, workspace: Path, builtin_skills_dir: Path | None = None, disabled_skills: set[str] | None = None):
+    def __init__(
+        self,
+        workspace: Path,
+        builtin_skills_dir: Path | None = None,
+        disabled_skills: set[str] | None = None,
+        *,
+        bot_skills_dir: Path | None = None,
+    ):
         self.workspace = workspace
         self.workspace_skills = workspace / "skills"
+        self.bot_skills_dir = bot_skills_dir
         self.builtin_skills = builtin_skills_dir or BUILTIN_SKILLS_DIR
         self.disabled_skills = disabled_skills or set()
         self._snapshot: ContextVar[_SkillSnapshot | None] = ContextVar("skill_snapshot", default=None)
@@ -131,8 +139,18 @@ class SkillsLoader:
             for legacy, canonical in self._skill_aliases().items():
                 if legacy in disabled or canonical in disabled:
                     disabled.update((legacy, canonical))
-        skills = self._skill_entries_from_dir(self.workspace_skills, "workspace")
+        skills: list[dict[str, str]] = []
+        if self.bot_skills_dir is not None:
+            skills = self._skill_entries_from_dir(self.bot_skills_dir, "bot")
         seen_names = {entry["name"] for entry in skills}
+        skills.extend(
+            self._skill_entries_from_dir(
+                self.workspace_skills,
+                "workspace",
+                skip_names=seen_names,
+            )
+        )
+        seen_names.update(entry["name"] for entry in skills)
         snapshot = self._snapshot.get()
         for skill in plugin_skills:
             if skill.name in seen_names:
@@ -287,11 +305,13 @@ class SkillsLoader:
         project_workspace = (workspace or self.workspace).expanduser().resolve()
         use_relative_roots = project_workspace == agent_workspace
         sections: list[str] = []
-        groups = (
+        groups = [
             ("Workspace skills", "workspace", self.workspace_skills),
             ("Agent Plugin skills", "plugin", self.workspace / "plugins"),
             ("Built-in skills", "builtin", self.builtin_skills),
-        )
+        ]
+        if self.bot_skills_dir is not None:
+            groups.insert(0, ("Bot skills", "bot", self.bot_skills_dir))
         for label, source, root in groups:
             entries = [entry for entry in all_skills if entry["source"] == source]
             if not entries:

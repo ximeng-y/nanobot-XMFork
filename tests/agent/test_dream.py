@@ -46,6 +46,9 @@ class TestBuildDreamPrompt:
         assert "## Conversation History" in prompt
         assert f"History file: {store.history_file.resolve()}" in prompt
         assert "Read lines 1-1" in prompt
+        import_prompt = store.build_import_prompt(import_id="example", name="note.md", content="Reference text")
+        assert import_prompt.startswith("Custom Dream prompt.\n\n## Imported reference document")
+        assert "Reference text" in import_prompt
 
     def test_workspace_dream_prompt_override_is_capped(self, store):
         store.dream_prompt_file.parent.mkdir(parents=True)

@@ -11,9 +11,20 @@ import re
 import threading
 import weakref
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Iterator,
+    Literal,
+    Mapping,
+    Sequence,
+    cast,
+)
 from uuid import uuid4
 
 from loguru import logger
@@ -34,7 +45,15 @@ from nanobot.session.memory_settings import (
 from nanobot.session.message_content import history_message_text
 from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.session.summary import is_summary_checkpoint, session_summary_from_metadata
-from nanobot.utils.gitstore import MEMORY_CONTENT_PATHS, MEMORY_WIKI_PATH, GitStore
+from nanobot.utils.gitstore import (
+    GLOBAL_BOT_MEMORY_CONTENT_PATHS,
+    GLOBAL_BOT_MEMORY_WIKI_PATH,
+    LOCAL_BOT_MEMORY_CONTENT_PATHS,
+    LOCAL_BOT_MEMORY_WIKI_PATH,
+    MEMORY_CONTENT_PATHS,
+    MEMORY_WIKI_PATH,
+    GitStore,
+)
 from nanobot.utils.helpers import (
     atomic_write_lines,
     build_assistant_message,
@@ -69,13 +88,15 @@ class MemoryStore:
 
     def __init__(self, workspace: Path, max_history_entries: int = _DEFAULT_MAX_HISTORY):
         self.workspace = workspace
+        self.layout: Literal["legacy", "global", "bot"] = "legacy"
         self.max_history_entries = max_history_entries
         self.memory_dir = ensure_dir(workspace / "memory")
         self.memory_file = self.memory_dir / "MEMORY.md"
         self.wiki_dir = workspace / MEMORY_WIKI_PATH
         self.history_file = workspace / MEMORY_JOURNAL_PATH
         self.legacy_history_file = self.memory_dir / "HISTORY.md"
-        self.soul_file = workspace / "SOUL.md"
+        self.soul_file: Path | None = workspace / "SOUL.md"
+        self.persona_file: Path | None = None
         self.user_file = workspace / "USER.md"
         self._cursor_file = workspace / MEMORY_CURSOR_PATH
         self._dream_cursor_file = workspace / DREAM_CURSOR_PATH
@@ -88,6 +109,36 @@ class MemoryStore:
         self.imports = MemoryImportStore(workspace)
         self._git = GitStore.for_memory(workspace)
         self._maybe_migrate_legacy_history()
+
+    @classmethod
+    def for_bot_memory(cls, workspace: Path, *, local: bool = False) -> MemoryStore:
+        """Create a v2 store rooted at ``workspace/.agents/memory``."""
+        workspace = Path(workspace).expanduser().resolve()
+        memory_dir = ensure_dir(workspace / ".agents" / "memory")
+        store = cls.__new__(cls)
+        store.workspace = workspace
+        store.max_history_entries = cls._DEFAULT_MAX_HISTORY
+        store.layout = "bot" if local else "global"
+        store.memory_dir = memory_dir
+        store.memory_file = memory_dir / "MEMORY.md"
+        store.wiki_dir = memory_dir / "wiki"
+        store.history_file = memory_dir / "history.jsonl"
+        store.legacy_history_file = memory_dir / "HISTORY.md"
+        store.persona_file = workspace / "AGENTS.md" if local else None
+        store.soul_file = store.persona_file
+        store.user_file = memory_dir / "USER.md"
+        store._cursor_file = memory_dir / ".cursor"
+        store._dream_cursor_file = memory_dir / ".dream_cursor"
+        store._corruption_logged = False
+        store._malformed_entry_logged = False
+        store._oversize_logged = False
+        store._dream_prompt_oversize_logged = False
+        store._append_lock = threading.Lock()
+        store.dream_lock = asyncio.Lock()
+        store.imports = MemoryImportStore(workspace, memory_dir=memory_dir)
+        store._git = GitStore.for_bot_memory(workspace, local=local)
+        store._maybe_migrate_legacy_history()
+        return store
 
     @property
     def git(self) -> GitStore:
@@ -231,10 +282,11 @@ class MemoryStore:
 
 
     def read_soul(self) -> str:
-        return self.read_file(self.soul_file)
+        return self.read_file(self.soul_file) if self.soul_file is not None else ""
 
     def write_soul(self, content: str) -> None:
-        self.soul_file.write_text(content, encoding="utf-8")
+        if self.soul_file is not None:
+            self.soul_file.write_text(content, encoding="utf-8")
 
 
     def read_user(self) -> str:
@@ -279,6 +331,8 @@ class MemoryStore:
         session_key: str | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        metadata: Mapping[str, Any] | None = None,
+        content_header: str | None = None,
     ) -> int:
         """Append *entry* to history.jsonl and return its auto-incrementing cursor.
 
@@ -289,6 +343,7 @@ class MemoryStore:
         to the raw leak — otherwise `strip_think`'s guarantees would be
         undone when Dream consumes the journal entry.
 
+        Optional *metadata* and *content_header* affect only the journal record.
         A defensive cap (*max_chars*, default ``_HISTORY_ENTRY_HARD_CAP``) is
         applied as a final safety net: individual callers should cap their own
         content more tightly; this default only exists to catch unintentional
@@ -300,11 +355,14 @@ class MemoryStore:
                 "history entry stripped to empty (likely template leak); "
                 "persisting empty content to avoid re-polluting Dream input",
             )
+        if content_header and content:
+            content = f"{content_header}\n{content}"
         return self._append_history_record(
             content,
             session_key=session_key,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
+            metadata=metadata,
         )
 
     def _append_history_record(
@@ -314,6 +372,7 @@ class MemoryStore:
         session_key: str | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        metadata: Mapping[str, Any] | None = None,
     ) -> int:
         """Persist already sanitized, bounded content without rewriting chunk edges."""
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -328,6 +387,9 @@ class MemoryStore:
                 record["source_node_ids"] = list(dict.fromkeys(source_node_ids))
             if source_record_ids:
                 record["source_record_ids"] = list(dict.fromkeys(source_record_ids))
+            if metadata:
+                for key, value in metadata.items():
+                    record.setdefault(key, value)
             with open(self.history_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
             self._cursor_file.write_text(str(cursor), encoding="utf-8")
@@ -500,22 +562,59 @@ class MemoryStore:
 
     @property
     def dream_prompt_file(self) -> Path:
-        return workspace_prompt_file(self.workspace, "dream")
+        name = "dream" if self.layout == "legacy" else f"dream-{self.layout}"
+        return workspace_prompt_file(self.workspace, name)
 
     def has_dream_prompt_override(self) -> bool:
         return has_workspace_prompt_override(self.dream_prompt_file)
 
-    @staticmethod
-    def default_dream_prompt() -> str:
+    def default_dream_prompt(self: MemoryStore | None = None) -> str:
+        """Render the legacy or layout-specific built-in Dream prompt."""
         from nanobot.agent.skill_metadata import BUILTIN_SKILLS_DIR
 
+        layout: Literal["legacy", "global", "bot"] = (
+            self.layout if self is not None else "legacy"
+        )
+        template_name = {
+            "legacy": "agent/dream.md",
+            "global": "agent/dream_global.md",
+            "bot": "agent/dream_bot.md",
+        }[layout]
+        skill_creator_path = str(BUILTIN_SKILLS_DIR / "skill-creator" / "SKILL.md")
+        if layout == "legacy":
+            return render_template(
+                template_name,
+                strip=True,
+                skill_creator_path=skill_creator_path,
+            )
+        assert self is not None
+        memory_file_path = str(self.memory_file.resolve())
+        user_file_path = str(self.user_file.resolve())
+        wiki_dir_path = str(self.wiki_dir.resolve())
+        skills_dir_path = str((self.workspace / "skills").resolve())
+        if layout == "global":
+            return render_template(
+                template_name,
+                strip=True,
+                skill_creator_path=skill_creator_path,
+                memory_file_path=memory_file_path,
+                user_file_path=user_file_path,
+                wiki_dir_path=wiki_dir_path,
+                skills_dir_path=skills_dir_path,
+            )
         return render_template(
-            "agent/dream.md",
+            template_name,
             strip=True,
-            skill_creator_path=str(BUILTIN_SKILLS_DIR / "skill-creator" / "SKILL.md"),
+            skill_creator_path=skill_creator_path,
+            memory_file_path=memory_file_path,
+            user_file_path=user_file_path,
+            wiki_dir_path=wiki_dir_path,
+            skills_dir_path=skills_dir_path,
+            persona_file_path=str((self.workspace / "AGENTS.md").resolve()),
         )
 
-    def _dream_template(self) -> str:
+    def resolve_dream_prompt(self) -> str:
+        """Load the workspace Dream instructions or use the layout's default."""
         text, original_chars = load_workspace_prompt_override(self.dream_prompt_file)
         if text is not None:
             if (
@@ -531,9 +630,10 @@ class MemoryStore:
             return text
         return self.default_dream_prompt()
 
-    def build_dream_prompt(self) -> tuple[str, int] | None:
+    def build_dream_prompt(self, *, include_instructions: bool = True) -> tuple[str, int] | None:
         """Describe the pending journal range for one file-reading Dream task.
 
+        Omit instructions when they are supplied as a separate system prompt.
         Appends preserve these read_file line numbers. Dream is serialized, and
         history compaction runs only after the task finishes reading its range.
         """
@@ -554,7 +654,9 @@ class MemoryStore:
             start_line=pending[0][0].start, end_line=pending[-1][0].stop - 1,
             count=len(pending), since_cursor=since_cursor, last_cursor=last_cursor,
         )
-        return f"{self._dream_template()}\n\n{history_prompt}", last_cursor
+        if include_instructions:
+            history_prompt = f"{self.resolve_dream_prompt()}\n\n{history_prompt}"
+        return history_prompt, last_cursor
 
     def build_import_prompt(
         self,
@@ -562,8 +664,9 @@ class MemoryStore:
         import_id: str,
         name: str,
         content: str,
+        include_instructions: bool = True,
     ) -> str:
-        """Build the dedicated Dream prompt for one imported document."""
+        """Build the import task, including instructions unless supplied separately."""
         import_prompt = render_template(
             "agent/dream_import.md",
             strip=True,
@@ -572,7 +675,9 @@ class MemoryStore:
             content=content,
             completion_marker=self.import_completion_marker(import_id),
         )
-        return f"{self._dream_template()}\n\n{import_prompt}"
+        if include_instructions:
+            return f"{self.resolve_dream_prompt()}\n\n{import_prompt}"
+        return import_prompt
 
     @staticmethod
     def import_completion_marker(import_id: str) -> str:
@@ -602,8 +707,19 @@ class MemoryStore:
         """
         if not self._git.is_initialized():
             return ""
+        paths: list[str]
+        directories: list[str]
+        if self.layout == "global":
+            paths = [str(path) for path in GLOBAL_BOT_MEMORY_CONTENT_PATHS]
+            directories = [str(GLOBAL_BOT_MEMORY_WIKI_PATH)]
+        elif self.layout == "bot":
+            paths = [str(path) for path in LOCAL_BOT_MEMORY_CONTENT_PATHS]
+            directories = [str(LOCAL_BOT_MEMORY_WIKI_PATH)]
+        else:
+            paths = [str(path) for path in MEMORY_CONTENT_PATHS]
+            directories = [str(MEMORY_WIKI_PATH)]
         return self._git.summarize_working_tree(
-            list(MEMORY_CONTENT_PATHS), directories=[MEMORY_WIKI_PATH],
+            paths, directories=directories,
         )
 
     def build_dream_tools(self) -> ToolRegistry:
@@ -621,12 +737,27 @@ class MemoryStore:
         skills_dir.mkdir(parents=True, exist_ok=True)
 
         extra_read = [BUILTIN_SKILLS_DIR] if BUILTIN_SKILLS_DIR.exists() else None
-        editable_files = [self.memory_file, self.soul_file, self.user_file]
+        scoped = self.layout != "legacy"
+        read_allowed_dir = self.memory_dir if scoped else workspace
+        extra_read_dirs = list(extra_read or ())
+        extra_read_files: list[Path] = []
+        editable_files = [self.memory_file, self.user_file]
+        persona_file: Path | None = (
+            workspace / "AGENTS.md" if self.layout == "bot" else None
+        )
+        if self.layout == "legacy":
+            editable_files.append(cast(Path, self.soul_file))
+        else:
+            extra_read_dirs.append(skills_dir)
+        if persona_file is not None:
+            extra_read_files.append(persona_file)
+            editable_files.append(persona_file)
 
         tools.register(ReadFileTool(
             workspace=workspace,
-            allowed_dir=workspace,
-            extra_read_allowed_dirs=extra_read,
+            allowed_dir=read_allowed_dir,
+            extra_read_allowed_dirs=extra_read_dirs or None,
+            extra_read_allowed_files=extra_read_files or None,
             file_states=file_states,
         ))
         tools.register(EditFileTool(
@@ -702,8 +833,10 @@ class MemoryStore:
         session_key: str | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        metadata: Mapping[str, Any] | None = None,
+        content_header: str | None = None,
     ) -> str:
-        """Persist raw messages in bounded chunks and return a checkpoint."""
+        """Persist raw messages in bounded chunks and return an unheadered checkpoint."""
         limit = max_chars if max_chars is not None else _RAW_ARCHIVE_MAX_CHARS
         chunk_size = min(max(1, limit), _HISTORY_ENTRY_HARD_CAP - 1_000)
         # Clean the complete text first: a thinking block may span chunk boundaries.
@@ -716,11 +849,15 @@ class MemoryStore:
             suffix = f" (part {part}/{len(chunks)})" if len(chunks) > 1 else ""
             # The whole text is sanitized and each record fits the hard cap.
             # Normalizing again would trim meaningful whitespace at chunk edges.
+            content = f"[RAW] {len(messages)} messages{suffix}\n{chunk}"
+            if content_header:
+                content = f"{content_header}\n{content}"
             self._append_history_record(
-                f"[RAW] {len(messages)} messages{suffix}\n{chunk}",
+                content,
                 session_key=session_key,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                metadata=metadata,
             )
         logger.warning(
             "Memory consolidation degraded: raw-archived {} messages in {} entries",
@@ -781,8 +918,25 @@ _ARCHIVE_TOOL_RESULT = (
     "return the requested compact checkpoint now; do not call another tool."
 )
 
-MemoryWrite = Callable[[], object]
+MemoryWrite = Callable[[], bool]
 MemoryPublish = Callable[[MemoryWrite], Awaitable[bool]]
+
+
+@dataclass(frozen=True)
+class ArchiveOrigin:
+    """Human and machine-readable source of a journal archive entry."""
+
+    bot_id: str
+    bot_name: str
+    channel: str
+
+
+@dataclass(frozen=True)
+class ArchiveTarget:
+    """One journal sink for an archive checkpoint."""
+
+    store: MemoryStore
+    origin: ArchiveOrigin | None = None
 
 
 class MemoryArchiver:
@@ -799,11 +953,86 @@ class MemoryArchiver:
         build_messages: Callable[..., list[dict[str, Any]]],
         get_tool_definitions: Callable[[], list[dict[str, Any]]],
         resolve_prompt_context: Callable[[Session], tuple[str | None, Path | None]] | None = None,
+        archive_targets: (
+            Callable[[str, Mapping[str, Any] | None], Sequence[ArchiveTarget]] | None
+        ) = None,
     ) -> None:
         self.store = store
         self._build_messages = build_messages
         self._get_tool_definitions = get_tool_definitions
         self._resolve_prompt_context = resolve_prompt_context
+        self._archive_targets = archive_targets
+
+    @staticmethod
+    def _origin_metadata(origin: ArchiveOrigin | None) -> dict[str, str] | None:
+        if origin is None:
+            return None
+        return {
+            "bot_id": origin.bot_id,
+            "bot_name": origin.bot_name,
+            "channel": origin.channel,
+        }
+
+    @staticmethod
+    def _journal_header(origin: ArchiveOrigin | None) -> str | None:
+        if origin is None:
+            return None
+        return (
+            f"[Archive source: {origin.bot_name} ({origin.bot_id}) "
+            f"via {origin.channel}]"
+        )
+
+    def _targets_for(
+        self,
+        session_key: str,
+        session_metadata: Mapping[str, Any] | None,
+    ) -> Sequence[ArchiveTarget]:
+        if self._archive_targets is None:
+            return (ArchiveTarget(self.store),)
+        return self._archive_targets(session_key, session_metadata)
+
+    def _persist_summary(
+        self,
+        summary: str,
+        *,
+        session_key: str,
+        session_metadata: Mapping[str, Any] | None,
+        source_node_ids: tuple[str, ...],
+        source_record_ids: tuple[str, ...],
+    ) -> bool:
+        targets = self._targets_for(session_key, session_metadata)
+        for target in targets:
+            header = self._journal_header(target.origin)
+            target.store.append_history(
+                summary,
+                session_key=session_key,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
+                metadata=self._origin_metadata(target.origin),
+                content_header=header,
+            )
+        return bool(targets)
+
+    def _persist_raw(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        session_key: str,
+        session_metadata: Mapping[str, Any] | None,
+        source_node_ids: tuple[str, ...],
+        source_record_ids: tuple[str, ...],
+    ) -> bool:
+        targets = self._targets_for(session_key, session_metadata)
+        for target in targets:
+            target.store.raw_archive(
+                messages,
+                session_key=session_key,
+                source_node_ids=source_node_ids,
+                source_record_ids=source_record_ids,
+                metadata=self._origin_metadata(target.origin),
+                content_header=self._journal_header(target.origin),
+            )
+        return bool(targets)
 
     @staticmethod
     async def _publish_write(
@@ -815,8 +1044,7 @@ class MemoryArchiver:
         if not persist:
             return False
         if publish is None:
-            write()
-            return True
+            return write()
         return await publish(write)
 
     async def _raw_checkpoint(
@@ -831,6 +1059,7 @@ class MemoryArchiver:
         journal_messages: list[dict[str, Any]] | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        session_metadata: Mapping[str, Any] | None = None,
     ) -> str:
         raw = self.store._build_raw_checkpoint(messages)
         if persist:
@@ -839,9 +1068,10 @@ class MemoryArchiver:
                 await self._publish_write(
                     persist=True,
                     publish=publish,
-                    write=lambda: self.store.raw_archive(
+                    write=lambda: self._persist_raw(
                         journal,
                         session_key=session_key,
+                        session_metadata=session_metadata,
                         source_node_ids=source_node_ids,
                         source_record_ids=source_record_ids,
                     ),
@@ -901,6 +1131,7 @@ class MemoryArchiver:
         raw_journal_messages: list[dict[str, Any]] | None = None,
         source_node_ids: tuple[str, ...] = (),
         source_record_ids: tuple[str, ...] = (),
+        session_metadata: Mapping[str, Any] | None = None,
     ) -> str | None:
         """Generate a replacement checkpoint and optionally persist it."""
         if not source_messages:
@@ -921,6 +1152,7 @@ class MemoryArchiver:
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                session_metadata=session_metadata,
             )
 
         prompt = render_template(
@@ -1067,9 +1299,10 @@ class MemoryArchiver:
             await self._publish_write(
                 persist=True,
                 publish=publish,
-                write=lambda: self.store.append_history(
+                write=lambda: self._persist_summary(
                     summary,
                     session_key=session_key,
+                    session_metadata=session_metadata,
                     source_node_ids=source_node_ids,
                     source_record_ids=source_record_ids,
                 ),
@@ -1126,6 +1359,7 @@ class MemoryArchiver:
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                session_metadata=session.metadata,
             )
         prefix = Session(
             key=session.key,
@@ -1152,6 +1386,7 @@ class MemoryArchiver:
                 journal_messages=raw_journal_messages,
                 source_node_ids=source_node_ids,
                 source_record_ids=source_record_ids,
+                session_metadata=session.metadata,
             )
         channel = session.key.split(":", 1)[0] if ":" in session.key else None
         workspace: Path | None = None
@@ -1179,6 +1414,7 @@ class MemoryArchiver:
             raw_journal_messages=raw_journal_messages,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
+            session_metadata=session.metadata,
         )
 
 
@@ -1194,6 +1430,9 @@ class Consolidator:
         build_messages: Callable[..., list[dict[str, Any]]],
         get_tool_definitions: Callable[[], list[dict[str, Any]]],
         resolve_prompt_context: Callable[[Session], tuple[str | None, Path | None]] | None = None,
+        archive_targets: (
+            Callable[[str, Mapping[str, Any] | None], Sequence[ArchiveTarget]] | None
+        ) = None,
         on_memory_contributed: Callable[[str], None] | None = None,
     ):
         self.store = store
@@ -1206,6 +1445,7 @@ class Consolidator:
             build_messages=build_messages,
             get_tool_definitions=get_tool_definitions,
             resolve_prompt_context=resolve_prompt_context,
+            archive_targets=archive_targets,
         )
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
@@ -1230,7 +1470,8 @@ class Consolidator:
                 )
                 if not settings.generate_memory:
                     return False
-                write()
+                if not write():
+                    return False
                 newly_contributed = not settings.contributed
                 metadata[SESSION_MEMORY_METADATA_KEY] = (
                     settings.mark_contributed().metadata_value()
@@ -1266,6 +1507,7 @@ class Consolidator:
         tools: list[dict[str, Any]],
         provider_state: ProviderConversationState | None = None,
         persist: bool = True,
+        session_metadata: Mapping[str, Any] | None = None,
         session_generation: str | None = None,
         source_ids_resolver: Callable[
             [list[dict[str, Any]]],
@@ -1316,6 +1558,7 @@ class Consolidator:
             publish=publish,
             source_node_ids=source_node_ids,
             source_record_ids=source_record_ids,
+            session_metadata=session_metadata,
         )
         if summary is None:
             return None
@@ -1331,6 +1574,7 @@ class Consolidator:
         session_key: str,
         tools: list[dict[str, Any]],
         persist: bool = True,
+        session_metadata: Mapping[str, Any] | None = None,
         session_generation: str | None = None,
         source_ids_resolver: Callable[
             [list[dict[str, Any]]],
@@ -1346,6 +1590,7 @@ class Consolidator:
             tools=tools,
             provider_state=state,
             persist=persist,
+            session_metadata=session_metadata,
             session_generation=session_generation,
             source_ids_resolver=source_ids_resolver,
         )

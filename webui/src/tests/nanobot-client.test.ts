@@ -302,6 +302,22 @@ describe("NanobotClient", () => {
     client.close();
   });
 
+  it("delivers payload-free Bot catalog changes, isolates listeners and unsubscribes", () => {
+    const client = new NanobotClient({ url: "ws://test", socketFactory: (url) => new FakeSocket(url) as unknown as WebSocket });
+    const botsUpdated = vi.fn();
+    client.onBotsUpdated(() => { throw new Error("view failed"); });
+    const unsubscribe = client.onBotsUpdated(botsUpdated);
+    client.connect();
+    lastSocket().fakeOpen();
+    lastSocket().fakeMessage({ event: "bots_updated" });
+    expect(botsUpdated).toHaveBeenCalledTimes(1);
+    expect(botsUpdated).toHaveBeenCalledWith();
+    unsubscribe();
+    lastSocket().fakeMessage({ event: "bots_updated" });
+    expect(botsUpdated).toHaveBeenCalledTimes(1);
+    client.close();
+  });
+
   it("emits live task notices without mounted chats, not when the chat replays", () => {
     const client = new NanobotClient({ url: "ws://test", reconnect: false,
       socketFactory: (url) => new FakeSocket(url) as unknown as WebSocket });

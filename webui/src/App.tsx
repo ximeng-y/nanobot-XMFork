@@ -15,6 +15,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { ChannelPairing } from "@/components/pairing/ChannelPairing";
 import { StarPrompt } from "@/components/StarPrompt";
 import { Sidebar } from "@/components/Sidebar";
+import { BotsManagerDialog } from "@/components/bots/BotsManagerDialog";
 import { RemoteInstances } from "@/components/remote/RemoteInstances";
 import { useRemoteConnections } from "@/components/remote/remote-context";
 import { LazyRemoteConnectionsPage } from "@/components/remote/LazyRemoteConnectionsPage";
@@ -68,6 +69,7 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 
 import { useLocalGateway } from "@/hooks/useLocalGateway";
 import { useSessions } from "@/hooks/useSessions";
+import { useBots } from "@/hooks/useBots";
 import { useReconnectRuns } from "@/hooks/useReconnectRuns";
 import { useDeferredTitleRefresh } from "@/hooks/useDeferredTitleRefresh";
 import { useSidebarState } from "@/hooks/useSidebarState";
@@ -465,19 +467,24 @@ function Shell({
   }, [reportManagementSurface, theme]);
   const remoteConnectionsRef = useRef(remoteConnections);
   remoteConnectionsRef.current = remoteConnections;
-  const { client, getToken } = useClient();
+  const { client, getToken, token: authenticatedToken } = useClient();
   useReconnectRuns(client, getToken);
   const {
     sessions,
     loading,
     initialLoading: sessionsInitialLoading,
     error: sessionsError,
-    refresh,
+    refresh: refreshSessions,
     createChat,
     forkChat,
     deleteChat,
     getSessionAutomations,
   } = useSessions();
+  const { catalog: botsCatalog, refresh: refreshBots } = useBots(
+    client,
+    authenticatedToken,
+    refreshSessions,
+  );
   // Failed reads retain an empty list or partial reload cache, not proof of deletion.
   const sessionsLoaded = !loading && sessionsError === null;
   const {
@@ -513,9 +520,13 @@ function Shell({
   const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
   const [sidebarDragging, setSidebarDragging] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [botsManagerOpen, setBotsManagerOpen] = useState(false);
   useEffect(() => {
-    // The drawer portals outside the local host panel; don't leave it over a remote view.
-    if (!localActive || managingConnections) setMobileSidebarOpen(false);
+    // These portals sit outside the local host panel; don't leave them over a remote view.
+    if (!localActive || managingConnections) {
+      setMobileSidebarOpen(false);
+      setBotsManagerOpen(false);
+    }
   }, [localActive, managingConnections]);
   const mobileSidebarRef = useRef<HTMLDivElement>(null);
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
@@ -1400,6 +1411,16 @@ function Shell({
     setSessionSearchOpen(true);
   }, []);
 
+  const onOpenBots = useCallback(() => {
+    setSessionSearchOpen(false);
+    setMobileSidebarOpen(false);
+    setBotsManagerOpen(true);
+  }, []);
+
+  const onBotCatalogChanged = useCallback(() => {
+    void refreshBots();
+  }, [refreshBots]);
+
   const onAddPane = useCallback(async () => {
     const tabKey = activeTabKey;
     if (
@@ -1672,7 +1693,7 @@ function Shell({
 
   const onTurnEnd = useDeferredTitleRefresh(
     temporaryChatActive ? null : activePaneSession,
-    refresh,
+    refreshSessions,
   );
 
   const deleteContextRef = useRef({ topicSessions, activeKey, activeTabState, view });
@@ -2176,6 +2197,7 @@ function Shell({
     onOpenMemory,
     onSettingsIntent,
     onOpenSearch: onOpenSessionSearch,
+    onOpenBots,
     activeUtility: !managingConnections && (view === "apps" || view === "automations" || view === "memory")
       ? view
       : null,
@@ -2331,6 +2353,17 @@ function Shell({
               />
             </Suspense>
           ) : null}
+          <BotsManagerDialog
+            open={botsManagerOpen}
+            onOpenChange={setBotsManagerOpen}
+            bots={botsCatalog?.bots ?? []}
+            defaultAgentsMd={botsCatalog?.default_agents_md ?? ""}
+            modelPresets={settingsSnapshot?.model_presets ?? []}
+            transport={client}
+            token={getToken()}
+            onChanged={onBotCatalogChanged}
+            onCreated={onBotCatalogChanged}
+          />
         <main ref={managementMain}
           data-theme-surface
           aria-hidden={managingConnections && remoteConnections?.embeddedManagement || undefined}
@@ -2451,7 +2484,7 @@ function Shell({
                           pendingFirstMessage={pendingAutomationMessage}
                           onPendingFirstMessageConsumed={onPendingAutomationMessageConsumed}
                           onForkChat={onForkChat}
-                          onTurnEnd={context.active ? onTurnEnd : () => void refresh()}
+                          onTurnEnd={context.active ? onTurnEnd : () => void refreshSessions()}
                           theme={theme}
                           onToggleTheme={toggle}
                           hideSidebarToggle={!context.active}
@@ -2509,6 +2542,7 @@ function Shell({
                     mainNavigationExpanded={showMainSidebar && hostSidebarOpen}
                     hostChromeInset={showHostChrome}
                     onBackToChat={onBackToChat}
+                    bots={botsCatalog?.bots ?? []}
                   />
                 </Suspense> : <Suspense fallback={<StartupShell embedded surface={view === "apps" && isAppsSection(settingsInitialSection) ? settingsInitialSection : view} sidebarExpanded={hostSidebarOpen} />}>
                   <SettingsView
@@ -2529,6 +2563,7 @@ function Shell({
                     onStartAutomationChat={onStartAutomationChat}
                     titleOverrides={sidebarState.title_overrides}
                     sessions={topicSessions}
+                    bots={botsCatalog?.bots ?? []}
                     onSectionChange={onSettingsSectionChange}
                     onLogout={onLogout}
                     onRestart={onRestart}

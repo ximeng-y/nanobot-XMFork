@@ -62,6 +62,7 @@ const sessionUpdateHandlers = new Set<(
 ) => void>();
 const sidebarStateUpdateHandlers = new Set<(state: SidebarStatePayload) => void>();
 const pairingChangeHandlers = new Set<() => void>();
+const botsUpdatedHandlers = new Set<() => void>();
 const readyHandlers = new Set<() => void>();
 let mockSessions: ChatSummary[] = [];
 
@@ -292,6 +293,10 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
       pairingChangeHandlers.add(handler);
       return () => pairingChangeHandlers.delete(handler);
     };
+    onBotsUpdated = (handler: () => void) => {
+      botsUpdatedHandlers.add(handler);
+      return () => botsUpdatedHandlers.delete(handler);
+    };
     onReady = (handler: () => void) => {
       readyHandlers.add(handler);
       return () => readyHandlers.delete(handler);
@@ -385,6 +390,7 @@ describe("App layout", () => {
     sessionUpdateHandlers.clear();
     sidebarStateUpdateHandlers.clear();
     pairingChangeHandlers.clear();
+    botsUpdatedHandlers.clear();
     readyHandlers.clear();
     window.history.replaceState(null, "", "/");
     sessionStorage.removeItem("nanobot.remote-instance");
@@ -793,6 +799,50 @@ describe("App layout", () => {
     const sections = await screen.findByRole("group", { name: "Apps" });
     expect(within(sections).getAllByRole("button").map((button) => button.textContent)).toEqual(["Tools", "Skills", "Channels"]);
     expect(within(sections).getByRole("button", { name: "Tools" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("opens Bot management and refreshes the catalog and sessions on bots_updated", async () => {
+    const bot = {
+      id: "default",
+      name: "Default Bot",
+      kind: "default" as const,
+      channel_origin: null,
+      avatar: { type: "svg" as const, file: "", seed: "seed", version: "v1" },
+      default_model_preset: "default",
+      default_model_missing: false,
+      access_mode: "restricted" as const,
+      memory: { use_global: true, contribute_global: false, enable_local: false },
+      persona_summary: "",
+      bound_channels: [],
+      has_local_memory: false,
+      created_at: "2026-12-05T00:00:00Z",
+      updated_at: "2026-12-05T00:00:00Z",
+      deleted_at: null,
+    };
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/bots": {
+        bots: [bot],
+        deleted_bots: [],
+        default_bot_id: "default",
+        default_agents_md: "# Default persona",
+      },
+      "/api/bots/default": { ...bot, agents_md: "# Default persona" },
+    });
+    render(<App />);
+
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url) === "/api/bots");
+    await waitFor(() => expect(reads()).toHaveLength(1));
+    const sidebar = await screen.findByRole("navigation", { name: "Sidebar navigation" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "Bots" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Bot management" });
+    await waitFor(() => expect(within(dialog).getAllByText("Default Bot").length).toBeGreaterThan(0));
+    const sessionRefreshes = refreshSpy.mock.calls.length;
+    act(() => { botsUpdatedHandlers.forEach((handler) => handler()); });
+    await waitFor(() => expect(reads()).toHaveLength(2));
+    expect(refreshSpy).toHaveBeenCalledTimes(sessionRefreshes + 1);
   });
 
   it("keeps focus and independent searches when navigating among Apps sections", async () => {

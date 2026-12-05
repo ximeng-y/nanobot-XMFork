@@ -103,6 +103,7 @@ type SessionUpdateHandler = (
 ) => void;
 type SidebarStateUpdateHandler = (state: SidebarStatePayload) => void;
 type PairingChangeHandler = () => void;
+type BotsUpdatedHandler = () => void;
 type RunStatusHandler = (chatId: string, state: RunState) => void;
 
 /** Structured errors surfaced to the UI.
@@ -256,6 +257,7 @@ export class NanobotClient {
   private errorHandlers = new Set<ErrorHandler>();
   private taskNoticeHandlers = new Set<(notice: TaskNotice) => void>();
   private pairingChangeHandlers = new Set<PairingChangeHandler>();
+  private botsUpdatedHandlers = new Set<BotsUpdatedHandler>();
   private readyHandlers = new Set<() => void>();
   private chatHandlers = new Map<string, Set<EventHandler>>();
   private transcriptHandlers = new Map<string, { handler: EventHandler }>();
@@ -344,6 +346,11 @@ export class NanobotClient {
   onPairingChange(handler: PairingChangeHandler): Unsubscribe {
     this.pairingChangeHandlers.add(handler);
     return () => { this.pairingChangeHandlers.delete(handler); };
+  }
+
+  onBotsUpdated(handler: BotsUpdatedHandler): Unsubscribe {
+    this.botsUpdatedHandlers.add(handler);
+    return () => { this.botsUpdatedHandlers.delete(handler); };
   }
 
   onReady(handler: () => void): Unsubscribe {
@@ -1220,6 +1227,11 @@ export class NanobotClient {
       return;
     }
 
+    if ((parsed.event as string) === "bots_updated") {
+      this.emitBotsUpdated();
+      return;
+    }
+
     if (parsed.event === "sidebar_state_updated") {
       this.emitSidebarStateUpdate(parsed.state);
       return;
@@ -1267,6 +1279,16 @@ export class NanobotClient {
   private emitSidebarStateUpdate(state: SidebarStatePayload): void {
     for (const handler of this.sidebarStateUpdateHandlers) {
       handler(state);
+    }
+  }
+
+  private emitBotsUpdated(): void {
+    for (const handler of this.botsUpdatedHandlers) {
+      try {
+        handler();
+      } catch {
+        // One listener must not block another Bot catalog refresh.
+      }
     }
   }
 

@@ -442,7 +442,8 @@ export function ThreadShell({
     ? (botSession.botLocked ?? botSession.projectLocked ?? true)
     : false;
   const sourceChannel = botSession?.sourceChannel?.trim() || null;
-  const deletedBotSession = botSession?.botDeleted === true;
+  const deletedBotSession = botSession?.botDeleted === true
+    || (botLocked && sessionBotId !== null && deletedBotIds.has(sessionBotId));
   const externalReadOnlySession = botSession?.readOnly === true
     && sourceChannel !== null
     && sourceChannel !== "websocket";

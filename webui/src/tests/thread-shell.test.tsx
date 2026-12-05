@@ -739,7 +739,7 @@ describe("ThreadShell", () => {
     expect(client.sendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("allows a locked writable chat to send when the Bot directory is missing", async () => {
+  it("allows a locked writable chat to send when the Bot directory is not loaded and deletion is not explicit", async () => {
     const client = makeClient();
     const lockedSession = botSession("locked-writable", {
       botId: "research",
@@ -749,7 +749,7 @@ describe("ThreadShell", () => {
     });
     render(wrap(client, <ThreadShell
       session={lockedSession} title="Locked writable" onToggleSidebar={() => {}}
-      bots={[]} defaultBotId="default" deletedBotIds={new Set(["research"])}
+      bots={[]} defaultBotId="default"
     />));
 
     const input = await screen.findByLabelText("Message input");
@@ -867,7 +867,24 @@ describe("ThreadShell", () => {
     expect(client.attach).toHaveBeenCalledWith("writable-chat");
   });
 
-  it("stops reattaching a chat that turns read-only while keeping other live chats", async () => {
+  it.each([
+    {
+      label: "session row",
+      readOnly: true,
+      botDeleted: true,
+      deletedBotIds: [] as string[],
+    },
+    {
+      label: "deleted Bot directory",
+      readOnly: false,
+      botDeleted: false,
+      deletedBotIds: ["research"],
+    },
+  ])("stops reattaching a chat made read-only by its $label while keeping other live chats", async ({
+    readOnly,
+    botDeleted,
+    deletedBotIds,
+  }) => {
     class ReconnectingSocket {
       readyState = 0;
       sent: string[] = [];
@@ -926,19 +943,20 @@ describe("ThreadShell", () => {
     });
     const readonlySession = {
       ...writableSession,
-      readOnly: true,
-      botDeleted: true,
+      readOnly,
+      botDeleted,
     };
     try {
-      const view = (session: typeof writableSession) => (
+      const view = (session: typeof writableSession, deletedIds: ReadonlySet<string>) => (
         <ClientProvider client={client} token="tok" modelName={null}
           ingressLimits={INGRESS_LIMITS} webuiCapabilities={[]}>
-          <ThreadShell session={session} title="Converted" onToggleSidebar={() => {}} />
+          <ThreadShell session={session} title="Converted" onToggleSidebar={() => {}}
+            deletedBotIds={deletedIds} />
         </ClientProvider>
       );
       const backgroundHandler = vi.fn();
       client.onChat("background-chat", backgroundHandler);
-      const rendered = render(view(writableSession));
+      const rendered = render(view(writableSession, new Set()));
       await waitFor(() => {
         expect(firstSocket.sent.map((frame) => JSON.parse(frame))).toEqual(expect.arrayContaining([
           { type: "attach", chat_id: "converted-chat" },
@@ -946,7 +964,7 @@ describe("ThreadShell", () => {
         ]));
       });
 
-      rendered.rerender(view(readonlySession));
+      rendered.rerender(view(readonlySession, new Set(deletedBotIds)));
       await screen.findByTestId("thread-readonly-notice");
       await act(async () => {
         firstSocket.receive({ event: "attached", chat_id: "converted-chat", live_turn_ids: [] });

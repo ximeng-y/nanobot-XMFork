@@ -901,6 +901,7 @@ def _run_claimed_gateway(
         webui_discard_session=agent.discard_session,
         config_path=Path(config_path),
         bot_runtime=bot_runtime,
+        agent_loop=agent,
     )
 
     async def _pick_heartbeat_target() -> tuple[str, str]:

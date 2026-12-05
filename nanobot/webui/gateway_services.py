@@ -14,6 +14,7 @@ from nanobot.channels.websocket.attachment_policy import AttachmentIngressLimits
 from nanobot.channels.websocket.attachment_store import AttachmentStore
 from nanobot.config.loader import get_config_path
 from nanobot.webui.automation_routes import WebUIAutomationRoutes
+from nanobot.webui.bots_api import BotsGatewayService
 from nanobot.webui.gateway_endpoint import WebUIGatewayEndpoint
 from nanobot.webui.gateway_tokens import GatewayTokenStore
 from nanobot.webui.ingress_policy import WebUIIngressPolicy
@@ -27,6 +28,7 @@ from nanobot.webui.workspaces import WebUIWorkspaceController
 from nanobot.webui.ws_http import GatewayHTTPHandler
 
 if TYPE_CHECKING:
+    from nanobot.agent.memory import MemoryStore
     from nanobot.agent.subagent import SubagentManager
     from nanobot.bus.queue import MessageBus
     from nanobot.channels.websocket.runtime import WebSocketConfig
@@ -52,6 +54,7 @@ class GatewayServices:
     workspaces: WebUIWorkspaceController
     temporary_chats: WebUITemporaryChats
     session_projection: WebUISessionProjection
+    bots: BotsGatewayService | None
     session_manager: SessionManager | None
     cron_service: CronService | None
     local_trigger_store: LocalTriggerStore | None
@@ -77,6 +80,9 @@ def build_gateway_services(
     local_trigger_store: LocalTriggerStore | None = None,
     cron_pending_job_ids: Callable[[str], set[str]] | None = None,
     local_trigger_pending_ids: Callable[[str], set[str]] | None = None,
+    bots: BotsGatewayService | None = None,
+    global_store: Callable[[], MemoryStore] | None = None,
+    local_store: Callable[[str], MemoryStore] | None = None,
     channel_feature_action: Callable[..., Any] | None = None,
     channel_runtime_status: Callable[[], dict[str, Any]] | None = None,
     mcp_runtime_status: Callable[[], Mapping[str, str]] | None = None,
@@ -130,7 +136,12 @@ def build_gateway_services(
         logger=logger,
         attachments=attachments,
     )
-    memory = WebUIMemoryService(workspace_path)
+    memory = WebUIMemoryService(
+        workspace_path,
+        bot_workspace=(bots.bot_workspace if bots is not None else None),
+        global_store=global_store,
+        local_store=local_store,
+    )
     uploads = AttachmentHTTP(AttachmentStore(
         attachments.data_dir / "media" / "websocket",
         limits=ingress.attachments,
@@ -164,6 +175,7 @@ def build_gateway_services(
         tokens=tokens,
         media=media,
         memory=memory,
+        bots=bots,
         attachments=attachments,
         uploads=uploads,
         ingress=ingress,
@@ -207,6 +219,7 @@ def build_gateway_services(
         workspaces=workspaces,
         temporary_chats=temporary_chats,
         session_projection=session_projection,
+        bots=bots,
         session_manager=session_manager,
         cron_service=cron_service,
         local_trigger_store=local_trigger_store,

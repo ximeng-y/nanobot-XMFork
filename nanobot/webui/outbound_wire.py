@@ -170,6 +170,11 @@ class SessionUpdatedWirePayload(_ChatWirePayload):
     scope: NotRequired[str]
 
 
+class ExternalSessionUpdatedWirePayload(TypedDict):
+    event: Literal["session_updated"]
+    session_key: str
+
+
 class UserInputWirePayload(_ChatWirePayload):
     event: Literal["user_message"]
     text: str
@@ -204,6 +209,7 @@ WebUIWirePayload: TypeAlias = (
     | SubagentTaskWirePayload | MessageWirePayload | StreamWirePayload | FileEditWirePayload
     | GoalStateWirePayload | GoalStatusWirePayload | SessionUpdatedWirePayload | UserInputWirePayload
     | PairingChangedWirePayload | RuntimeModelWirePayload | TurnModelWirePayload
+    | ExternalSessionUpdatedWirePayload
 )
 WebUIWirePersistence: TypeAlias = Literal[
     "transient",

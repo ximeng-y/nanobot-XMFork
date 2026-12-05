@@ -25,7 +25,7 @@ from nanobot.bus.outbound_events import (
     UserInputEvent,
 )
 from nanobot.bus.queue import MessageBus
-from nanobot.bus.runtime_events import SubagentTaskChanged
+from nanobot.bus.runtime_events import SessionTurnPersisted, SubagentTaskChanged
 from nanobot.context_graph import ContextGraph, ContextGraphParts, graph_from_parts
 from nanobot.context_sources import PromptSourcesEvent
 from nanobot.events import ModelRequestEvent
@@ -46,6 +46,7 @@ from nanobot.webui.metadata import (
     WEBUI_TURN_METADATA_KEY,
 )
 from nanobot.webui.outbound_wire import (
+    ExternalSessionUpdatedWirePayload,
     FileEditWirePayload,
     GoalStateWirePayload,
     GoalStatusWirePayload,
@@ -69,6 +70,8 @@ from nanobot.webui.transcript import WEBUI_TRANSCRIPT_INCOMPLETE_KEY, WebUITrans
 
 if TYPE_CHECKING:
     from websockets.asyncio.server import ServerConnection
+
+    from nanobot.webui.bots_api import BotsGatewayService
 
 
 @dataclass(frozen=True)
@@ -168,6 +171,22 @@ class WebUIOutboundDelivery:
             await bus.publish_event(event, channel=channel, chat_id="*")
 
         return bus.subscribe(queue_changed, PairingChanged)
+
+    def bind_external_session_updates(
+        self,
+        bus: MessageBus,
+        *,
+        bots: BotsGatewayService,
+    ) -> Callable[[], None]:
+        async def persisted(event: SessionTurnPersisted) -> None:
+            if event.context.channel == "websocket":
+                return
+            session_key = event.context.session_key
+            if not session_key or not bots.is_external_session_key(session_key):
+                return
+            await self.external_session_updated(session_key)
+
+        return bus.subscribe(persisted, SessionTurnPersisted)
 
     def discard(self, chat_id: str, *, complete: bool = False) -> None:
         """Forget unclosed streams when a turn ends or its chat is discarded."""
@@ -711,6 +730,16 @@ class WebUIOutboundDelivery:
         payload: SessionUpdatedWirePayload = {"event": "session_updated", "chat_id": chat_id}
         if scope:
             payload["scope"] = scope
+        await self._fanout(recipients, payload, label=" session_updated ")
+
+    async def external_session_updated(self, session_key: str) -> None:
+        recipients = self._transport.webui_recipients("all_connections")
+        if not recipients:
+            return
+        payload: ExternalSessionUpdatedWirePayload = {
+            "event": "session_updated",
+            "session_key": session_key,
+        }
         await self._fanout(recipients, payload, label=" session_updated ")
 
     async def _send_runtime_model_updated(self, model_name: str | None, model_preset: str | None) -> None:

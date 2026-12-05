@@ -42,6 +42,8 @@ class TemporaryChatMessagePolicy:
 
     session_generation: str
     workspace_scope: WorkspaceScope
+    bot_id: str | None = None
+    bot_name: str | None = None
 
 
 class WebUITemporaryChats:
@@ -71,6 +73,8 @@ class WebUITemporaryChats:
         # events cannot create a durable transcript after a chat is discarded.
         self._known_transient_chat_ids: set[str] = set()
         self._media_paths: dict[str, set[str]] = {}
+        self._bot_identities: dict[str, tuple[str | None, str | None]] = {}
+        self._workspace_scopes: dict[str, WorkspaceScope] = {}
 
     def _cached_session_is_transient(self, chat_id: str) -> bool:
         if self._sessions is None:
@@ -78,14 +82,23 @@ class WebUITemporaryChats:
         identity = self._sessions.state.peek_identity(webui_session_key(chat_id))
         return identity is not None and not identity.policy.persist
 
-    async def create(self, owner: object, *, trusted_webui: bool) -> str:
+    async def create(
+        self,
+        owner: object,
+        *,
+        trusted_webui: bool,
+        chat_id: str | None = None,
+        workspace_scope: WorkspaceScope | None = None,
+        bot_id: str | None = None,
+        bot_name: str | None = None,
+    ) -> str:
         """Create a server-identified chat owned by one authenticated WebUI connection."""
         if not trusted_webui:
             raise TemporaryChatError("access_denied")
         if self._sessions is None:
             raise TemporaryChatError("temporary_chat_unavailable")
 
-        chat_id = str(uuid.uuid4())
+        chat_id = chat_id or str(uuid.uuid4())
         session = await self._sessions.state.register_transient(
             webui_session_key(chat_id),
             disabled_tools=_TEMPORARY_CHAT_DISABLED_TOOLS,
@@ -95,6 +108,10 @@ class WebUITemporaryChats:
         self._owners[chat_id] = owner
         self._owner_chat_ids.setdefault(owner, set()).add(chat_id)
         self._known_transient_chat_ids.add(chat_id)
+        self._bot_identities[chat_id] = (bot_id, bot_name)
+        self._workspace_scopes[chat_id] = (
+            workspace_scope or self._workspaces.restricted_default_scope()
+        )
         return chat_id
 
     def message_policy(
@@ -121,7 +138,12 @@ class WebUITemporaryChats:
 
         return TemporaryChatMessagePolicy(
             session_generation=identity.generation,
-            workspace_scope=self._workspaces.restricted_default_scope(),
+            workspace_scope=self._workspace_scopes.get(
+                chat_id,
+                self._workspaces.restricted_default_scope(),
+            ),
+            bot_id=self._bot_identities.get(chat_id, (None, None))[0],
+            bot_name=self._bot_identities.get(chat_id, (None, None))[1],
         )
 
     def validate_attach(self, chat_id: str) -> None:
@@ -138,6 +160,20 @@ class WebUITemporaryChats:
             raise TemporaryChatError("temporary_chat_workspace_rejected")
         if chat_id in self._known_transient_chat_ids:
             raise TemporaryChatError("temporary_chat_unavailable")
+
+    def set_identity(
+        self,
+        owner: object,
+        chat_id: str,
+        *,
+        workspace_scope: WorkspaceScope,
+        bot_id: str | None,
+        bot_name: str | None,
+    ) -> None:
+        if not self._cached_session_is_transient(chat_id) or self._owners.get(chat_id) is not owner:
+            raise TemporaryChatError("temporary_chat_unavailable")
+        self._workspace_scopes[chat_id] = workspace_scope
+        self._bot_identities[chat_id] = (bot_id, bot_name)
 
     def register_media(self, owner: object, chat_id: str, paths: list[str]) -> None:
         if not paths:
@@ -220,6 +256,8 @@ class WebUITemporaryChats:
         session_key = webui_session_key(chat_id)
         self._forget_owner(owner, chat_id)
         self._discard_media(chat_id)
+        self._bot_identities.pop(chat_id, None)
+        self._workspace_scopes.pop(chat_id, None)
         if self._sessions is not None:
             await self._sessions.state.discard(session_key)
         await self._bus.publish_inbound(
@@ -243,3 +281,5 @@ class WebUITemporaryChats:
         self._owners.clear()
         self._owner_chat_ids.clear()
         self._known_transient_chat_ids.clear()
+        self._bot_identities.clear()
+        self._workspace_scopes.clear()

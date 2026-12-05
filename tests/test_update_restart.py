@@ -60,6 +60,11 @@ from nanobot.update_worker import (
 )
 
 OFFICIAL_TEST_VERSION = "0.4.2"
+# v0.4.2-xm.5 默认 prompts/README.md 的小型发布内容夹具。
+XM5_PROMPT_README = (
+    b"# Prompt Overrides\n\n"
+    b"This folder holds plain-language prompt overrides for this workspace.\n"
+)
 
 
 def _port():
@@ -164,6 +169,30 @@ def _xm5_backup_paths(home, workspace):
     )
 
 
+def _write_workspace_files(workspace, files):
+    for name, content in files.items():
+        path = workspace / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
+def _assert_workspace_files(workspace, files):
+    for name, content in files.items():
+        assert (workspace / name).read_bytes() == content
+
+
+def _xm5_workspace_files(root_file=None):
+    files = {
+        "SOUL.md": b"original persona",
+        "USER.md": b"original user",
+        "memory/MEMORY.md": b"original memory",
+        "prompts/README.md": XM5_PROMPT_README,
+    }
+    if root_file is not None:
+        files[root_file] = b"ordinary unbacked user root file"
+    return files
+
+
 def test_xm5_grant_cannot_omit_targets_reserved_by_a_newer_job(private_home, tmp_path):
     home, workspace = tmp_path / "profile", tmp_path / "workspace"
     selectors = dict(home=home, data_dir=home, config=home / "config.json", workspace=workspace)
@@ -179,14 +208,18 @@ def test_xm5_grant_cannot_omit_targets_reserved_by_a_newer_job(private_home, tmp
         handoff.release_reservation()
 
 
-@pytest.mark.parametrize("unbacked", [None, "notes.txt", "prompts", ".agents", "default", "after_grant"])
-def test_xm5_backup_handoff_migrates_only_within_reviewed_scope(
-    private_home, tmp_path, monkeypatch, official_version, unbacked,
+@pytest.mark.parametrize(("candidate_exits", "root_file"), [
+    (False, None),
+    (True, None),
+    (False, "notes.txt"),
+])
+def test_xm5_backup_handoff_preserves_legacy_sources_until_activation(
+    private_home, tmp_path, monkeypatch, official_version, candidate_exits, root_file,
 ):
     from nanobot import update_restart
-    from nanobot.agent.bot_runtime import migrate_bot_workspace
     from nanobot.cli import gateway_runtime
     from nanobot.config.schema import Config
+    from nanobot.update_fallback import require_unchanged_user_data
 
     home, workspace = tmp_path / "profile", tmp_path / "workspace"
     home.mkdir()
@@ -196,14 +229,8 @@ def test_xm5_backup_handoff_migrates_only_within_reviewed_scope(
     monkeypatch.setattr("nanobot.config.home._home_path", home)
     monkeypatch.setattr("nanobot.config.loader._current_config_path", config_path)
     config = Config.model_validate({"agents": {"defaults": {"workspace": str(workspace)}}})
-    legacy = {"SOUL.md": b"original persona", "USER.md": b"original user",
-              "memory/MEMORY.md": b"original memory"}
-    if unbacked and unbacked != "after_grant":
-        legacy[unbacked if unbacked == "notes.txt" else f"{unbacked}/keep.txt"] = b"not backed up"
-    for name, content in legacy.items():
-        path = workspace / name
-        path.parent.mkdir(exist_ok=True)
-        path.write_bytes(content)
+    legacy = _xm5_workspace_files(root_file)
+    _write_workspace_files(workspace, legacy)
 
     instance = GatewayInstance.resolve(config_path=config_path, workspace=str(workspace))
     runtime = GatewayRuntime(paths=instance.paths)
@@ -227,47 +254,155 @@ def test_xm5_backup_handoff_migrates_only_within_reviewed_scope(
     directory, spec = _job(previous, previous_version=previous.version, previous_paths=old_paths)
     request_digest = hashlib.sha256((directory / "request.json").read_bytes()).hexdigest()
     backup = ensure_backup(directory, spec.backup_sources, request_digest, mutated=False)
-    migrate = MagicMock(wraps=migrate_bot_workspace)
-    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace", migrate)
-    initialized = []
+    claimed = []
+    verification_calls = 0
+    maintenance_path = Path.home() / ".nanobot/updates/data-locks/maintenance.json"
+    frozen_roots = sorted({str(path.resolve()).casefold() for path in old_paths})
 
-    def start(job, original, grant):
-        if unbacked == "after_grant":
-            path = workspace / "default" / "keep.txt"
-            path.parent.mkdir()
-            legacy["default/keep.txt"] = b"appeared after grant"
-            path.write_bytes(legacy["default/keep.txt"])
-        startup = GatewayStartup(job, original, grant)
+    def start(directory_arg, original, grant):
+        startup = GatewayStartup(directory_arg, original, grant)
         gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
 
-    def claimed(_config, *, update_profile, **_kwargs):
-        initialized.append(update_profile)
+    def claimed_gateway(_config, *, update_profile, finalize_workspace_migration=None, **_kwargs):
+        claimed.append((update_profile, finalize_workspace_migration))
+
+    def wait_verified(_profiles, spec_arg, *, maintenance, **_kwargs):
+        nonlocal verification_calls
+        verification_calls += 1
+        assert len(claimed) == 1
+        update_profile, finalize_workspace_migration = claimed[0]
+        assert update_profile is not None
+
+        # 候选复制新布局，但 activation 前旧源路径和冻结备份都必须保持原样。
+        _assert_workspace_files(workspace, legacy)
+        require_unchanged_user_data(directory, spec_arg)
         assert legacy["SOUL.md"] in (workspace / "default/AGENTS.md").read_bytes()
         assert (workspace / ".agents/memory/USER.md").read_bytes() == legacy["USER.md"]
         assert (workspace / ".agents/memory/MEMORY.md").read_bytes() == legacy["memory/MEMORY.md"]
-        reservation = update_restart.read_record(Path.home() / ".nanobot/updates/data-locks/maintenance.json")
-        roots = sorted({str(path.resolve()).casefold() for path in old_paths})
-        assert reservation["roots"] == roots
-        assert reservation["grants"][previous_id]["roots"] == roots
+        assert (workspace / "default/prompts/README.md").read_bytes() == XM5_PROMPT_README
+        if root_file is not None:
+            assert (workspace / "default" / root_file).read_bytes() == legacy[root_file]
 
-    monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed)
+        assert maintenance == (verification_calls == 1)
+        if verification_calls == 1:
+            assert not (directory / "activation.json").exists()
+            assert len(_profiles) == 1
+            if candidate_exits:
+                raise ValueError("fixture candidate exited before activation")
+            return [update_profile]
+
+        assert verification_calls == 2
+        assert JobStatus.read(directory).phase == Phase.ACTIVATING
+        activation = update_restart.read_record(directory / "activation.json")
+        assert activation["plan_id"] == spec.plan_id
+        assert activation[previous_id] == asdict(update_profile.health_identity)
+        reservation = update_restart.read_record(maintenance_path)
+        assert reservation["roots"] == frozen_roots
+        assert reservation["grants"][previous_id]["roots"] == frozen_roots
+        assert callable(finalize_workspace_migration)
+        finalize_workspace_migration()
+        assert update_restart.read_record(maintenance_path) == reservation
+        return [update_profile]
+
+    monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed_gateway)
     monkeypatch.setattr(update_restart, "_start_gateway", start)
-    monkeypatch.setattr(update_restart, "_wait_verified", lambda *_a, **_kw: initialized)
-    if unbacked:
-        with pytest.raises(InstallationBusyError, match="did not back up"):
+    monkeypatch.setattr(update_restart, "_wait_verified", wait_verified)
+    if candidate_exits:
+        with pytest.raises(ValueError, match="exited before activation"):
             run_restarts(directory)
-        assert not initialized
-        migrate.assert_not_called()
-        assert all((workspace / name).read_bytes() == content for name, content in legacy.items())
-        assert not (workspace / ".agents/state.json").exists()
+        assert verification_calls == 1
+        assert not (directory / "activation.json").exists()
+        assert pending_update_path().exists()
+        _assert_workspace_files(workspace, legacy)
+        require_unchanged_user_data(directory, spec)
         assert verify_backup(directory, spec.backup_sources, request_digest, unchanged=True) == backup
     else:
         run_restarts(directory)
-        migrate.assert_called_once()
-        assert len(initialized) == 1
+        assert verification_calls == 2
+        assert len(claimed) == 1
+        assert not (workspace / "prompts").exists()
+        assert (workspace / "default/prompts/README.md").read_bytes() == XM5_PROMPT_README
+        if root_file is not None:
+            assert not (workspace / root_file).exists()
+            assert (workspace / "default" / root_file).read_bytes() == legacy[root_file]
         assert JobStatus.read(directory).phase == Phase.SUCCEEDED
         assert not pending_update_path().exists()
         assert verify_backup(directory, spec.backup_sources, request_digest) == backup
+
+
+@pytest.mark.parametrize("conflict", [".agents", "default", "after_grant"])
+def test_xm5_backup_handoff_rejects_unmanaged_migration_targets(
+    private_home, tmp_path, monkeypatch, official_version, conflict,
+):
+    from nanobot import update_restart
+    from nanobot.bots.migration import BotMigrationConflictError
+    from nanobot.cli import gateway_runtime
+    from nanobot.config.schema import Config
+    from nanobot.update_fallback import require_unchanged_user_data
+
+    home, workspace = tmp_path / "profile", tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    config_path = home / "config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("nanobot.config.home._home_path", home)
+    monkeypatch.setattr("nanobot.config.loader._current_config_path", config_path)
+    config = Config.model_validate({"agents": {"defaults": {"workspace": str(workspace)}}})
+    legacy = _xm5_workspace_files()
+    _write_workspace_files(workspace, legacy)
+    conflict_dir = "default" if conflict == "after_grant" else conflict
+    conflict_path = workspace / conflict_dir / "keep.txt"
+    conflict_content = b"foreign migration target"
+    if conflict != "after_grant":
+        conflict_path.parent.mkdir()
+        conflict_path.write_bytes(conflict_content)
+
+    instance = GatewayInstance.resolve(config_path=config_path, workspace=str(workspace))
+    runtime = GatewayRuntime(paths=instance.paths)
+    status = GatewayRuntime.status
+    monkeypatch.setattr(GatewayRuntime, "status", lambda self, **kw: replace(
+        status(self, **kw), launch_mode="background",
+    ))
+    monkeypatch.setattr(nanobot, "__version__", "0.4.2+xm.5")
+    with runtime.foreground_instance(instance.start_options(port=config.gateway.port)):
+        with record_gateway_profile(instance, runtime, data_dir=home, workspace=workspace,
+                                    port=config.gateway.port) as receipt:
+            previous_id = receipt.id
+    previous = inspect_profiles(sys.prefix)[0].receipt.model_copy(
+        update={"process_identity": "fixture stopped process", "pid": 2**31 - 1},
+    )
+    _save(installation_state_dir() / "profiles", previous)
+    monkeypatch.setattr(nanobot, "__version__", official_version)
+
+    old_paths = _xm5_backup_paths(home, workspace)
+    directory, spec = _job(previous, previous_version=previous.version, previous_paths=old_paths)
+    request_digest = hashlib.sha256((directory / "request.json").read_bytes()).hexdigest()
+    backup = ensure_backup(directory, spec.backup_sources, request_digest, mutated=False)
+    claimed = MagicMock()
+    started = False
+
+    def start(directory_arg, original, grant):
+        nonlocal started
+        started = True
+        if conflict == "after_grant":
+            conflict_path.parent.mkdir()
+            conflict_path.write_bytes(conflict_content)
+        startup = GatewayStartup(directory_arg, original, grant)
+        gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
+
+    monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed)
+    monkeypatch.setattr(update_restart, "_start_gateway", start)
+    with pytest.raises((InstallationBusyError, BotMigrationConflictError)):
+        run_restarts(directory)
+    claimed.assert_not_called()
+    if conflict == "after_grant":
+        assert started
+    if started:
+        assert conflict_path.read_bytes() == conflict_content
+    _assert_workspace_files(workspace, legacy)
+    require_unchanged_user_data(directory, spec)
+    assert verify_backup(directory, spec.backup_sources, request_digest, unchanged=True) == backup
+    assert not (directory / "activation.json").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Native Windows lifecycle execution requires a Windows runner")

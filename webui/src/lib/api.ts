@@ -1081,6 +1081,34 @@ export function fetchBot(
   );
 }
 
+export async function fetchBotAvatarBlob(
+  token: string,
+  botId: string,
+  version: string,
+  base: string = "",
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const query = new URLSearchParams({ v: version });
+  const res = await fetchWithTimeout(
+    `${base}/api/bots/${encodeURIComponent(botId)}/avatar?${query}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      credentials: "same-origin",
+      signal,
+    },
+    API_READ_TIMEOUT_MS,
+  );
+  if (!res.ok) {
+    const text = typeof res.text === "function" ? (await res.text()).trim() : "";
+    throw new ApiError(res.status, text || `HTTP ${res.status}`);
+  }
+  const contentType = (res.headers?.get?.("content-type") ?? "").toLowerCase();
+  if (contentType && !contentType.startsWith("image/")) {
+    throw new ApiError(res.status, "Gateway returned a non-image avatar response.");
+  }
+  return await res.blob();
+}
+
 export function createBot(
   transport: WebUIMutationTransport,
   input: BotMutationInput,

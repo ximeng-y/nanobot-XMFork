@@ -458,6 +458,26 @@ async def test_dream_prompt_reports_default_prompt(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("loop_has_memory", [False, True])
+async def test_dream_prompt_unavailable_does_not_initialize_another_workspace(
+    tmp_path, loop_has_memory,
+) -> None:
+    ctx = _make_dream_prompt_ctx(tmp_path, "/dream-prompt init", "init")
+    if loop_has_memory:
+        ctx.bot = SimpleNamespace(local_store=None)
+    else:
+        ctx.loop.context.memory = None
+
+    out = await cmd_dream_prompt(ctx)
+
+    assert "memory is disabled or unavailable for this Bot" in out.content
+    assert out.channel == ctx.msg.channel
+    assert out.chat_id == ctx.msg.chat_id
+    assert out.metadata["render_as"] == "text"
+    assert not (tmp_path / "prompts" / "dream.md").exists()
+
+
+@pytest.mark.asyncio
 async def test_dream_prompt_init_copies_default_prompt(tmp_path) -> None:
     ctx = _make_dream_prompt_ctx(tmp_path, "/dream-prompt init", "init")
 

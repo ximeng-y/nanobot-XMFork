@@ -47,7 +47,6 @@ from nanobot.security.network import is_loopback_host
 from nanobot.session.keys import HEARTBEAT_SESSION_KEY
 from nanobot.session.manager import SessionManager
 from nanobot.utils.evaluator import evaluate_response, resolve_evaluator_prompt
-from nanobot.utils.helpers import sync_workspace_templates
 from nanobot.utils.token_encoding import warmup_token_encoding
 from nanobot.webui.build import BuildMode
 from nanobot.webui.context_source_hook import create_context_source_hook
@@ -614,8 +613,6 @@ def _run_claimed_gateway(
         disabled_skills=config.agents.defaults.disabled_skills,
         model_preset_names=lambda: set(load_model_preset_catalog()),
     )
-    if bot_registry is None:
-        sync_workspace_templates(config.workspace_path)
     bus = MessageBus()
     fallback_model_observer = build_webui_fallback_model_observer(bus)
 

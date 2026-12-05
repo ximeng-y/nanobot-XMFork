@@ -501,9 +501,15 @@ async def cmd_dream_prompt(ctx: CommandContext) -> OutboundMessage:
     """Show or set up the workspace Dream memory instructions."""
     store = (
         ctx.bot.local_store
-        if ctx.bot is not None and ctx.bot.local_store is not None
+        if ctx.bot is not None
         else ctx.loop.context.memory
     )
+    if store is None:
+        return _side_channel_reply(
+            ctx.msg,
+            "Dream memory instructions are unavailable because memory is disabled or unavailable for this Bot.",
+            render_as="text",
+        )
     path = store.dream_prompt_file
     display_path = path.relative_to(store.workspace).as_posix()
     args = ctx.args.strip().lower()
@@ -553,11 +559,17 @@ async def cmd_evaluator_prompt(ctx: CommandContext) -> OutboundMessage:
     )
 
     bot_runtime = getattr(ctx.loop, "bot_runtime", None)
-    workspace = (
-        bot_runtime.bot_dir_for("default")
-        if bot_runtime is not None
-        else ctx.loop.context.memory.workspace
-    )
+    if bot_runtime is not None:
+        workspace = bot_runtime.bot_dir_for("default")
+    else:
+        store = ctx.loop.context.memory
+        if store is None:
+            return _side_channel_reply(
+                ctx.msg,
+                "Heartbeat evaluator prompt is unavailable because no workspace is available.",
+                render_as="text",
+            )
+        workspace = store.workspace
     path = evaluator_prompt_file(workspace)
     display_path = path.relative_to(workspace).as_posix()
     args = ctx.args.strip().lower()

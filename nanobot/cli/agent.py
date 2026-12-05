@@ -29,7 +29,6 @@ _CLASSIC_DEPENDENCIES = {
         "consume_restart_notice_from_env",
     ),
     "is_default_workspace": ("nanobot.config.paths", "is_default_workspace"),
-    "sync_workspace_templates": ("nanobot.utils.helpers", "sync_workspace_templates"),
 }
 
 
@@ -185,7 +184,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
     stream_renderer_class = _classic_dependency("StreamRenderer")
     consume_restart_notice_from_env = _classic_dependency("consume_restart_notice_from_env")
     is_default_workspace = _classic_dependency("is_default_workspace")
-    sync_workspace_templates = _classic_dependency("sync_workspace_templates")
     from nanobot.agent.bot_runtime import (
         BotSelectionError,
         make_bot_runtime_resolver,
@@ -226,11 +224,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
     except ValueError as exc:
         _print_agent_start_error(exc)
         raise typer.Exit(1) from exc
-
-    if registry is None:
-        # Until the Bot foundation is installed, retain the legacy flat
-        # workspace bootstrap.  Migrated/current layouts own their templates.
-        sync_workspace_templates(runtime_config.workspace_path)
 
     bus = MessageBus()
 

@@ -33,9 +33,10 @@ def trusted_bot_id_from_metadata(metadata: object) -> str | None:
     """Return an inbound Bot id only when the server marked it as trusted."""
     if not isinstance(metadata, Mapping):
         return None
-    if cast(Mapping[object, object], metadata).get(BOT_ID_TRUSTED_METADATA_KEY) is not True:
+    typed_metadata = cast(Mapping[object, object], metadata)
+    if typed_metadata.get(BOT_ID_TRUSTED_METADATA_KEY) is not True:
         return None
-    return bot_id_from_metadata(metadata)
+    return bot_id_from_metadata(typed_metadata)
 
 
 def mark_trusted_bot_id(metadata: dict[str, Any], bot_id: str) -> None:
@@ -62,7 +63,7 @@ def bot_identity_is_locked(metadata: object, messages: object = None) -> bool:
         return any(
             isinstance(message, Mapping)
             and cast(Mapping[object, object], message).get("role") == "user"
-            for message in messages
+            for message in cast(list[object] | tuple[object, ...], messages)
         )
     return False
 

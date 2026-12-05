@@ -2057,6 +2057,13 @@
     "messageEditCancel": "Cancel",
     "messageEditSave": "Save changes",
     "messageOperationFailed": "Could not update this message. Try again or refresh the conversation.",
+    "readOnly": {
+      "title": "Read-only history",
+      "external": "This conversation comes from the {{channel}} channel. You can view its history here; replies continue in the original channel.",
+      "deletedBot": "This Bot has been deleted. Its history remains available, but new messages and conversation changes are disabled.",
+      "generic": "This conversation is read-only. New messages and conversation changes are disabled.",
+      "channelFallback": "external"
+    },
     "subagents": {
       "stopFailed": "Could not stop this task.",
       "stopTask": "Stop {{label}}",
@@ -2800,6 +2807,7 @@
     "layout": "Layout",
     "addPane": "Add pane",
     "paneLimit": "Maximum {{count}} panes",
+    "readOnlyPane": "Read-only history cannot add conversation panes",
     "deleteConversations": "Delete all chats",
     "movePane": "Move {{title}} pane",
     "movePaneHint": "Drag to move, or use the arrow keys.",

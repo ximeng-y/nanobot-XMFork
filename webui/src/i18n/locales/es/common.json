@@ -1875,6 +1875,13 @@
     "messageEditCancel": "Cancelar",
     "messageEditSave": "Guardar cambios",
     "messageOperationFailed": "No se pudo actualizar el mensaje. Inténtalo de nuevo o recarga la conversación.",
+    "readOnly": {
+      "title": "Historial de solo lectura",
+      "external": "Esta conversación procede del canal {{channel}}. Aquí puedes ver el historial; las respuestas continúan en el canal original.",
+      "deletedBot": "Este Bot se ha eliminado. Su historial sigue disponible, pero no se pueden enviar mensajes ni modificar la conversación.",
+      "generic": "Esta conversación es de solo lectura. No se pueden enviar mensajes ni modificarla.",
+      "channelFallback": "externo"
+    },
     "subagents": {
       "stopFailed": "No se pudo detener esta tarea.",
       "stopTask": "Detener {{label}}",
@@ -2237,7 +2244,18 @@
         "fullShort": "Completo",
         "defaultDescription": "Lee y edita archivos y ejecuta comandos solo en el directorio de trabajo.",
         "fullDescription": "Permite acceder a archivos y ejecutar comandos fuera del directorio de trabajo."
+      },
+      "bot": {
+        "selectorAria": "Elegir Bot. Actual: {{name}}",
+        "currentAria": "Bot actual: {{name}}",
+        "menuAria": "Selección de Bot",
+        "locked": "El Bot se bloquea al iniciar este chat. Inicia un chat nuevo para usar otro Bot.",
+        "new": "Nuevo Bot",
+        "empty": "Elegir un Bot"
       }
+    },
+    "botWelcome": {
+      "model": "Modelo: {{model}}"
     },
     "scrollToBottom": "Desplazarse al final",
     "loadEarlier": "Cargar mensajes anteriores",
@@ -2607,6 +2625,7 @@
     "layout": "Diseño",
     "addPane": "Añadir panel",
     "paneLimit": "Máximo {{count}} paneles",
+    "readOnlyPane": "El historial de solo lectura no permite añadir paneles",
     "deleteConversations": "Eliminar todos los chats",
     "movePane": "Mover panel {{title}}",
     "movePaneHint": "Arrastra para mover. También puedes usar las flechas",

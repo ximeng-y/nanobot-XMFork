@@ -2057,6 +2057,13 @@
     "messageEditCancel": "取消",
     "messageEditSave": "保存修改",
     "messageOperationFailed": "未能更新这条消息，请重试或刷新对话。",
+    "readOnly": {
+      "title": "只读历史",
+      "external": "这个会话来自 {{channel}} 渠道，只能在这里查看历史记录；回复请回到原渠道。",
+      "deletedBot": "这个 Bot 已删除，历史记录仍可查看，但不能继续发送消息或修改对话。",
+      "generic": "这个会话只能查看，不能继续发送消息或修改对话。",
+      "channelFallback": "外部"
+    },
     "subagents": {
       "stopFailed": "无法停止此任务。",
       "stopTask": "停止 {{label}}",
@@ -2800,6 +2807,7 @@
     "layout": "布局",
     "addPane": "添加窗格",
     "paneLimit": "最多 {{count}} 个窗格",
+    "readOnlyPane": "只读历史不能新增对话窗格",
     "deleteConversations": "整组删除",
     "movePane": "移动 {{title}} 窗格",
     "movePaneHint": "拖动换位，也可以使用方向键。",

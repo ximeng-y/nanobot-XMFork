@@ -40,7 +40,7 @@ export function buildSeedAvatarSvg(seed: string): string {
   const rotation = (hash >>> 7) % 4;
   const eyeOffset = 15 + ((hash >>> 11) % 5);
 
-  let geometry = "";
+  let geometry: string;
   if (variant === 0) {
     geometry = `
       <rect x="12" y="12" width="16" height="16" rx="5" fill="${secondary}"/>

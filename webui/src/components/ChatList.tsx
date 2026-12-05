@@ -229,6 +229,13 @@ function isWorkbenchTabSurface(target: EventTarget | null): boolean {
     && target.closest("[data-workbench-tab-surface]") !== null;
 }
 
+function canManageSessionHistory(
+  session: ChatSummary,
+  botLookup: ReadonlyMap<string, BotSummary>,
+): boolean {
+  return !session.readOnly || resolveSessionBot(session, botLookup).deleted;
+}
+
 interface ChatListProps {
   listHeader?: ReactNode;
   sessions: ChatSummary[];
@@ -418,7 +425,7 @@ export const ChatList = memo(function ChatList({
       }
     }
     for (const session of sessions) {
-      if (session.readOnly) continue;
+      if (!canManageSessionHistory(session, botLookup)) continue;
       if (items.has(session.key)) continue;
       items.set(session.key, {
         key: session.key,
@@ -426,10 +433,12 @@ export const ChatList = memo(function ChatList({
       });
     }
     return items;
-  }, [paneGroups, sessions, t, titleOverrides]);
+  }, [botLookup, paneGroups, sessions, t, titleOverrides]);
   const archivableKeys = useMemo(() => {
     const keys = new Set(sessions
-      .filter((session) => !session.readOnly && session.projectLocked !== false)
+      .filter((session) => (
+        canManageSessionHistory(session, botLookup) && session.projectLocked !== false
+      ))
       .map((session) => session.key));
     for (const group of Object.values(paneGroups)) {
       for (const pane of group.panes) {
@@ -438,7 +447,7 @@ export const ChatList = memo(function ChatList({
       }
     }
     return keys;
-  }, [paneGroups, sessions]);
+  }, [botLookup, paneGroups, sessions]);
   const paneGroupTargets = useMemo(() => Array.from(new Map(
     Object.values(paneGroups)
       .filter((group) => group.visible ?? group.panes.length > 1)
@@ -623,7 +632,7 @@ export const ChatList = memo(function ChatList({
     : limitedGroups.findIndex((group) => group.kind === "project");
   const selectableDeleteKeys = Array.from(new Set(limitedGroups.flatMap((group) => (
     group.sessions.flatMap((session) => {
-      if (session.readOnly) return [];
+      if (!canManageSessionHistory(session, botLookup)) return [];
       const paneGroup = paneGroups[session.key];
       const isWorkbenchTab = paneGroup?.visible
         ?? ((paneGroup?.panes.length ?? 0) > 1);
@@ -841,6 +850,8 @@ export const ChatList = memo(function ChatList({
                     const resolvedBot = botGroupingEnabled
                       ? resolveSessionBot(s, botLookup, defaultBotLabel)
                       : null;
+                    const deletedBotHistory = resolvedBot?.deleted === true;
+                    const readOnlySession = s.readOnly === true || deletedBotHistory;
                     const resolvedPaneGroup = paneGroup ?? {
                       tabKey: s.key,
                       title,
@@ -1003,7 +1014,7 @@ export const ChatList = memo(function ChatList({
                         target.key !== paneGroup?.tabKey && !target.atCapacity
                       ));
                     const canDragSession = !deleteSelectionMode
-                      && !s.readOnly
+                      && !readOnlySession
                       && (!topicActive || hasPaneMoveTarget);
                     const actionMenuId = `session:${s.key}`;
                     return (
@@ -1018,7 +1029,7 @@ export const ChatList = memo(function ChatList({
                           data-chat-row={s.key}
                           data-sidebar-tab={s.key}
                           onContextMenu={(event) => {
-                            if (s.readOnly) {
+                            if (readOnlySession && !deletedBotHistory) {
                               event.preventDefault();
                               return;
                             }
@@ -1093,7 +1104,9 @@ export const ChatList = memo(function ChatList({
                               </span>
                           </button>}
                           <SessionActivityIndicator state={activityState} />
-                          {!deleteSelectionMode && !s.readOnly && renamingKey !== s.key ? (
+                          {!deleteSelectionMode
+                            && (!readOnlySession || deletedBotHistory)
+                            && renamingKey !== s.key ? (
                             <DropdownMenu
                               modal={false}
                               open={actionMenus.openId === actionMenuId}
@@ -1114,20 +1127,24 @@ export const ChatList = memo(function ChatList({
                             <SidebarActionMenuContent
                               portalContainer={actionMenuPortalContainer}
                             >
-                              <DropdownMenuItem onSelect={() => onTogglePin(s.key)}>
-                                {isPinned ? (
-                                  <PinOff className="h-4 w-4 shrink-0" />
-                                ) : (
-                                  <Pin className="h-4 w-4 shrink-0" />
-                                )}
-                                {isPinned ? t("chat.unpin") : t("chat.pin")}
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                onSelect={() => beginRename(s.key)}
-                              >
-                                <Pencil className="h-4 w-4 shrink-0" />
-                                {t("chat.rename")}
-                              </DropdownMenuItem>
+                              {!readOnlySession ? (
+                                <>
+                                  <DropdownMenuItem onSelect={() => onTogglePin(s.key)}>
+                                    {isPinned ? (
+                                      <PinOff className="h-4 w-4 shrink-0" />
+                                    ) : (
+                                      <Pin className="h-4 w-4 shrink-0" />
+                                    )}
+                                    {isPinned ? t("chat.unpin") : t("chat.pin")}
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onSelect={() => beginRename(s.key)}
+                                  >
+                                    <Pencil className="h-4 w-4 shrink-0" />
+                                    {t("chat.rename")}
+                                  </DropdownMenuItem>
+                                </>
+                              ) : null}
                               {s.projectLocked !== false ? (
                                 <DropdownMenuItem onSelect={() => onToggleArchive(s.key)}>
                                   {isArchived ? (
@@ -1138,13 +1155,13 @@ export const ChatList = memo(function ChatList({
                                   {isArchived ? t("chat.unarchive") : t("chat.archive")}
                                 </DropdownMenuItem>
                               ) : null}
-                              {paneGroup && onCreateTab ? (
+                              {!readOnlySession && paneGroup && onCreateTab ? (
                                 <DropdownMenuItem onSelect={() => onCreateTab(s.key)}>
                                   <PanelsTopLeft className="h-4 w-4 shrink-0" aria-hidden />
                                   {t("workbench.createGroup")}
                                 </DropdownMenuItem>
                               ) : null}
-                              {paneGroup && onAttachPane ? (
+                              {!readOnlySession && paneGroup && onAttachPane ? (
                                 <MoveToGroupSubmenu
                                   targets={paneGroupTargets.filter((target) => (
                                     target.key !== paneGroup.tabKey
@@ -1152,12 +1169,14 @@ export const ChatList = memo(function ChatList({
                                   onMove={(targetKey) => onAttachPane(s.key, targetKey)}
                                 />
                               ) : null}
-                              <DropdownMenuItem
-                                onSelect={() => beginDeleteSelection(tabDeleteKeys)}
-                              >
-                                <ListChecks className="h-4 w-4 shrink-0" />
-                                {t("chat.select", { defaultValue: "Select" })}
-                              </DropdownMenuItem>
+                              {!readOnlySession ? (
+                                <DropdownMenuItem
+                                  onSelect={() => beginDeleteSelection(tabDeleteKeys)}
+                                >
+                                  <ListChecks className="h-4 w-4 shrink-0" />
+                                  {t("chat.select", { defaultValue: "Select" })}
+                                </DropdownMenuItem>
+                              ) : null}
                               <DropdownMenuItem
                                 tone="destructive"
                                 onSelect={() => {

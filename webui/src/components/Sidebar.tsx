@@ -28,6 +28,7 @@ import type {
   ChatSummary,
   SidebarViewState,
 } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
 import { cn } from "@/lib/utils";
 import type { UpdateMethod } from "@/lib/api";
 import { sidebarShortcutAria, sidebarShortcutLabel } from "@/lib/sidebar-shortcuts";
@@ -61,6 +62,9 @@ interface SidebarProps {
   onToggleGroup: (groupId: string) => void;
   onRequestRenameProject: (projectKey: string, label: string) => void;
   onNewChatInProject: (projectPath: string, projectName: string) => void;
+  onNewChatWithBot?: (botId: string) => void;
+  bots?: readonly BotSummary[];
+  botAvatarToken?: string;
   onOpenSettings: () => void;
   onOpenUpdates?: () => void;
   availableUpdate?: { version: string; onDismiss: () => void; onRequestUpdate?: () => void; installationMethod?: UpdateMethod | null };
@@ -299,6 +303,9 @@ export function Sidebar(props: SidebarProps) {
             onToggleGroup={props.onToggleGroup}
             onRequestRenameProject={props.onRequestRenameProject}
             onNewChatInProject={props.onNewChatInProject}
+            onNewChatWithBot={props.onNewChatWithBot}
+            bots={props.bots}
+            botAvatarToken={props.botAvatarToken}
             pinnedKeys={props.pinnedKeys}
             archivedKeys={props.archivedKeys}
             pinnedPaneKeys={props.pinnedPaneKeys}

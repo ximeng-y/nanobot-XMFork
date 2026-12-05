@@ -487,6 +487,20 @@ function Shell({
     authenticatedToken,
     refreshSessions,
   );
+  const mergedBotCatalog = useMemo(() => [
+    ...(botsCatalog?.bots ?? []),
+    ...(botsCatalog?.deleted_bots ?? []),
+  ], [botsCatalog]);
+  const deletedBotIds = useMemo(
+    () => new Set((botsCatalog?.deleted_bots ?? []).map((bot) => bot.id)),
+    [botsCatalog],
+  );
+  const isSessionReadOnly = useCallback((session: ChatSummary) => {
+    const botId = session.botId?.trim();
+    return session.readOnly === true
+      || session.botDeleted === true
+      || Boolean(botId && deletedBotIds.has(botId));
+  }, [deletedBotIds]);
   // Failed reads retain an empty list or partial reload cache, not proof of deletion.
   const sessionsLoaded = !loading && sessionsError === null;
   const {
@@ -525,6 +539,7 @@ function Shell({
   const [botsManagerOpen, setBotsManagerOpen] = useState(false);
   const [botsManagerCreateFromSelector, setBotsManagerCreateFromSelector] = useState(false);
   const [createdBotForSelector, setCreatedBotForSelector] = useState<BotSummary | null>(null);
+  const [draftBotSelection, setDraftBotSelection] = useState<BotSelection | null>(null);
   useEffect(() => {
     // These portals sit outside the local host panel; don't leave them over a remote view.
     if (!localActive || managingConnections) {
@@ -799,16 +814,23 @@ function Shell({
     if (!activeTabKey || !activeKey || !activeTabState?.paneKeys.includes(activeKey)) return;
     lastActivePaneByTabRef.current.set(activeTabKey, activeKey);
   }, [activeKey, activeTabKey, activeTabState]);
-  const runningChatIdList = useMemo(() => Array.from(runningChatIds), [runningChatIds]);
+  const readOnlyChatIds = useMemo(
+    () => new Set(sessions.filter(isSessionReadOnly).map((session) => session.chatId)),
+    [isSessionReadOnly, sessions],
+  );
+  const runningChatIdList = useMemo(
+    () => Array.from(runningChatIds).filter((chatId) => !readOnlyChatIds.has(chatId)),
+    [readOnlyChatIds, runningChatIds],
+  );
   const updatedChatIdList = useMemo(() => Array.from(updatedChatIds), [updatedChatIds]);
   const recoveryChatIdList = useMemo(
     () => sessions
-      .filter((session) => (
+      .filter((session) => !isSessionReadOnly(session) && (
         session.recoveryState?.status === "awaiting_user"
         || session.recoveryState?.status === "failed"
       ))
       .map((session) => session.chatId),
-    [sessions],
+    [isSessionReadOnly, sessions],
   );
   const activeChatId = activePaneSession?.chatId ?? null;
   useEffect(() => {
@@ -842,7 +864,12 @@ function Shell({
     workspaceOverrides,
     workspaces?.default_scope,
   ]);
-  const activeChatRunning = activeChatId ? runningChatIds.has(activeChatId) : false;
+  const activeSessionReadOnly = activePaneSession
+    ? isSessionReadOnly(activePaneSession)
+    : false;
+  const activeChatRunning = activeChatId && !activeSessionReadOnly
+    ? runningChatIds.has(activeChatId)
+    : false;
 
   const refreshWorkspaces = useCallback(async () => {
     try {
@@ -954,14 +981,16 @@ function Shell({
   useEffect(() => {
     if (loading) return;
     const activeRunIds = sessions
-      .filter((session) => typeof session.runStartedAt === "number")
+      .filter((session) => (
+        typeof session.runStartedAt === "number" && !isSessionReadOnly(session)
+      ))
       .map((session) => session.chatId);
     if (activeRunIds.length === 0) return;
 
     for (const chatId of activeRunIds) {
       client.attach(chatId);
     }
-  }, [client, loading, sessions]);
+  }, [client, isSessionReadOnly, loading, sessions]);
 
   const openHostSidebar = useCallback(() => {
     setHostSidebarOpen(true);
@@ -1142,6 +1171,7 @@ function Shell({
 
   const onNewChat = useCallback(() => {
     navigate(defaultShellRoute());
+    setDraftBotSelection(null);
     setTemporaryChatEnabled(false);
     setDraftWorkspaceScope(null);
     setWorkspaceError(null);
@@ -1165,6 +1195,7 @@ function Shell({
         return;
       }
       setTemporaryChatEnabled(false);
+      setDraftBotSelection(null);
       navigate(defaultShellRoute());
       setDraftWorkspaceScope(normalizeWorkspaceScope({
         project_path: trimmed,
@@ -1177,6 +1208,16 @@ function Shell({
     },
     [activeWorkspaceScope, navigate, onNewChat, workspaces?.default_scope],
   );
+
+  const onNewChatWithBot = useCallback((botId: string) => {
+    const bot = botsCatalog?.bots.find((candidate) => candidate.id === botId);
+    if (!bot) return;
+    onNewChat();
+    setDraftBotSelection({
+      botId: bot.id,
+      accessMode: bot.access_mode,
+    });
+  }, [botsCatalog?.bots, onNewChat]);
 
   const onSelectChat = useCallback(
     (key: string) => {
@@ -1459,6 +1500,7 @@ function Shell({
       !tabKey
       || !activeKey
       || !activeSession
+      || isSessionReadOnly(activeSession)
       || creatingPane
       || (activeTabState?.paneKeys.length ?? 0) >= MAX_WORKBENCH_PANES
       || temporarySessionsRef.current[activeKey]
@@ -1507,6 +1549,7 @@ function Shell({
     botsCatalog,
     createChat,
     creatingPane,
+    isSessionReadOnly,
     navigate,
     t,
     updateWorkbenchState,
@@ -2224,6 +2267,9 @@ function Shell({
     onToggleGroup,
     onRequestRenameProject,
     onNewChatInProject,
+    onNewChatWithBot,
+    bots: mergedBotCatalog,
+    botAvatarToken: getToken(),
     onOpenSettings,
     onOpenUpdates: () => onOpenSettings("about"),
     availableUpdate: localActive && !isNativeRuntime(effectiveRuntimeSurface)
@@ -2389,6 +2435,8 @@ function Shell({
                 loading={loading}
                 titleOverrides={sidebarState.title_overrides}
                 messageCache={threadMessageCache}
+                bots={mergedBotCatalog}
+                botAvatarToken={getToken()}
                 onSelect={onSelectSearchResult}
               />
             </Suspense>
@@ -2430,12 +2478,18 @@ function Shell({
                     splitRatios={renderedWorkbenchSplitRatios}
                     chrome={paneChromeEnabled}
                     showLayoutControl={activeTabVisible}
-                    addPaneDisabled={creatingPane || activePaneLimitReached}
-                    addPaneDisabledLabel={activePaneLimitReached
-                      ? t("workbench.paneLimit", {
-                          count: MAX_WORKBENCH_PANES,
-                        })
-                      : undefined}
+                    addPaneDisabled={
+                      creatingPane || activePaneLimitReached || activeSessionReadOnly
+                    }
+                    addPaneDisabledLabel={
+                      activeSessionReadOnly
+                        ? t("workbench.readOnlyPane")
+                        : activePaneLimitReached
+                          ? t("workbench.paneLimit", {
+                              count: MAX_WORKBENCH_PANES,
+                            })
+                          : undefined
+                    }
                     onActivatePane={onActivateWorkbenchPane}
                     onAddPane={onAddPane}
                     onLayoutChange={(layout) => {
@@ -2501,6 +2555,8 @@ function Shell({
                             defaultBotId={botsCatalog?.default_bot_id ?? "default"}
                             createdBot={context.active ? createdBotForSelector : null}
                             onCreateBot={context.active ? onCreateBotFromComposer : undefined}
+                            draftBot={draftBotSelection}
+                            deletedBotIds={deletedBotIds}
                           />
                         );
                       }
@@ -2513,7 +2569,9 @@ function Shell({
                         ?? paneSession.workspaceScope
                         ?? workspaces?.default_scope
                         ?? null;
-                      const paneRunning = runningChatIds.has(paneSession.chatId);
+                      const paneReadOnly = isSessionReadOnly(paneSession);
+                      const paneRunning = !paneReadOnly
+                        && runningChatIds.has(paneSession.chatId);
                       return (
                         <ThreadShell
                           session={paneSession}
@@ -2573,6 +2631,8 @@ function Shell({
                           defaultBotId={botsCatalog?.default_bot_id ?? "default"}
                           createdBot={context.active ? createdBotForSelector : null}
                           onCreateBot={context.active ? onCreateBotFromComposer : undefined}
+                          draftBot={draftBotSelection}
+                          deletedBotIds={deletedBotIds}
                         />
                       );
                     }}

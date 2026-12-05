@@ -1875,6 +1875,13 @@
     "messageEditCancel": "Batal",
     "messageEditSave": "Simpan perubahan",
     "messageOperationFailed": "Pesan tidak dapat diperbarui. Coba lagi atau muat ulang percakapan.",
+    "readOnly": {
+      "title": "Riwayat hanya baca",
+      "external": "Percakapan ini berasal dari kanal {{channel}}. Riwayat dapat dilihat di sini; balasan tetap dilakukan di kanal asal.",
+      "deletedBot": "Bot ini telah dihapus. Riwayatnya tetap tersedia, tetapi pengiriman pesan dan perubahan percakapan dinonaktifkan.",
+      "generic": "Percakapan ini hanya dapat dibaca. Pengiriman pesan dan perubahan percakapan dinonaktifkan.",
+      "channelFallback": "eksternal"
+    },
     "subagents": {
       "stopFailed": "Tidak dapat menghentikan tugas ini.",
       "stopTask": "Hentikan {{label}}",
@@ -2237,7 +2244,18 @@
         "fullShort": "Penuh",
         "defaultDescription": "Baca, edit berkas, dan jalankan perintah hanya di direktori kerja.",
         "fullDescription": "Izinkan akses berkas dan perintah di luar direktori kerja."
+      },
+      "bot": {
+        "selectorAria": "Pilih Bot. Saat ini: {{name}}",
+        "currentAria": "Bot saat ini: {{name}}",
+        "menuAria": "Pilihan Bot",
+        "locked": "Bot dikunci setelah obrolan dimulai. Mulai obrolan baru untuk memakai Bot lain.",
+        "new": "Bot baru",
+        "empty": "Pilih Bot"
       }
+    },
+    "botWelcome": {
+      "model": "Model: {{model}}"
     },
     "scrollToBottom": "Gulir ke bawah",
     "loadEarlier": "Muat pesan sebelumnya",
@@ -2607,6 +2625,7 @@
     "layout": "Tata letak",
     "addPane": "Tambah panel",
     "paneLimit": "Maksimal {{count}} panel",
+    "readOnlyPane": "Riwayat hanya baca tidak dapat menambah panel",
     "deleteConversations": "Hapus semua chat",
     "movePane": "Pindahkan panel {{title}}",
     "movePaneHint": "Seret untuk memindahkan. Tombol panah juga dapat digunakan",

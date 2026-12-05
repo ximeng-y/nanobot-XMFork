@@ -1877,6 +1877,13 @@
     "messageEditCancel": "Cancelar",
     "messageEditSave": "Salvar alterações",
     "messageOperationFailed": "Não foi possível atualizar a mensagem. Tente de novo ou recarregue a conversa.",
+    "readOnly": {
+      "title": "Histórico somente leitura",
+      "external": "Esta conversa vem do canal {{channel}}. Você pode ver o histórico aqui; as respostas continuam no canal original.",
+      "deletedBot": "Este Bot foi excluído. O histórico continua disponível, mas o envio de mensagens e as alterações na conversa estão desativados.",
+      "generic": "Esta conversa é somente leitura. O envio de mensagens e as alterações na conversa estão desativados.",
+      "channelFallback": "externo"
+    },
     "subagents": {
       "stopFailed": "Não foi possível interromper esta tarefa.",
       "stopTask": "Interromper {{label}}",
@@ -2239,7 +2246,18 @@
         "fullShort": "Total",
         "defaultDescription": "Leia e edite arquivos e execute comandos apenas no diretório de trabalho.",
         "fullDescription": "Permita acesso a arquivos e comandos fora do diretório de trabalho."
+      },
+      "bot": {
+        "selectorAria": "Escolher Bot. Atual: {{name}}",
+        "currentAria": "Bot atual: {{name}}",
+        "menuAria": "Seleção de Bot",
+        "locked": "O Bot é bloqueado quando a conversa começa. Inicie uma nova conversa para usar outro Bot.",
+        "new": "Novo Bot",
+        "empty": "Escolher um Bot"
       }
+    },
+    "botWelcome": {
+      "model": "Modelo: {{model}}"
     },
     "scrollToBottom": "Rolar para o final",
     "loadEarlier": "Carregar mensagens anteriores",
@@ -2609,6 +2627,7 @@
     "layout": "Layout",
     "addPane": "Adicionar painel",
     "paneLimit": "Máximo de {{count}} painéis",
+    "readOnlyPane": "O histórico somente leitura não permite adicionar painéis",
     "deleteConversations": "Excluir todas as conversas",
     "movePane": "Mover painel {{title}}",
     "movePaneHint": "Arraste para mover. As setas também funcionam",

@@ -1875,6 +1875,13 @@
     "messageEditCancel": "Annuler",
     "messageEditSave": "Enregistrer",
     "messageOperationFailed": "Impossible de modifier le message. Réessayez ou actualisez la conversation.",
+    "readOnly": {
+      "title": "Historique en lecture seule",
+      "external": "Cette conversation vient du canal {{channel}}. Vous pouvez consulter son historique ici ; les réponses continuent dans le canal d’origine.",
+      "deletedBot": "Ce Bot a été supprimé. Son historique reste consultable, mais l’envoi de messages et les modifications sont désactivés.",
+      "generic": "Cette conversation est en lecture seule. L’envoi de messages et les modifications sont désactivés.",
+      "channelFallback": "externe"
+    },
     "subagents": {
       "stopFailed": "Impossible d’arrêter cette tâche.",
       "stopTask": "Arrêter {{label}}",
@@ -2237,7 +2244,18 @@
         "fullShort": "Complet",
         "defaultDescription": "Lisez et modifiez les fichiers et exécutez les commandes seulement dans le dossier de travail.",
         "fullDescription": "Autorisez l’accès aux fichiers et les commandes hors du dossier de travail."
+      },
+      "bot": {
+        "selectorAria": "Choisir un Bot. Actuel : {{name}}",
+        "currentAria": "Bot actuel : {{name}}",
+        "menuAria": "Sélection du Bot",
+        "locked": "Le Bot est verrouillé après le début de la conversation. Créez une nouvelle conversation pour en utiliser un autre.",
+        "new": "Nouveau Bot",
+        "empty": "Choisir un Bot"
       }
+    },
+    "botWelcome": {
+      "model": "Modèle : {{model}}"
     },
     "scrollToBottom": "Faire défiler vers le bas",
     "loadEarlier": "Charger les messages précédents",
@@ -2607,6 +2625,7 @@
     "layout": "Disposition",
     "addPane": "Ajouter un volet",
     "paneLimit": "{{count}} volets maximum",
+    "readOnlyPane": "L’historique en lecture seule ne permet pas d’ajouter de volets",
     "deleteConversations": "Supprimer toutes les discussions",
     "movePane": "Déplacer le volet {{title}}",
     "movePaneHint": "Faites glisser pour déplacer. Les flèches fonctionnent aussi",

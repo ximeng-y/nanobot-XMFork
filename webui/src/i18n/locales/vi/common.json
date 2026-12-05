@@ -1875,6 +1875,13 @@
     "messageEditCancel": "Hủy",
     "messageEditSave": "Lưu thay đổi",
     "messageOperationFailed": "Không thể cập nhật tin nhắn. Hãy thử lại hoặc tải lại cuộc trò chuyện.",
+    "readOnly": {
+      "title": "Lịch sử chỉ đọc",
+      "external": "Cuộc trò chuyện này đến từ kênh {{channel}}. Bạn có thể xem lịch sử tại đây; phản hồi tiếp tục ở kênh gốc.",
+      "deletedBot": "Bot này đã bị xóa. Lịch sử vẫn có thể xem, nhưng không thể gửi tin nhắn mới hoặc thay đổi cuộc trò chuyện.",
+      "generic": "Cuộc trò chuyện này chỉ được xem. Không thể gửi tin nhắn mới hoặc thay đổi cuộc trò chuyện.",
+      "channelFallback": "bên ngoài"
+    },
     "subagents": {
       "stopFailed": "Không thể dừng tác vụ này.",
       "stopTask": "Dừng {{label}}",
@@ -2237,7 +2244,18 @@
         "fullShort": "Toàn quyền",
         "defaultDescription": "Chỉ đọc, sửa tệp và chạy lệnh trong thư mục làm việc.",
         "fullDescription": "Cho phép truy cập tệp và chạy lệnh ngoài thư mục làm việc."
+      },
+      "bot": {
+        "selectorAria": "Chọn Bot. Hiện tại: {{name}}",
+        "currentAria": "Bot hiện tại: {{name}}",
+        "menuAria": "Chọn Bot",
+        "locked": "Bot sẽ bị khóa sau khi cuộc trò chuyện bắt đầu. Hãy tạo cuộc trò chuyện mới để dùng Bot khác.",
+        "new": "Bot mới",
+        "empty": "Chọn Bot"
       }
+    },
+    "botWelcome": {
+      "model": "Mô hình: {{model}}"
     },
     "scrollToBottom": "Cuộn xuống cuối",
     "loadEarlier": "Tải tin nhắn trước đó",
@@ -2607,6 +2625,7 @@
     "layout": "Bố cục",
     "addPane": "Thêm khung",
     "paneLimit": "Tối đa {{count}} khung",
+    "readOnlyPane": "Lịch sử chỉ đọc không thể thêm khung trò chuyện",
     "deleteConversations": "Xóa mọi trò chuyện trong nhóm",
     "movePane": "Di chuyển khung {{title}}",
     "movePaneHint": "Kéo để di chuyển. Cũng có thể dùng các phím mũi tên",

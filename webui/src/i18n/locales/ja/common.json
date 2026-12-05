@@ -1875,6 +1875,13 @@
     "messageEditCancel": "キャンセル",
     "messageEditSave": "変更を保存",
     "messageOperationFailed": "メッセージを更新できませんでした。もう一度試すか、会話を再読み込みしてください。",
+    "readOnly": {
+      "title": "閲覧専用の履歴",
+      "external": "この会話は {{channel}} チャネルからのものです。ここでは履歴を閲覧でき、返信は元のチャネルで続きます。",
+      "deletedBot": "この Bot は削除されました。履歴は引き続き閲覧できますが、新しいメッセージの送信や会話の変更はできません。",
+      "generic": "この会話は閲覧専用です。新しいメッセージの送信や会話の変更はできません。",
+      "channelFallback": "外部"
+    },
     "subagents": {
       "stopFailed": "このタスクを停止できませんでした。",
       "stopTask": "{{label}} を停止",
@@ -2237,7 +2244,18 @@
         "fullShort": "フル",
         "defaultDescription": "作業ディレクトリ内でのみファイルの読み書きとコマンド実行を行います。",
         "fullDescription": "作業ディレクトリ外でのファイルアクセスとコマンド実行を許可します。"
+      },
+      "bot": {
+        "selectorAria": "Bot を選択。現在: {{name}}",
+        "currentAria": "現在の Bot: {{name}}",
+        "menuAria": "Bot の選択",
+        "locked": "会話を開始すると Bot が固定されます。別の Bot を使うには新しい会話を開始してください。",
+        "new": "新しい Bot",
+        "empty": "Bot を選択"
       }
+    },
+    "botWelcome": {
+      "model": "モデル: {{model}}"
     },
     "scrollToBottom": "一番下へスクロール",
     "loadEarlier": "以前のメッセージを読み込む",
@@ -2607,6 +2625,7 @@
     "layout": "レイアウト",
     "addPane": "ペインを追加",
     "paneLimit": "最大 {{count}} ペイン",
+    "readOnlyPane": "閲覧専用の履歴には会話ペインを追加できません",
     "deleteConversations": "グループ内の全チャットを削除",
     "movePane": "{{title}} ペインを移動",
     "movePaneHint": "ドラッグで移動. 矢印キーでも移動できます",

@@ -200,6 +200,7 @@ type FilePreviewAvailabilityCacheEntry = {
 };
 
 const EMPTY_TITLE_OVERRIDES: Record<string, string> = {};
+const EMPTY_DELETED_BOT_IDS: ReadonlySet<string> = new Set();
 
 interface ThreadShellProps {
   session: ChatSummary | null;
@@ -253,6 +254,8 @@ interface ThreadShellProps {
   defaultBotId?: string;
   createdBot?: BotSummary | null;
   onCreateBot?: () => void;
+  draftBot?: BotSelection | null;
+  deletedBotIds?: ReadonlySet<string>;
   settingsSnapshot?: SettingsPayload | null;
   settingsLoading?: boolean;
   onOpenModelSettings?: () => void;
@@ -395,6 +398,8 @@ export function ThreadShell({
   defaultBotId = "default",
   createdBot = null,
   onCreateBot,
+  draftBot = null,
+  deletedBotIds = EMPTY_DELETED_BOT_IDS,
   settingsSnapshot = null,
   settingsLoading = false,
   onOpenModelSettings,
@@ -427,32 +432,60 @@ export function ThreadShell({
       ? current : { key: historyKey, turnIds, hasMessages: messages.length > 0 });
   }, [historyKey]);
   const previewSessionKey = session?.key ?? null;
+  const hasSession = session !== null;
   const botSession = session as (ChatSummary & BotSessionFields) | null;
   const sessionBotId = typeof botSession?.botId === "string" && botSession.botId.trim()
     ? botSession.botId.trim()
     : null;
+  const sourceChannel = botSession?.sourceChannel?.trim() || null;
+  const deletedBotSession = botSession?.botDeleted === true
+    || Boolean(sessionBotId && deletedBotIds.has(sessionBotId));
+  const externalReadOnlySession = botSession?.readOnly === true
+    && sourceChannel !== null
+    && sourceChannel !== "websocket";
+  const readOnly = botSession?.readOnly === true || deletedBotSession;
+  const readOnlyReason = deletedBotSession
+    ? "deletedBot"
+    : externalReadOnlySession
+      ? "external"
+      : readOnly
+        ? "generic"
+        : null;
   const [botOverride, setBotOverride] = useState<{
     botId: string;
     accessMode?: BotAccessMode;
   } | null>(null);
-  const selectedBotId = botOverride?.botId ?? sessionBotId ?? defaultBotId;
+  const selectedBotId = botOverride?.botId
+    ?? (!session ? draftBot?.botId : null)
+    ?? sessionBotId
+    ?? defaultBotId;
   const selectedBot = bots.find((bot) => bot.id === selectedBotId)
     ?? (createdBot?.id === selectedBotId ? createdBot : null);
   const botLocked = botSession
     ? (botSession.botLocked ?? botSession.projectLocked ?? true)
     : false;
   const selectedBotAccessMode = botOverride?.accessMode
+    ?? (!session ? draftBot?.accessMode : undefined)
     ?? selectedBot?.access_mode
     ?? "restricted";
   useEffect(() => {
     setBotOverride(null);
   }, [session?.key]);
   useEffect(() => {
+    if (hasSession) return;
+    setBotOverride(draftBot
+      ? { botId: draftBot.botId, accessMode: draftBot.accessMode }
+      : null);
+  }, [draftBot?.accessMode, draftBot?.botId, hasSession]);
+  useEffect(() => {
     if (!botLocked || !sessionBotId) return;
     setBotOverride((current) => (
       current && current.botId !== sessionBotId ? null : current
     ));
   }, [botLocked, sessionBotId]);
+  useEffect(() => {
+    if (readOnly) setMessageEditor(null);
+  }, [readOnly]);
   const mentionSessions = useMemo(
     () => sessions.filter((candidate) => candidate.key !== historyKey).map((candidate) => {
       const renamedTitle = titleOverrides[candidate.key]?.trim();
@@ -658,7 +691,7 @@ export function ThreadShell({
     dismissStreamError,
   } = useNanobotStream(
     chatId, undefined, false, handleTurnEnd, undefined, undefined,
-    { key: historyKey, cache: messageCacheRef.current, temporary },
+    { key: historyKey, cache: messageCacheRef.current, temporary, readOnly },
   );
   const displayMessages = useMemo(() => projectWebuiThreadMessages(messages), [messages]);
   const initialHistoryLoading = loading;
@@ -1267,20 +1300,20 @@ export function ThreadShell({
 
   const handleForkFromMessage = useCallback(
     async (beforeUserIndex: number, nodeId?: string, includeTarget?: boolean) => {
-      if (!chatId || !onForkChat) return;
+      if (readOnly || !chatId || !onForkChat) return;
       const forkedChatId = nodeId
         ? await onForkChat(chatId, beforeUserIndex, nodeId, includeTarget)
         : await onForkChat(chatId, beforeUserIndex);
       if (!forkedChatId) return;
       messageCacheRef.current.delete(forkedChatId);
     },
-    [chatId, onForkChat],
+    [chatId, onForkChat, readOnly],
   );
 
-  const messageOperationsDisabled = !online || !messagesReady || !chatId || isStreaming
+  const messageOperationsDisabled = readOnly || !online || !messagesReady || !chatId || isStreaming
     || conversationPathRevision == null || messageOperationChatId === chatId;
   const handleEditMessage = useCallback((message: UIMessage) => {
-    if (messageOperationsDisabled || !chatId || conversationPathRevision == null || message.readonly) return;
+    if (readOnly || messageOperationsDisabled || !chatId || conversationPathRevision == null || message.readonly) return;
     const node = conversationPathNodes?.find(({ node_id }) => node_id === message.nodeId);
     if (!node || node.readonly) return;
     setMessageEditor({
@@ -1290,7 +1323,7 @@ export function ThreadShell({
       expectedRevision: conversationPathRevision,
       attachmentRefs: node.attachment_refs ?? [],
     });
-  }, [chatId, conversationPathNodes, conversationPathRevision, messageOperationsDisabled]);
+  }, [chatId, conversationPathNodes, conversationPathRevision, messageOperationsDisabled, readOnly]);
   const runMessageOperation = useCallback(async (operation: () => Promise<unknown>) => {
     if (!chatId || messageOperationsDisabled) return;
     setMessageOperationChatId(chatId);
@@ -1304,15 +1337,38 @@ export function ThreadShell({
   }, [chatId, messageOperationsDisabled, showToast, t]);
   const handleRetryMessage = useCallback((message: UIMessage) => {
     const { nodeId, canRetry, readonly } = message;
-    if (!nodeId || !canRetry || readonly || conversationPathRevision == null) return;
+    if (readOnly || !nodeId || !canRetry || readonly || conversationPathRevision == null) return;
     void runMessageOperation(() => retryAssistantMessage({ nodeId, expectedRevision: conversationPathRevision }));
-  }, [conversationPathRevision, retryAssistantMessage, runMessageOperation]);
+  }, [conversationPathRevision, readOnly, retryAssistantMessage, runMessageOperation]);
   const handleSelectMessageVersion = useCallback((message: UIMessage, nodeId: string) => {
-    if (!message.versionIds?.includes(nodeId) || conversationPathRevision == null) return;
+    if (readOnly || !message.versionIds?.includes(nodeId) || conversationPathRevision == null) return;
     void runMessageOperation(() => selectConversationVersion({ nodeId, expectedRevision: conversationPathRevision }));
-  }, [conversationPathRevision, runMessageOperation, selectConversationVersion]);
+  }, [conversationPathRevision, readOnly, runMessageOperation, selectConversationVersion]);
 
-  const composer = (renderContextUsage: ComposerUsageControl | undefined) => (
+  const composer = (renderContextUsage: ComposerUsageControl | undefined) => {
+    if (readOnlyReason) {
+      return (
+        <div
+          role="status"
+          data-testid="thread-readonly-notice"
+          className="mx-3 mb-3 rounded-panel border border-border/70 bg-muted/55 px-3 py-2.5 text-[13px] leading-5 text-muted-foreground"
+        >
+          <div className="font-medium text-foreground">
+            {t("thread.readOnly.title")}
+          </div>
+          <p className="mt-0.5">
+            {readOnlyReason === "deletedBot"
+              ? t("thread.readOnly.deletedBot")
+              : readOnlyReason === "external"
+                ? t("thread.readOnly.external", {
+                    channel: sourceChannel ?? t("thread.readOnly.channelFallback"),
+                  })
+                : t("thread.readOnly.generic")}
+          </p>
+        </div>
+      );
+    }
+    return (
     <div className={composerVariant === "hero" ? "thread-composer-stack is-hero" : "thread-composer-stack"}>
       {modelFallback?.chatId === chatId && !modelFallback.dismissed ? (
         <ModelFallbackNotice
@@ -1464,7 +1520,8 @@ export function ThreadShell({
         />
       )}
     </div>
-  );
+    );
+  };
 
   const emptyState = initialHistoryLoading ? (
     <ThreadLoadingSkeleton />
@@ -1483,7 +1540,7 @@ export function ThreadShell({
       )}
     </>
   );
-  const sessionInfoAction = historyKey ? (
+  const sessionInfoAction = historyKey && !readOnly ? (
     <SessionInfoPopover client={client} sessionKey={historyKey} token={token} />
   ) : undefined;
   const promptNavigatorAction = historyKey ? (
@@ -1499,7 +1556,7 @@ export function ThreadShell({
     <ThreadHeader
       className={previewOpen ? "h-10" : undefined}
       title={title}
-      goal={currentGoalState && (currentGoalState.active || currentGoalState.status === "blocked")
+      goal={!readOnly && currentGoalState && (currentGoalState.active || currentGoalState.status === "blocked")
         ? <GoalIsland key={historyKey} goal={currentGoalState} cancelDisabled={!online} onCancel={cancelGoal} /> : undefined}
       onToggleSidebar={onToggleSidebar}
       theme={theme}
@@ -1528,7 +1585,7 @@ export function ThreadShell({
       turnIds={visibleWindow?.key === historyKey ? visibleWindow.turnIds : []}
       windowReady={messagesReady && visibleWindow?.key === historyKey && (!initialHistoryLoading || visibleWindow.hasMessages)}
       active={composerActive}
-      enabled={!temporary && !!session?.key.startsWith("websocket:") && webuiCapabilities.includes("webui.subagents.v1")}>
+      enabled={!readOnly && !temporary && !!session?.key.startsWith("websocket:") && webuiCapabilities.includes("webui.subagents.v1")}>
     <section ref={setSidebarHost} style={{ "--sidebar-enter-width": `${sidebarEnterWidth}px`, "--sidebar-enter-mobile-width": sidebarEnterWidth ? "100%" : "0px" } as CSSProperties} data-preview-open={sidebarOpen || undefined} className="thread-preview-layout relative flex min-h-0 flex-1 overflow-hidden">
       <div className={cn(
         "thread-conversation relative flex min-w-0 flex-1 flex-col overflow-hidden",
@@ -1588,12 +1645,12 @@ export function ThreadShell({
             traceDetailScope={historyKey}
             onLoadTraceDetails={messagesReady ? loadTraceDetails : undefined}
             onOpenFilePreview={previewSessionKey ? openFilePreview : undefined}
-            onForkFromMessage={onForkChat ? handleForkFromMessage : undefined}
-            onEditMessage={handleEditMessage}
-            onRetryMessage={handleRetryMessage}
-            onSelectMessageVersion={handleSelectMessageVersion}
+            onForkFromMessage={!readOnly && onForkChat ? handleForkFromMessage : undefined}
+            onEditMessage={readOnly ? undefined : handleEditMessage}
+            onRetryMessage={readOnly ? undefined : handleRetryMessage}
+            onSelectMessageVersion={readOnly ? undefined : handleSelectMessageVersion}
             messageOperationsDisabled={messageOperationsDisabled}
-            onQuoteSelection={session ? handleQuoteSelection : undefined}
+            onQuoteSelection={!readOnly && session ? handleQuoteSelection : undefined}
           />
           </ExecSessionCommandsContext.Provider>
           </FileActionsProvider>

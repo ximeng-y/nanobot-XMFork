@@ -15,7 +15,7 @@ _ERROR_HINT = (
 )
 
 # 这些入口只使用受控文件操作，或不提供宿主机任意文件/进程访问。
-# Shell（含 rg）、MCP、CLI 应用和未审计的扩展无法兑现记忆排除，普通 Bot 轮次不开放。
+# 其他普通轮次工具须根据实际的进程隔离或网络传输判断。
 _BOT_MEMORY_SAFE_MODULES = frozenset({
     "nanobot.agent.tools.filesystem",
     "nanobot.agent.tools.apply_patch",
@@ -65,6 +65,10 @@ class ToolRegistry:
         self._tools.pop(name, None)
         self._cached_definitions = None
 
+    def registered_tools(self) -> tuple[Tool, ...]:
+        """供工具连接管理使用，不受当前轮次的可见性影响。"""
+        return tuple(self._tools.values())
+
     def get(self, name: str) -> Tool | None:
         """Get a tool by name."""
         tool = self._tools.get(name)
@@ -90,7 +94,19 @@ class ToolRegistry:
             request is None or (request.persist_session and request.bot_id is None)
         ):
             return True
-        return type(tool).__module__ in _BOT_MEMORY_SAFE_MODULES
+        if type(tool).__module__ in _BOT_MEMORY_SAFE_MODULES:
+            return True
+        if binding is None or binding.temporary or (request is not None and not request.persist_session):
+            return False
+
+        from nanobot.agent.tools.mcp import MCPPromptWrapper, MCPResourceWrapper, MCPToolWrapper
+        from nanobot.agent.tools.shell import ExecTool
+
+        if isinstance(tool, ExecTool):
+            return tool.preserves_bot_memory(binding)
+        return isinstance(tool, (MCPToolWrapper, MCPResourceWrapper, MCPPromptWrapper)) and (
+            tool.uses_http_transport
+        )
 
     def get_runtime_context_providers(self) -> list[RuntimeContextProvider]:
         """Return tool-owned providers in stable tool-name order."""

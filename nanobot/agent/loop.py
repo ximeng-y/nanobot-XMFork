@@ -1475,7 +1475,14 @@ class AgentLoop:
                         session_key=active_session_key or message.session_key,
                         ephemeral=bot.temporary if bot is not None else False,
                     )
-                    if current_binding is None or current_binding.bot_id != request.bot_id:
+                    if (
+                        bot is None
+                        or current_binding is None
+                        or current_binding.bot_id != request.bot_id
+                        or set(current_binding.memory_exclusions) != set(bot.memory_exclusions)
+                        or set(current_binding.memory_write_exclusions) != set(bot.memory_write_exclusions)
+                        or current_binding.include_memory != bot.include_memory
+                    ):
                         return None
                     bot = current_binding
                 scope = bot.workspace_scope if bot is not None else None
@@ -1511,6 +1518,7 @@ class AgentLoop:
                 bot_id=request.bot_id,
                 bot_name=request.bot_name,
                 log_content=request.log_content,
+                persist_session=request.persist_session,
             )
             blocks = await self._resolve_runtime_context_for_request(
                 pending_request,
@@ -2534,13 +2542,13 @@ class AgentLoop:
             )
             assert ctx.bot is not None
             external = self.bot_runtime.session_is_external(msg.channel)
-            previous_bot_id = bot_id_from_metadata(session.metadata)
+            previous_bot_id = bot_id_from_metadata(session.metadata) or self.bot_runtime.default_bot_id
             if (
                 external
-                and previous_bot_id is not None
                 and previous_bot_id != ctx.bot.bot_id
                 and session.policy.persist
                 and not ctx.ephemeral
+                and session.last_archived < len(session.messages)
             ):
                 # 改写头部前完成旧身份的归档边界；原聊天、会话 key 和记忆游标均保留。
                 # 使用原文检查点，不为渠道改绑额外调用模型。

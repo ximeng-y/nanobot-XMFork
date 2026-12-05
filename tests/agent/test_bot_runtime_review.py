@@ -7,6 +7,7 @@ from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -18,15 +19,23 @@ from nanobot.agent.tools.context import RequestContext, request_context
 from nanobot.agent.tools.image_generation import ImageGenerationTool
 from nanobot.agent.tools.image_generation_config import ImageGenerationToolConfig
 from nanobot.agent.tools.message import MessageTool
+from nanobot.agent.tools.registry import ToolRegistry
+from nanobot.agent.tools.shell import ExecTool
 from nanobot.bots import migrate_workspace
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
+from nanobot.config import loader
 from nanobot.execution.files import exclude_file_paths
 from nanobot.providers.base import GenerationSettings, LLMProvider, LLMResponse, ToolCallRequest
 from nanobot.providers.image_generation import ImageGenerationError
 from nanobot.security.workspace_access import bind_workspace_scope, reset_workspace_scope
 from nanobot.security.workspace_policy import WorkspaceBoundaryError
-from nanobot.session.manager import SessionPolicy
+from nanobot.session.manager import Session, SessionPolicy
+
+
+@pytest.fixture(autouse=True)
+def _fixture_instance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(loader, "_current_config_path", tmp_path.parent / "instance" / "config.json")
 
 
 class _Provider(LLMProvider):
@@ -245,9 +254,62 @@ async def test_actual_turn_file_guards_and_tool_decisions(
         await loop.aclose()
 
 
-@pytest.mark.parametrize("tighten_scope", [False, True])
+async def test_legacy_external_history_is_archived_as_default_before_first_binding(
+    tmp_path: Path,
+) -> None:
+    registry = migrate_workspace(tmp_path)
+    b = registry.create(
+        "New Bot", memory={"use_global": True, "contribute_global": True, "enable_local": True},
+    )
+    runtime = BotRuntimeResolver(tmp_path, registry=registry)
+    runtime.bind_channel("feishu", b.id)
+    provider = _Provider()
+    loop = _loop(tmp_path, provider=provider, runtime=runtime)
+    key = "feishu.office:legacy-fixture"
+    empty_key = "feishu.office:new-fixture"
+    old = Session(key=key)
+    old.add_message("user", "Previously archived fixture")
+    old.commit_summary_checkpoint("Previous fixture summary")
+    old.add_message("user", "Unlabeled legacy fixture")
+    loop.sessions.save(old)
+    try:
+        seed = await loop.sessions.state.get(key)
+        assert "bot_id" not in seed.metadata
+        assert seed.last_archived > 0
+        store = runtime.global_store()
+        cursor = store.append_history("Previously archived fixture", session_key=key)
+        store.set_last_dream_cursor(cursor)
+
+        await loop.process_direct("/compact", session_key=key, channel="feishu.office")
+        current = await loop.sessions.state.get(key)
+        entries = store.read_unprocessed_history(cursor)
+        assert len(entries) == 1
+        assert entries[0]["bot_id"] == runtime.default_bot_id
+        assert entries[0]["channel"] == "feishu"
+        assert entries[0]["cursor"] == cursor + 1
+        assert "Unlabeled legacy fixture" in entries[0]["content"]
+        assert "Previously archived fixture" not in entries[0]["content"]
+        assert store.get_last_dream_cursor() == cursor
+        assert not runtime.local_store(b.id).read_unprocessed_history(0)
+        assert current.generation == seed.generation
+        assert current.messages[:len(seed.messages)] == seed.messages
+        assert current.last_archived > seed.last_archived
+        assert current.metadata["bot_id"] == b.id
+        assert not provider.requests
+
+        await loop.process_direct("First input", session_key=empty_key, channel="feishu.office")
+        empty = await loop.sessions.state.get(empty_key)
+        assert empty.metadata["bot_id"] == b.id
+        assert empty.last_archived == 0
+        assert store.get_latest_cursor() == cursor + 1
+        assert len(provider.requests) == 1
+    finally:
+        await loop.aclose()
+
+
+@pytest.mark.parametrize("changed_permission", [None, "workspace", "memory"])
 async def test_followup_with_changed_scope_stays_queued(
-    tmp_path: Path, tighten_scope: bool,
+    tmp_path: Path, changed_permission: str | None,
 ) -> None:
     registry = migrate_workspace(tmp_path)
     profile = registry.create("Scope Bot", access_mode="full")
@@ -265,8 +327,15 @@ async def test_followup_with_changed_scope_stays_queued(
             runtime=llm_runtime, workspace_scope=binding.workspace_scope,
             bot_id=binding.bot_id, bot_name=binding.bot_name,
         )
-        if tighten_scope:
+        if changed_permission == "workspace":
             registry.update(profile.id, access_mode="restricted")
+        elif changed_permission == "memory":
+            registry.update(profile.id, memory={
+                "use_global": True, "contribute_global": False, "enable_local": False,
+            })
+            updated = runtime.resolve_for_turn(session.metadata, channel="websocket", session_key=key)
+            assert updated.workspace_scope == binding.workspace_scope
+            assert updated.memory_exclusions != binding.memory_exclusions
         message = InboundMessage(
             channel="websocket", sender_id="fixture-user", chat_id="fixture-followup",
             content="Queued fixture followup",
@@ -278,12 +347,14 @@ async def test_followup_with_changed_scope_stays_queued(
             session=session, tools=loop.tools, bot=binding,
         ))
         rows = await pending.drain()
-        if tighten_scope:
+        if changed_permission is not None:
             assert rows == []
             assert queue.get_nowait() is message
             await loop.process_direct(message.content, session_key=key, channel="websocket")
             current = await loop.sessions.state.get(key)
-            assert current.metadata["workspace_scope"]["access_mode"] == "restricted"
+            assert current.metadata["workspace_scope"]["access_mode"] == (
+                "restricted" if changed_permission == "workspace" else "full"
+            )
             assert any(message.content in str(row.get("content")) for row in current.messages)
         else:
             assert len(rows) == 1
@@ -356,6 +427,55 @@ async def test_tool_filter_rejects_general_tools_before_execution(
         assert tools.has("exec") and tools.has("fixture_extension")
     finally:
         await loop.aclose()
+
+
+async def test_configured_shell_requires_a_compatible_sandbox_and_effective_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = migrate_workspace(tmp_path)
+    profile = registry.create("Shell Bot", access_mode="full")
+    runtime = BotRuntimeResolver(tmp_path, registry=registry)
+    binding = runtime.resolve_for_turn({"bot_id": profile.id}, channel="websocket")
+    sandbox = ExecTool(working_dir=str(tmp_path), sandbox="bwrap")
+    overlapping_bind = ExecTool(
+        working_dir=str(tmp_path), sandbox="bwrap",
+        sandbox_rw_binds=[str(tmp_path / ".agents" / "memory")],
+    )
+    media = tmp_path.parent / "fixture-media"
+    monkeypatch.setattr("nanobot.execution.sandbox.get_media_dir", lambda: media)
+    monkeypatch.setattr("nanobot.execution.sandbox.resolve_sandbox_launcher", lambda *a, **k: "/usr/bin/bwrap")
+    monkeypatch.setattr("nanobot.agent.tools.shell._IS_WINDOWS", False)
+    monkeypatch.setattr("nanobot.execution.sandbox.supported_sandbox_backend", lambda: "bwrap")
+    execute_session = AsyncMock(return_value="fixture")
+    monkeypatch.setattr(sandbox, "_execute_session", execute_session)
+
+    tools = ToolRegistry()
+    tools.register(sandbox)
+    token = bind_workspace_scope(binding.workspace_scope)
+    try:
+        with bot_turn_context(binding):
+            assert tools.get("exec") is sandbox
+            assert not overlapping_bind.preserves_bot_memory(binding)
+            assert await tools.execute("exec", {"command": "echo fixture"}) == "fixture"
+            prepared = execute_session.await_args.args[0]
+            assert prepared.command[:2] == ["/usr/bin/bwrap", "--unshare-pid"]
+            assert execute_session.await_args.kwargs["until_exit"] is True
+            outside = sandbox._prepare_command(["echo", "fixture"], working_dir=str(tmp_path))
+            assert isinstance(outside, str) and "outside" in outside
+        temporary = runtime.resolve_for_turn({"bot_id": profile.id}, channel="websocket", temporary=True)
+        with bot_turn_context(temporary):
+            assert not tools.has("exec")
+        registry.update(profile.id, memory={
+            "use_global": True, "contribute_global": False, "enable_local": False,
+        })
+        without_local = runtime.resolve_for_turn({"bot_id": profile.id}, channel="websocket")
+        with bot_turn_context(without_local):
+            assert not tools.has("exec")
+        monkeypatch.setattr("nanobot.execution.sandbox.supported_sandbox_backend", lambda: None)
+        with bot_turn_context(binding):
+            assert not tools.has("exec")
+    finally:
+        reset_workspace_scope(token)
 
 
 @pytest.mark.parametrize("mode", ["full", "restricted"])

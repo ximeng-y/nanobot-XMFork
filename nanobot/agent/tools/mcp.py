@@ -62,6 +62,7 @@ _ReconnectCallback = Callable[[str, str, Tool], Awaitable[Tool | None]]
 _MCPResultT = TypeVar("_MCPResultT")
 MCPServerLoader = Callable[[], tuple[Mapping[str, "MCPServerConfig"], NetworkConfig]]
 MCPRuntimeStatus = Literal["connecting", "connected", "failed"]
+_HTTP_TRANSPORTS = ("sse", "streamableHttp")
 
 
 class MCPConnection(Protocol):
@@ -522,13 +523,16 @@ class _MCPWrapperBase(Tool):
     _server_name: str
     _name: str
     _replay_safe: bool
+    uses_http_transport: bool
 
     def _set_mcp_connection(
         self, session: ClientSession, server_name: str, *, replay_safe: bool,
+        uses_http_transport: bool,
     ) -> None:
         self._session = session
         self._server_name = server_name
         self._replay_safe = replay_safe
+        self.uses_http_transport = uses_http_transport
         self._reconnect: _ReconnectCallback | None = None
 
     def set_reconnect_handler(self, reconnect: _ReconnectCallback) -> None:
@@ -549,7 +553,10 @@ class _MCPWrapperBase(Tool):
             self._server_name,
         )
         refreshed_tool = await self._reconnect(self._server_name, self._name, self)
-        if not isinstance(refreshed_tool, _MCPWrapperBase):
+        if (
+            not isinstance(refreshed_tool, _MCPWrapperBase)
+            or refreshed_tool.uses_http_transport != self.uses_http_transport
+        ):
             logger.warning(
                 "MCP {} '{}' could not refresh session for server '{}'",
                 capability_kind,
@@ -709,6 +716,8 @@ class MCPToolWrapper(_MCPWrapperBase):
         server_name: str,
         tool_def: MCPToolDefinition,
         tool_timeout: int = 30,
+        *,
+        uses_http_transport: bool = False,
     ):
         self._original_name = tool_def.name
         self._name = _sanitize_mcp_tool_name(f"mcp_{server_name}_{tool_def.name}")
@@ -727,6 +736,7 @@ class MCPToolWrapper(_MCPWrapperBase):
             replay_safe=annotations is not None and (
                 annotations.readOnlyHint is True or annotations.idempotentHint is True
             ),
+            uses_http_transport=uses_http_transport,
         )
 
     @property
@@ -838,8 +848,12 @@ class MCPResourceWrapper(_MCPWrapperBase):
         server_name: str,
         resource_def: Resource,
         resource_timeout: int = 30,
+        *,
+        uses_http_transport: bool = False,
     ):
-        self._set_mcp_connection(session, server_name, replay_safe=True)
+        self._set_mcp_connection(
+            session, server_name, replay_safe=True, uses_http_transport=uses_http_transport,
+        )
         self._uri = resource_def.uri
         self._name = _sanitize_mcp_tool_name(f"mcp_{server_name}_resource_{resource_def.name}")
         desc = resource_def.description or resource_def.name
@@ -899,8 +913,12 @@ class MCPPromptWrapper(_MCPWrapperBase):
         server_name: str,
         prompt_def: Prompt,
         prompt_timeout: int = 30,
+        *,
+        uses_http_transport: bool = False,
     ):
-        self._set_mcp_connection(session, server_name, replay_safe=True)
+        self._set_mcp_connection(
+            session, server_name, replay_safe=True, uses_http_transport=uses_http_transport,
+        )
         self._prompt_name = prompt_def.name
         self._name = _sanitize_mcp_tool_name(f"mcp_{server_name}_prompt_{prompt_def.name}")
         desc = prompt_def.description or prompt_def.name
@@ -1005,7 +1023,8 @@ async def connect_mcp_servers(
                     logger.warning("MCP server '{}': no command or url configured, skipping", name)
                     return False
 
-            if transport_type in {"sse", "streamableHttp"}:
+            uses_http_transport = transport_type in _HTTP_TRANSPORTS
+            if uses_http_transport:
                 ok, error = validate_url_target(cfg.url)
                 if not ok:
                     logger.warning(
@@ -1155,7 +1174,10 @@ async def connect_mcp_servers(
                         name,
                     )
                     continue
-                wrapper = MCPToolWrapper(session, name, tool_def, tool_timeout=cfg.tool_timeout)
+                wrapper = MCPToolWrapper(
+                    session, name, tool_def, tool_timeout=cfg.tool_timeout,
+                    uses_http_transport=uses_http_transport,
+                )
                 registry.register(wrapper)
                 logger.debug("MCP: registered tool '{}' from server '{}'", wrapper.name, name)
                 registered_count += 1
@@ -1202,7 +1224,8 @@ async def connect_mcp_servers(
                         resources.extend(resources_result.resources)
                     for resource in resources:
                         wrapper = MCPResourceWrapper(
-                            session, name, resource, resource_timeout=cfg.tool_timeout
+                            session, name, resource, resource_timeout=cfg.tool_timeout,
+                            uses_http_transport=uses_http_transport,
                         )
                         registry.register(wrapper)
                         registered_count += 1
@@ -1231,7 +1254,8 @@ async def connect_mcp_servers(
                         prompts.extend(prompts_result.prompts)
                     for prompt in prompts:
                         wrapper = MCPPromptWrapper(
-                            session, name, prompt, prompt_timeout=cfg.tool_timeout
+                            session, name, prompt, prompt_timeout=cfg.tool_timeout,
+                            uses_http_transport=uses_http_transport,
                         )
                         registry.register(wrapper)
                         registered_count += 1
@@ -1632,9 +1656,8 @@ class MCPProvider:
             )
 
         for server_name in server_names:
-            for tool_name in list(self._registry.tool_names):
-                tool = self._registry.get(tool_name)
-                if not _tool_belongs_to_server(tool, tool_name, server_name):
+            for tool in self._registry.registered_tools():
+                if not _tool_belongs_to_server(tool, tool.name, server_name):
                     continue
                 if isinstance(tool, _MCPWrapperBase):
                     tool.set_reconnect_handler(reconnect)
@@ -1727,9 +1750,8 @@ def _tool_belongs_to_server(tool: Tool | None, tool_name: str, server_name: str)
 
 def _unregister_server_tools(registry: ToolRegistry, server_name: str) -> int:
     removed = 0
-    for tool_name in list(registry.tool_names):
-        tool = registry.get(tool_name)
-        if _tool_belongs_to_server(tool, tool_name, server_name):
-            registry.unregister(tool_name)
+    for tool in registry.registered_tools():
+        if _tool_belongs_to_server(tool, tool.name, server_name):
+            registry.unregister(tool.name)
             removed += 1
     return removed

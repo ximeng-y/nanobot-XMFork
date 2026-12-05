@@ -52,8 +52,9 @@ async function openMessageActions(text: string): Promise<HTMLElement> {
   return screen.findByRole("dialog", { name: "Message actions" });
 }
 
-function makeClient() {
+function makeClient(observeAutoAttach = false) {
   const { client: lifecycle, receive } = createStreamClient();
+  const attach = observeAutoAttach ? vi.spyOn(lifecycle, "attach") : vi.fn();
   const errorHandlers = new Set<(err: StreamError) => void>();
   const statusHandlers = new Set<(status: ConnectionStatus) => void>();
   const runtimeModelHandlers = new Set<
@@ -115,6 +116,7 @@ function makeClient() {
     fenceCanonicalCompletedTurns: lifecycle.fenceCanonicalCompletedTurns.bind(lifecycle),
     getGoalState: lifecycle.getGoalState.bind(lifecycle),
     onTranscript: lifecycle.onTranscript.bind(lifecycle),
+    onExternalSessionUpdate: lifecycle.onExternalSessionUpdate.bind(lifecycle),
     onChat: lifecycle.onChat.bind(lifecycle),
     onError: (handler: (err: StreamError) => void) => {
       errorHandlers.add(handler);
@@ -139,6 +141,9 @@ function makeClient() {
       for (const h of statusHandlers) h(status);
     },
     _emitChat(_chatId: string, ev: import("@/lib/types").InboundEvent) { receive(ev); },
+    _emitExternalSessionUpdate(sessionKey: string) {
+      receive({ event: "session_updated", session_key: sessionKey } as unknown as import("@/lib/types").InboundEvent);
+    },
     _emitRuntimeModelUpdate(modelName: string | null, modelPreset?: string | null) {
       for (const h of runtimeModelHandlers) h(modelName, modelPreset);
     },
@@ -146,11 +151,12 @@ function makeClient() {
       for (const h of sessionUpdateHandlers) h(chatId, scope);
     },
     sendMessage,
+    sendUserShellCommand: vi.fn(lifecycle.sendUserShellCommand.bind(lifecycle)),
     setBot: vi.fn(),
     sendSystemCommand: vi.fn().mockResolvedValue(undefined),
     newChat: vi.fn(),
     forkChat: vi.fn(),
-    attach: vi.fn(),
+    attach,
     connect: vi.fn(),
     close: vi.fn(),
     updateUrl: vi.fn(),
@@ -636,6 +642,208 @@ describe("ThreadShell", () => {
       null,
       { botId: "research", accessMode: "full" },
     ));
+  });
+
+  it.each(["research this", "!echo do-not-run"])("review regression: blocks a vanished draft Bot for Enter and special sends, preserving %s", async (content) => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const onCreateChat = vi.fn().mockResolvedValue(null);
+    const defaultBot = botSummary();
+    const researchBot = botSummary({ id: "research", name: "Research Bot", kind: "custom" });
+    const view = (bots: BotSummary[], currentSession: ChatSummary | null = null) => wrap(client, <ThreadShell
+      session={currentSession} title="New chat" onToggleSidebar={() => {}}
+      bots={bots} defaultBotId="default" onCreateChat={onCreateChat}
+    />);
+    const { rerender } = render(view([defaultBot, researchBot]));
+    await user.click(screen.getByTestId("bot-selector"));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Research Bot/ }));
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: content } });
+    rerender(view([defaultBot]));
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose another Bot before sending");
+    const sendLabel = content.startsWith("!") ? "Run Shell command" : "Send message";
+    expect(screen.getByRole("button", { name: sendLabel })).toBeDisabled();
+    fireEvent.keyDown(screen.getByLabelText("Message input"), { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: sendLabel }));
+    expect(onCreateChat).not.toHaveBeenCalled();
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    expect(client.sendUserShellCommand).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Message input")).toHaveValue(content);
+    expect(screen.getByTestId("bot-selector")).not.toBeDisabled();
+    await user.click(screen.getByTestId("bot-selector"));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Default Bot/ }));
+    expect(screen.queryByText(/Choose another Bot before sending/)).not.toBeInTheDocument();
+    onCreateChat.mockResolvedValue("valid-new");
+    fireEvent.keyDown(screen.getByLabelText("Message input"), { key: "Enter" });
+    await waitFor(() => expect(onCreateChat).toHaveBeenCalledWith(
+      null, content, null, { botId: "default", accessMode: "restricted" },
+    ));
+    rerender(view([defaultBot], session("valid-new")));
+    if (content.startsWith("!")) {
+      await waitFor(() => expect(client.sendUserShellCommand).toHaveBeenCalledWith(
+        "valid-new", content,
+        expect.objectContaining({ userShell: true, startsNewRun: false, turnId: expect.any(String) }),
+      ));
+      expect(client.sendUserShellCommand).toHaveBeenCalledOnce();
+      await act(async () => {
+        client._emitChat("valid-new", {
+          event: "message_accepted", chat_id: "valid-new",
+          turn_id: client.sendUserShellCommand.mock.calls[0][2]!.turnId!,
+          starts_turn: false,
+        });
+        await client.sendUserShellCommand.mock.results[0].value;
+      });
+      expect(client.sendMessage).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expectSendMessageWithTurn(client, "valid-new", content));
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("review regression: holds the landing first send when its Bot disappears during topic creation", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    let finishCreate!: (chatId: string) => void;
+    const onCreateChat = vi.fn(() => new Promise<string>((resolve) => { finishCreate = resolve; }));
+    const defaultBot = botSummary();
+    const customBot = botSummary({ id: "research", name: "Research Bot", kind: "custom" });
+    const settings = settingsWithFastPreset();
+    const newChat = botSession("pending-landing", { botId: "research", projectLocked: false });
+    const view = (currentSession: ChatSummary | null, deleted: boolean) => wrap(client, <ThreadShell
+      session={currentSession} title="New topic" onToggleSidebar={() => {}}
+      bots={deleted ? [defaultBot] : [defaultBot, customBot]}
+      deletedBotIds={new Set(deleted ? ["research"] : [])}
+      draftBot={{ botId: "research" }} onCreateChat={onCreateChat}
+      settingsSnapshot={settings}
+    />);
+    const { rerender } = render(view(null, false));
+    fireEvent.click(await screen.findByRole("button", { name: "Default" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^fast\b/i }));
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "Pending first draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onCreateChat).toHaveBeenCalledWith(
+      null, "Pending first draft", "fast", { botId: "research", accessMode: "restricted" },
+    );
+    await act(async () => {
+      rerender(view(newChat, true));
+      finishCreate("pending-landing");
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose another Bot before sending");
+    expect(client.sendSystemCommand).not.toHaveBeenCalled();
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    await user.click(screen.getByTestId("bot-selector"));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Default Bot/ }));
+    await waitFor(() => expectSendMessageWithTurn(client, "pending-landing", "Pending first draft"));
+    expect(client.setBot).toHaveBeenCalledWith("pending-landing", "default", "restricted");
+    expect(client.sendSystemCommand).toHaveBeenCalledWith("pending-landing", "/model fast");
+    expect(client.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("review regression: retains an unconsumed pending special send until the missing Bot is reselected", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const consumed = vi.fn();
+    const pending = {
+      id: "pending-bot-reselection", chatId: "pending-chat", content: "Create a reminder",
+      options: { intent: "create_automation" as const },
+    };
+    render(wrap(client, <ThreadShell
+      session={botSession("pending-chat", { botId: "missing", botLocked: false, projectLocked: false })}
+      title="Pending chat" onToggleSidebar={() => {}}
+      bots={[botSummary()]} defaultBotId="default" deletedBotIds={new Set(["missing"])}
+      pendingFirstMessage={pending} onPendingFirstMessageConsumed={consumed}
+    />));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Choose another Bot before sending");
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    expect(consumed).not.toHaveBeenCalled();
+    await user.click(screen.getByTestId("bot-selector"));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Default Bot/ }));
+    await waitFor(() => expect(client.sendMessage).toHaveBeenCalledWith(
+      "pending-chat", pending.content, undefined, expect.objectContaining({ intent: "create_automation" }),
+    ));
+    expect(client.setBot).toHaveBeenCalledWith("pending-chat", "default", "restricted");
+    expect(consumed).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["full", "restricted", "Full Access"],
+    ["restricted", "full", "Default Permission"],
+  ] as const)("review regression: existing scope %s overrides Bot default %s", async (actualMode, botDefault, label) => {
+    const client = makeClient();
+    const bot = botSummary({ access_mode: botDefault });
+    render(wrap(client, <ThreadShell
+      session={botSession("scope-chat", { botId: "default" })}
+      title="Scope chat" onToggleSidebar={() => {}} bots={[bot]} defaultBotId="default"
+      workspaceScope={{ project_path: "/bots/default", access_mode: actualMode, restrict_to_workspace: actualMode === "restricted" }}
+    />));
+    expect(await screen.findByRole("button", { name: `Workspace access mode: ${label}` })).toBeInTheDocument();
+  });
+
+  it("review regression: keeps explicit draft permission ahead of refreshed Bot defaults", async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const onCreateChat = vi.fn().mockResolvedValue(null);
+    const bot = botSummary({ access_mode: "full" });
+    const view = () => wrap(client, <ThreadShell session={null} title="New chat"
+      onToggleSidebar={() => {}} bots={[{ ...bot }]} defaultBotId="default" onCreateChat={onCreateChat}
+    />);
+    const { rerender } = render(view());
+    await user.click(screen.getByRole("button", { name: "Workspace access mode: Full Access" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Default Permission" }));
+    rerender(view());
+    expect(screen.getByRole("button", { name: "Workspace access mode: Default Permission" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "restricted draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(onCreateChat).toHaveBeenCalledWith(
+      null, "restricted draft", null, { botId: "default", accessMode: "restricted" },
+    ));
+  });
+
+  it.each([
+    ["weixin:account:group-1", true],
+    ["websocket:deleted-chat", false],
+  ])("review regression: real onChat never attaches read-only %s while HTTP paging and refresh remain usable", async (key, external) => {
+    const client = makeClient(true);
+    const reads: URL[] = [];
+    let latestReads = 0;
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (!url.pathname.endsWith("/webui-thread")) return new Response(null, { status: 404 });
+      reads.push(url);
+      const older = url.searchParams.get("before") === "older";
+      const content = older ? "Older read-only history" : ++latestReads === 1 ? "Latest read-only history" : "Refreshed read-only history";
+      return httpJson({
+        ...transcriptFromSimpleMessages([{ role: "assistant", content, turnId: older ? "older-turn" : "latest-turn" }]),
+        page: { before_cursor: older ? null : "older", has_more_before: !older },
+      });
+    });
+    const readonlySession: ChatSummary = {
+      ...session(external ? key : "deleted-chat"), key,
+      channel: external ? "weixin" : "websocket", sourceChannel: external ? "weixin" : "websocket",
+      readOnly: true, botDeleted: !external,
+    };
+    const { container, rerender } = render(wrap(client, <ThreadShell
+      session={readonlySession} title="Read-only" onToggleSidebar={() => {}}
+    />));
+    await screen.findByText("Latest read-only history");
+    expect(client.attach).not.toHaveBeenCalled();
+    const scroller = container.querySelector(".thread-message-viewport")!;
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 2400 }, clientHeight: { configurable: true, value: 600 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    fireEvent.keyDown(scroller, { key: "Home" });
+    await screen.findByText("Older read-only history");
+    await act(async () => client._emitExternalSessionUpdate(`${key}:unrelated`));
+    expect(latestReads).toBe(1);
+    await act(async () => client._emitExternalSessionUpdate(key));
+    await screen.findByText("Refreshed read-only history");
+    expect(reads.every((url) => url.pathname === `/api/sessions/${encodeURIComponent(key)}/webui-thread`)).toBe(true);
+    expect(client.attach).not.toHaveBeenCalled();
+    rerender(wrap(client, <ThreadShell session={session("writable-chat")}
+      title="Writable" onToggleSidebar={() => {}}
+    />));
+    await screen.findByLabelText("Message input");
+    expect(client.attach).toHaveBeenCalledWith("writable-chat");
   });
 
   it("updates an unlocked chat Bot and access mode through setBot", async () => {
@@ -2759,15 +2967,14 @@ describe("ThreadShell", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
+    expect(onCreateChat).toHaveBeenCalledWith(null, "use the selected model", "fast", undefined);
+    await act(async () => {
+      rerender(view(session("chat-new", "fast")));
+    });
     await waitFor(() => expect(client.sendSystemCommand).toHaveBeenCalledWith(
       "chat-new",
       "/model fast",
     ));
-    expect(onCreateChat).toHaveBeenCalledWith(null, "use the selected model", "fast", undefined);
-
-    await act(async () => {
-      rerender(view(session("chat-new", "fast")));
-    });
     fireEvent.focus(await screen.findByLabelText("fast"));
     expect(await screen.findByRole("tooltip")).toHaveTextContent("fast gpt-5.5 OpenAI Codex");
     fireEvent.blur(screen.getByLabelText("fast"));

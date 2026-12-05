@@ -233,6 +233,7 @@ function canManageSessionHistory(
   session: ChatSummary,
   botLookup: ReadonlyMap<string, BotSummary>,
 ): boolean {
+  if ((session.sourceChannel?.trim() || session.channel) !== "websocket") return false;
   return !session.readOnly || resolveSessionBot(session, botLookup).deleted;
 }
 
@@ -1029,7 +1030,7 @@ export const ChatList = memo(function ChatList({
                           data-chat-row={s.key}
                           data-sidebar-tab={s.key}
                           onContextMenu={(event) => {
-                            if (readOnlySession && !deletedBotHistory) {
+                            if (!canManageSessionHistory(s, botLookup)) {
                               event.preventDefault();
                               return;
                             }
@@ -1105,7 +1106,7 @@ export const ChatList = memo(function ChatList({
                           </button>}
                           <SessionActivityIndicator state={activityState} />
                           {!deleteSelectionMode
-                            && (!readOnlySession || deletedBotHistory)
+                            && canManageSessionHistory(s, botLookup)
                             && renamingKey !== s.key ? (
                             <DropdownMenu
                               modal={false}

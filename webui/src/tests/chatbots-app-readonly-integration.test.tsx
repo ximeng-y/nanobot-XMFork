@@ -134,6 +134,10 @@ vi.mock("@/lib/bootstrap", () => ({
 vi.mock("@/lib/nanobot-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/nanobot-client")>();
   class MockClient {
+    private readonly eventClient = Object.assign(
+      new actual.NanobotClient({ url: "ws://fixture", reconnect: false }),
+      { attach: attachSpy },
+    );
     status = "open" as const;
     defaultChatId = null;
     onTaskNotice = () => () => {};
@@ -146,7 +150,7 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
     onBotsUpdated = () => () => {};
     onReady = () => () => {};
     onError = () => () => {};
-    onChat = () => () => {};
+    onChat = this.eventClient.onChat.bind(this.eventClient);
     onTranscript = () => () => {};
     onSessionUpdate = () => () => {};
     onExternalSessionUpdate = () => () => {};
@@ -263,6 +267,19 @@ describe("ChatBot App integration", () => {
         readOnly: true,
       },
       {
+        key: "qq:deleted-user",
+        channel: "qq",
+        chatId: "qq:deleted-user",
+        createdAt: null,
+        updatedAt: null,
+        title: "External deleted history",
+        preview: "",
+        botId: "ghost",
+        botDeleted: true,
+        readOnly: true,
+        sourceChannel: "qq",
+      },
+      {
         key: "websocket:active-chat",
         channel: "websocket",
         chatId: "active-chat",
@@ -294,6 +311,14 @@ describe("ChatBot App integration", () => {
       .not.toBeInTheDocument();
     fireEvent.contextMenu(externalRow);
     expect(screen.queryByRole("menuitem")).not.toBeInTheDocument();
+
+    const externalDeletedRow = screen.getByRole("button", { name: "External deleted history" })
+      .closest<HTMLElement>("[data-chat-row]")!;
+    expect(within(externalDeletedRow).queryByRole("button", { name: /Topic actions/ }))
+      .not.toBeInTheDocument();
+    fireEvent.contextMenu(externalDeletedRow);
+    expect(screen.queryByRole("menuitem")).not.toBeInTheDocument();
+    expect(attachSpy).not.toHaveBeenCalledWith("qq:deleted-user");
 
     const deletedRow = screen.getByRole("button", { name: "Deleted history" })
       .closest<HTMLElement>("[data-chat-row]")!;

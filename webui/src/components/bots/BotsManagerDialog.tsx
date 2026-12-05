@@ -35,7 +35,7 @@ import {
   deleteBot,
   duplicateBot,
   fetchBot,
-  fetchBotAvatarBlob,
+  fetchBotAvatarPreviewBlob,
   syncBotMemory,
   updateBot,
   type WebUIMutationTransport,
@@ -52,7 +52,7 @@ import type {
 } from "@/lib/bots-types";
 import { cn } from "@/lib/utils";
 
-import { BotAvatar, buildSeedAvatarSvg } from "./BotAvatar";
+import { BotAvatar } from "./BotAvatar";
 import { botT, type BotI18nKey } from "./i18n";
 
 export interface BotModelPreset {
@@ -85,11 +85,13 @@ interface BotDraft {
   avatarMode: AvatarMode;
   avatarSeed: string;
   imageFile: File | null;
+  avatarEdited: boolean;
 }
 
 type PendingAction =
   | { kind: "close" }
   | { kind: "create" }
+  | { kind: "duplicate" }
   | { kind: "select"; botId: string };
 
 type BusyAction = "save" | "delete" | "duplicate" | null;
@@ -127,6 +129,7 @@ function createDraft(defaultAgentsMd: string): BotDraft {
     avatarMode: "svg",
     avatarSeed: randomAvatarSeed(),
     imageFile: null,
+    avatarEdited: false,
   };
 }
 
@@ -142,6 +145,7 @@ function draftFromSummary(summary: BotSummary): BotDraft {
     avatarMode: summary.avatar.type,
     avatarSeed: summary.avatar.seed || randomAvatarSeed(),
     imageFile: null,
+    avatarEdited: false,
   };
 }
 
@@ -220,12 +224,6 @@ async function fileToBase64(file: File): Promise<string> {
     if (reason instanceof BotImageValidationError) throw reason;
     throw new BotImageValidationError("bots.imageReadFailed");
   }
-}
-
-function existingAvatarFilename(file: string, blob: Blob): string {
-  const basename = file.split(/[\\/]/).pop()?.trim() || "";
-  if (/\.(png|jpg|jpeg)$/i.test(basename)) return basename;
-  return blob.type.toLowerCase().includes("png") ? "avatar.png" : "avatar.jpg";
 }
 
 interface ActionButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -330,6 +328,11 @@ export function BotsManagerDialog({
   const [syncError, setSyncError] = React.useState<string | null>(null);
   const [syncResult, setSyncResult] = React.useState<BotSyncMemoryPayload | null>(null);
   const [imagePreviewUrl, setImagePreviewUrl] = React.useState<string | null>(null);
+  const [svgPreview, setSvgPreview] = React.useState<{
+    seed: string;
+    url?: string;
+    failed?: boolean;
+  } | null>(null);
 
   const imageInputRef = React.useRef<HTMLInputElement | null>(null);
   const loadSequence = React.useRef(0);
@@ -421,6 +424,27 @@ export function BotsManagerDialog({
     return () => URL.revokeObjectURL(url);
   }, [draft?.imageFile]);
 
+  React.useEffect(() => {
+    if (!open || draft?.avatarMode !== "svg") return;
+    const seed = draft.avatarSeed;
+    const controller = new AbortController();
+    let url: string | null = null;
+    let active = true;
+    setSvgPreview({ seed });
+    void fetchBotAvatarPreviewBlob(token, seed, controller.signal).then((blob) => {
+      if (!active) return;
+      url = URL.createObjectURL(blob);
+      setSvgPreview({ seed, url });
+    }).catch(() => {
+      if (active) setSvgPreview({ seed, failed: true });
+    });
+    return () => {
+      active = false;
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [draft?.avatarMode, draft?.avatarSeed, open, token]);
+
   const enterCreateMode = () => {
     loadSequence.current++;
     setSelectedId(null);
@@ -472,8 +496,12 @@ export function BotsManagerDialog({
   const confirmDiscard = () => {
     const action = pendingAction;
     setPendingAction(null);
-    setDirty(false);
     if (!action) return;
+    if (action.kind === "duplicate") {
+      void handleDuplicate();
+      return;
+    }
+    setDirty(false);
     if (action.kind === "close") {
       onOpenChange(false);
       return;
@@ -508,6 +536,7 @@ export function BotsManagerDialog({
         ...current,
         avatarMode: "image",
         imageFile: file,
+        avatarEdited: true,
       } : current);
       setDirty(true);
       setFormError(null);
@@ -533,18 +562,6 @@ export function BotsManagerDialog({
         content_base64: await fileToBase64(draft.imageFile),
       };
     }
-    if (selectedSummary?.avatar.type === "image") {
-      const blob = await fetchBotAvatarBlob(
-        token,
-        selectedSummary.id,
-        selectedSummary.avatar.version,
-      );
-      return {
-        type: "image",
-        filename: existingAvatarFilename(selectedSummary.avatar.file, blob),
-        content_base64: await blobToBase64(blob),
-      };
-    }
     throw new BotImageValidationError("bots.imageRequired");
   };
 
@@ -559,18 +576,19 @@ export function BotsManagerDialog({
     setFormError(null);
     setAvatarError(null);
     try {
-      const avatar = await resolveAvatarInput();
-      const input: BotMutationInput = {
+      const input: Omit<BotMutationInput, "avatar"> = {
         name: draft.name.trim(),
         agents_md: draft.agentsMd,
-        avatar,
         default_model_preset: draft.modelPreset,
         access_mode: draft.accessMode,
         memory: { ...draft.memory },
       };
       const payload = draft.id
-        ? await updateBot(transport, draft.id, input)
-        : await createBot(transport, input);
+        ? await updateBot(transport, draft.id, {
+            ...input,
+            ...(draft.avatarEdited ? { avatar: await resolveAvatarInput() } : {}),
+          })
+        : await createBot(transport, { ...input, avatar: await resolveAvatarInput() });
       const saved = payload.bot;
       setLocalBots((current) => (
         current.some((bot) => bot.id === saved.id)
@@ -589,6 +607,7 @@ export function BotsManagerDialog({
         avatarMode: saved.avatar.type,
         avatarSeed: saved.avatar.seed || current.avatarSeed,
         imageFile: null,
+        avatarEdited: false,
       } : current);
       setDirty(false);
       setFeedback({
@@ -609,6 +628,15 @@ export function BotsManagerDialog({
     } finally {
       setBusy(null);
     }
+  };
+
+  const requestDuplicate = () => {
+    if (!selectedSummary || busy) return;
+    if (dirty) {
+      setPendingAction({ kind: "duplicate" });
+      return;
+    }
+    void handleDuplicate();
   };
 
   const handleDuplicate = async () => {
@@ -708,17 +736,27 @@ export function BotsManagerDialog({
   );
 
   const previewName = draft?.name.trim() || "Bot";
-  const preview = draft ? (
+  const currentSvgPreview = svgPreview?.seed === draft?.avatarSeed ? svgPreview : null;
+  const preview = draft?.avatarMode === "svg" ? (
+    <div data-testid="bot-avatar-preview" className="flex h-24 w-24 items-center justify-center rounded-2xl bg-muted">
+      {currentSvgPreview?.failed ? (
+        <p role="alert" className="p-2 text-center text-xs text-destructive">{t("bots.previewFailed")}</p>
+      ) : currentSvgPreview?.url ? (
+        <img
+          src={currentSvgPreview.url}
+          alt={previewName}
+          className="h-24 w-24 rounded-2xl"
+          onError={() => setSvgPreview({ seed: draft.avatarSeed, failed: true })}
+        />
+      ) : (
+        <span role="status" className="p-2 text-center text-xs">{t("bots.previewLoading")}</span>
+      )}
+    </div>
+  ) : draft ? (
     <BotAvatar
-      src={
-        draft.avatarMode === "svg"
-          ? buildSeedAvatarSvg(draft.avatarSeed)
-          : draft.imageFile
-            ? imagePreviewUrl
-            : undefined
-      }
-      botId={draft.avatarMode === "image" && !draft.imageFile ? selectedSummary?.id : undefined}
-      version={draft.avatarMode === "image" && !draft.imageFile ? selectedSummary?.avatar.version : undefined}
+      src={draft.imageFile ? imagePreviewUrl : undefined}
+      botId={!draft.imageFile ? selectedSummary?.id : undefined}
+      version={!draft.imageFile ? selectedSummary?.avatar.version : undefined}
       seed={draft.avatarSeed}
       token={token}
       name={previewName}
@@ -859,7 +897,7 @@ export function BotsManagerDialog({
                             <ActionButton
                               compact
                               disabled={Boolean(busy)}
-                              onClick={() => void handleDuplicate()}
+                              onClick={requestDuplicate}
                               title={t("bots.copy")}
                             >
                               {busy === "duplicate" ? <LoadingSpinner /> : <Copy className="h-4 w-4" aria-hidden="true" />}
@@ -911,7 +949,10 @@ export function BotsManagerDialog({
                                   <div className="flex flex-wrap items-center gap-2">
                                     <ActionButton
                                       compact
-                                      onClick={() => patchDraft({ avatarMode: "svg", avatarSeed: randomAvatarSeed(), imageFile: null })}
+                                      onClick={() => patchDraft({
+                                        avatarMode: "svg", avatarSeed: randomAvatarSeed(),
+                                        imageFile: null, avatarEdited: true,
+                                      })}
                                       disabled={busy === "save"}
                                     >
                                       <RefreshCw className="h-4 w-4" aria-hidden="true" />
@@ -1122,7 +1163,9 @@ export function BotsManagerDialog({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("bots.dirtyTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>{t("bots.dirtyDescription")}</AlertDialogDescription>
+            <AlertDialogDescription>
+              {t(pendingAction?.kind === "duplicate" ? "bots.dirtyDuplicateDescription" : "bots.dirtyDescription")}
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t("bots.keepEditing")}</AlertDialogCancel>

@@ -8,6 +8,7 @@ import {
   duplicateBot,
   fetchBot,
   fetchBotAvatarBlob,
+  fetchBotAvatarPreviewBlob,
   syncBotMemory,
   updateBot,
 } from "@/lib/api";
@@ -21,6 +22,7 @@ import type { WebUIMutationTransport } from "@/lib/api";
 vi.mock("@/lib/api", () => ({
   fetchBot: vi.fn(),
   fetchBotAvatarBlob: vi.fn(),
+  fetchBotAvatarPreviewBlob: vi.fn(),
   createBot: vi.fn(),
   updateBot: vi.fn(),
   duplicateBot: vi.fn(),
@@ -94,6 +96,9 @@ describe("BotsManagerDialog", () => {
     vi.mocked(fetchBotAvatarBlob).mockResolvedValue(
       new Blob(["avatar"], { type: "image/svg+xml" }),
     );
+    vi.mocked(fetchBotAvatarPreviewBlob).mockResolvedValue(
+      new Blob(["gateway-svg"], { type: "image/svg+xml" }),
+    );
     vi.mocked(fetchBot).mockImplementation(async (_token, id) => {
       const name = id === "bot-b" ? "Bot B" : id === "bot-default" ? "Default Bot" : "Bot A";
       return detail(summary({ id, name }), `# Persona ${name}`);
@@ -130,7 +135,6 @@ describe("BotsManagerDialog", () => {
       expect.objectContaining({
         name: "Renamed Bot",
         agents_md: "# Persona Bot A",
-        avatar: { type: "svg", seed: "seed-a" },
         default_model_preset: "deepseek",
         access_mode: "restricted",
         memory: {
@@ -141,6 +145,7 @@ describe("BotsManagerDialog", () => {
       }),
     );
     await waitFor(() => expect(onChanged).toHaveBeenCalledWith(saved));
+    expect(vi.mocked(updateBot).mock.calls[0][2]).not.toHaveProperty("avatar");
   });
 
   it("creates from the default persona and reports the new summary", async () => {
@@ -201,6 +206,99 @@ describe("BotsManagerDialog", () => {
 
     await waitFor(() => expect(duplicateBot).toHaveBeenCalledWith(transport, "bot-a"));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(duplicated));
+  });
+
+  it("review regression: keeps edits when duplicate is cancelled and copies the saved version after confirmation", async () => {
+    const duplicated = summary({ id: "bot-copy", name: "Saved Bot copy" });
+    vi.mocked(duplicateBot).mockResolvedValue({ bot: duplicated });
+    vi.mocked(fetchBot).mockImplementation(async (_token, id) => id === "bot-copy"
+      ? detail(duplicated, "# Persona Saved Bot copy")
+      : detail(summary(), "# Persona Bot A"));
+    renderDialog();
+    await screen.findByDisplayValue("# Persona Bot A");
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Unsaved name" } });
+    fireEvent.change(screen.getByLabelText("Persona instructions"), { target: { value: "Unsaved persona" } });
+    fireEvent.click(screen.getByRole("button", { name: "Duplicate Bot" }));
+    expect(screen.getByText(/Duplicating uses the saved Bot version/)).toBeInTheDocument();
+    expect(duplicateBot).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByLabelText("Name")).toHaveValue("Unsaved name");
+    expect(screen.getByLabelText("Persona instructions")).toHaveValue("Unsaved persona");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Duplicate Bot" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+    await waitFor(() => expect(duplicateBot).toHaveBeenCalledWith(transport, "bot-a"));
+    expect(updateBot).not.toHaveBeenCalled();
+    await screen.findByDisplayValue("# Persona Saved Bot copy");
+    expect(screen.getByLabelText("Name")).toHaveValue("Saved Bot copy");
+  });
+
+  it("review regression: renames an image Bot without reading or resending its existing image", async () => {
+    const imageBot = summary({ avatar: { type: "image", file: ".agents/avatar.png", seed: null, version: "missing" } });
+    vi.mocked(fetchBot).mockResolvedValue(detail(imageBot, "# Persona Bot A"));
+    vi.mocked(fetchBotAvatarBlob).mockRejectedValue(new Error("missing image"));
+    vi.mocked(updateBot).mockResolvedValue({ bot: { ...imageBot, name: "Renamed image Bot" } });
+    renderDialog({ bots: [imageBot] });
+    await screen.findByDisplayValue("# Persona Bot A");
+    // 普通头像组件可读取图片用于展示；保存操作不能再次下载或重传。
+    await waitFor(() => expect(fetchBotAvatarBlob).toHaveBeenCalledTimes(2));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed image Bot" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledTimes(1));
+    expect(fetchBotAvatarBlob).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(updateBot).mock.calls[0][2]).not.toHaveProperty("avatar");
+    await screen.findByText("Bot saved.");
+  });
+
+  it("review regression: sends an avatar update when a new PNG is explicitly chosen", async () => {
+    const imageAvatar = { type: "image" as const, file: ".agents/avatar.png", seed: null, version: "new-image" };
+    vi.mocked(updateBot).mockResolvedValue({ bot: summary({ avatar: imageAvatar }) });
+    renderDialog();
+    await screen.findByDisplayValue("# Persona Bot A");
+    const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], "chosen.png", { type: "image/png" });
+    fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, {
+      target: { files: [file] },
+    });
+    await screen.findByText("Unsaved changes");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledWith(transport, "bot-a",
+      expect.objectContaining({ avatar: { type: "image", filename: "chosen.png", content_base64: "iVBORw0KGgo=" } })));
+  });
+
+  it("review regression: previews the gateway blob and saves exactly the previewed random seed", async () => {
+    const gatewayBlob = new Blob(["gateway-svg"], { type: "image/svg+xml" });
+    vi.mocked(fetchBotAvatarPreviewBlob).mockResolvedValue(gatewayBlob);
+    let previewCount = 0;
+    vi.mocked(URL.createObjectURL).mockImplementation((blob) => {
+      return blob === gatewayBlob ? `blob:gateway-${++previewCount}` : "blob:saved-avatar";
+    });
+    vi.mocked(updateBot).mockResolvedValue({ bot: summary() });
+    renderDialog();
+    await screen.findByDisplayValue("# Persona Bot A");
+    const preview = within(screen.getByTestId("bot-avatar-preview"));
+    await waitFor(() => expect(preview.getByAltText("Bot A")).toHaveAttribute("src", "blob:gateway-1"));
+    expect(URL.createObjectURL).toHaveBeenCalledWith(gatewayBlob);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh random" }));
+    await waitFor(() => expect(fetchBotAvatarPreviewBlob).toHaveBeenCalledTimes(2));
+    const seed = vi.mocked(fetchBotAvatarPreviewBlob).mock.calls[1][1];
+    expect(seed).not.toBe("seed-a");
+    await waitFor(() => expect(preview.getByAltText("Bot A")).toHaveAttribute("src", "blob:gateway-2"));
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:gateway-1");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledWith(transport, "bot-a",
+      expect.objectContaining({ avatar: { type: "svg", seed } })));
+  });
+
+  it("review regression: shows an explicit failed preview and can retry with a new seed", async () => {
+    vi.mocked(fetchBotAvatarPreviewBlob).mockRejectedValueOnce(new Error("preview unavailable"));
+    renderDialog();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Avatar preview failed");
+    const preview = within(screen.getByTestId("bot-avatar-preview"));
+    expect(preview.queryByRole("img")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh random" }));
+    await waitFor(() => expect(preview.getByAltText("Bot A")).toHaveAttribute("src", "blob:test-avatar"));
+    expect(screen.queryByText(/Avatar preview failed/)).not.toBeInTheDocument();
   });
 
   it("keeps the delete workspace checkbox off by default and sends the choice", async () => {

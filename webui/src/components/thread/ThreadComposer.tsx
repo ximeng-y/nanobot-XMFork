@@ -143,6 +143,7 @@ interface ThreadComposerProps {
     options?: SendOptions,
   ) => boolean | void | Promise<boolean | void>;
   disabled?: boolean;
+  sendDisabled?: boolean;
   hasExternalAttachments?: boolean;
   placeholder?: string;
   inputAriaLabel?: string;
@@ -447,6 +448,7 @@ function autosizeTextarea(input: HTMLTextAreaElement) {
 export function ThreadComposer({
   onSend,
   disabled,
+  sendDisabled,
   hasExternalAttachments = false,
   placeholder,
   inputAriaLabel,
@@ -629,7 +631,7 @@ export function ThreadComposer({
     pause: pauseQueue,
     send: sendQueuedPrompt,
   } = useQueuedPrompt(pendingQueueKey, { isStreaming, activeTurnId, completedTurnIds }, {
-    disabled: !!disabled || sendPending,
+    disabled: !!disabled || !!sendDisabled || sendPending,
     onSend,
     validate: validatePrompt,
     onSendAttempt: focusTextarea,
@@ -802,6 +804,7 @@ export function ThreadComposer({
     || hasExternalAttachments;
   const canSend =
     !interactionDisabled
+    && !sendDisabled
     && !requiresModelSetup
     && !encoding
     && !hasErrors
@@ -813,6 +816,7 @@ export function ThreadComposer({
     isStreaming
     && !isUserShell
     && !interactionDisabled
+    && !sendDisabled
     && !modelNeedsSetup
     && !encoding
     && !hasErrors
@@ -1864,7 +1868,7 @@ export function ThreadComposer({
       hintBoundaryRef={formRef}
     />
   ) : null;
-  const botControl = selectedBot && onBotSelect ? (
+  const botControl = onBotSelect && (selectedBot || bots.length > 0) ? (
     <BotSelector
       bots={bots}
       selectedBot={selectedBot}

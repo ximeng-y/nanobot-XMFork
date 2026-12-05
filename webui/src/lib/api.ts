@@ -1117,6 +1117,24 @@ export async function fetchBotAvatarBlob(
   return await res.blob();
 }
 
+export async function fetchBotAvatarPreviewBlob(
+  token: string,
+  seed: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const query = new URLSearchParams({ seed });
+  const res = await fetchWithTimeout(
+    `/api/bots/avatar/preview?${query}`,
+    { headers: { Authorization: `Bearer ${token}` }, credentials: "same-origin", signal },
+    API_READ_TIMEOUT_MS,
+  );
+  if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`);
+  if (!(res.headers.get("content-type") ?? "").toLowerCase().startsWith("image/svg+xml")) {
+    throw new ApiError(res.status, "Gateway returned a non-SVG avatar preview.");
+  }
+  return res.blob();
+}
+
 export function createBot(
   transport: WebUIMutationTransport,
   input: BotMutationInput,
@@ -1132,7 +1150,7 @@ export function createBot(
 export function updateBot(
   transport: WebUIMutationTransport,
   botId: string,
-  input: BotMutationInput,
+  input: Omit<BotMutationInput, "avatar"> & { avatar?: BotAvatarInput },
 ): Promise<BotMutationPayload> {
   return mutation<BotMutationPayload>(
     transport,

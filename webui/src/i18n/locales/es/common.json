@@ -1457,7 +1457,14 @@
       "install": "Instalar",
       "installChannel": "Instalar {{name}}",
       "noInstallNeeded": "No requiere instalación",
-      "installNeeded": "Requiere dependencias"
+      "installNeeded": "Requiere dependencias",
+      "botBinding": {
+        "title": "Bot del chat",
+        "auto": "Crear un bot dedicado al activar",
+        "unbound": "Aún no hay un bot vinculado. Al activar este canal se creará y vinculará un bot dedicado.",
+        "bound": "Los mensajes nuevos usan la personalidad, el modelo y la memoria de este bot.",
+        "saveError": "No se pudo guardar el bot vinculado: {{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "Activado",
@@ -2708,6 +2715,11 @@
     "title": "Memoria",
     "description": "Consulta la memoria permanente y el wiki del agente actual, o importa archivos Markdown para que Dream los organice.",
     "scope": "Espacio de trabajo del agente actual",
+    "scopeSelect": {
+      "label": "Ámbito de memoria",
+      "global": "Memoria global",
+      "bot": "Memoria de {{name}}"
+    },
     "refresh": "Actualizar",
     "refreshing": "Actualizando…",
     "tabs": {

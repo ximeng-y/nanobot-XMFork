@@ -1457,7 +1457,14 @@
       "install": "Pasang",
       "installChannel": "Pasang {{name}}",
       "noInstallNeeded": "Tidak perlu dipasang",
-      "installNeeded": "Memerlukan dependensi"
+      "installNeeded": "Memerlukan dependensi",
+      "botBinding": {
+        "title": "Bot chat",
+        "auto": "Buat bot khusus saat diaktifkan",
+        "unbound": "Belum ada bot yang terhubung. Saat kanal ini diaktifkan, bot khusus akan dibuat dan dihubungkan.",
+        "bound": "Pesan baru menggunakan persona, model, dan memori bot ini.",
+        "saveError": "Tidak dapat menyimpan bot yang terhubung: {{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "Aktif",
@@ -2708,6 +2715,11 @@
     "title": "Memori",
     "description": "Telusuri memori tetap dan wiki Agent saat ini, atau impor Markdown agar Dream mengaturnya.",
     "scope": "Ruang kerja Agent saat ini",
+    "scopeSelect": {
+      "label": "Cakupan memori",
+      "global": "Memori global",
+      "bot": "Memori {{name}}"
+    },
     "refresh": "Segarkan",
     "refreshing": "Menyegarkan…",
     "tabs": {

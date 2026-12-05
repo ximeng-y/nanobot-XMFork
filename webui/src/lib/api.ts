@@ -1,6 +1,15 @@
 import { isContextGraph, isContextInspection } from "@/lib/context-graph";
 import { isCompactionPhase, isCompactionReason } from "../../../packages/client-events/notifications";
 import type {
+  BotAvatarInput,
+  BotDetail,
+  BotMutationInput,
+  BotMutationPayload,
+  BotsPayload,
+  BotSyncMemoryMode,
+  BotSyncMemoryPayload,
+} from "./bots-types";
+import type {
   AutomationChatsPayload,
   AutomationChatUpdate,
   AutomationsPayload,
@@ -117,6 +126,8 @@ export interface MemoryPayload {
   imports: MemoryImportEntry[];
   max_import_bytes: number;
 }
+
+export type MemoryScope = "global" | `bot:${string}`;
 
 export interface MemoryDocumentPayload {
   path: string;
@@ -979,9 +990,11 @@ export function deleteManagedAttachments(
 export function fetchMemory(
   token: string,
   base: string = "",
+  scope: MemoryScope = "global",
 ): Promise<MemoryPayload> {
+  const params = new URLSearchParams({ scope });
   return request<MemoryPayload>(
-    `${base}/api/memory`,
+    `${base}/api/memory?${params}`,
     token,
     undefined,
     API_READ_TIMEOUT_MS,
@@ -992,8 +1005,9 @@ export function fetchMemoryDocument(
   token: string,
   path: string,
   base: string = "",
+  scope: MemoryScope = "global",
 ): Promise<MemoryDocumentPayload> {
-  const params = new URLSearchParams({ path });
+  const params = new URLSearchParams({ path, scope });
   return request<MemoryDocumentPayload>(
     `${base}/api/memory/document?${params}`,
     token,
@@ -1006,8 +1020,9 @@ export function fetchMemoryImport(
   token: string,
   id: string,
   base: string = "",
+  scope: MemoryScope = "global",
 ): Promise<MemoryImportPreviewPayload> {
-  const params = new URLSearchParams({ id });
+  const params = new URLSearchParams({ id, scope });
   return request<MemoryImportPreviewPayload>(
     `${base}/api/memory/import?${params}`,
     token,
@@ -1020,24 +1035,142 @@ export function importMemoryFile(
   transport: WebUIMutationTransport,
   name: string,
   contentBase64: string,
+  scope: MemoryScope = "global",
 ): Promise<MemoryImportPayload> {
   return mutation<MemoryImportPayload>(
     transport,
     "memory.import",
-    { name, content_base64: contentBase64 },
+    { name, content_base64: contentBase64, scope },
   );
 }
 
 export function deleteArchivedMemoryImports(
   transport: WebUIMutationTransport,
   ids: string[],
+  scope: MemoryScope = "global",
 ): Promise<MemoryArchiveDeletePayload> {
   return mutation<MemoryArchiveDeletePayload>(
     transport,
     "memory.archive.delete",
-    { ids },
+    { ids, scope },
   );
 }
+
+export function fetchBots(
+  token: string,
+  base: string = "",
+): Promise<BotsPayload> {
+  return request<BotsPayload>(
+    `${base}/api/bots`,
+    token,
+    undefined,
+    API_READ_TIMEOUT_MS,
+  );
+}
+
+export function fetchBot(
+  token: string,
+  id: string,
+  base: string = "",
+): Promise<BotDetail> {
+  return request<BotDetail>(
+    `${base}/api/bots/${encodeURIComponent(id)}`,
+    token,
+    undefined,
+    API_READ_TIMEOUT_MS,
+  );
+}
+
+export function createBot(
+  transport: WebUIMutationTransport,
+  input: BotMutationInput,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.create",
+    { ...input },
+    API_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function updateBot(
+  transport: WebUIMutationTransport,
+  botId: string,
+  input: BotMutationInput,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.update",
+    { bot_id: botId, ...input },
+    API_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function duplicateBot(
+  transport: WebUIMutationTransport,
+  sourceBotId: string,
+  name?: string,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.duplicate",
+    {
+      source_bot_id: sourceBotId,
+      ...(name === undefined ? {} : { name }),
+    },
+    API_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function deleteBot(
+  transport: WebUIMutationTransport,
+  botId: string,
+  deleteWorkspaceDir: boolean = false,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.delete",
+    { bot_id: botId, delete_workspace_dir: deleteWorkspaceDir },
+    API_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function updateBotAvatar(
+  transport: WebUIMutationTransport,
+  botId: string,
+  avatar: BotAvatarInput,
+): Promise<BotMutationPayload> {
+  return mutation<BotMutationPayload>(
+    transport,
+    "bots.avatar.update",
+    { bot_id: botId, avatar },
+    PACKAGE_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export function syncBotMemory(
+  transport: WebUIMutationTransport,
+  botId: string,
+  mode: BotSyncMemoryMode,
+): Promise<BotSyncMemoryPayload> {
+  return mutation<BotSyncMemoryPayload>(
+    transport,
+    "bots.sync_memory_to_global",
+    { bot_id: botId, mode },
+    PACKAGE_MUTATION_TIMEOUT_MS,
+  );
+}
+
+export type {
+  BotAvatarInput,
+  BotDetail,
+  BotMutationInput,
+  BotMutationPayload,
+  BotsPayload,
+  BotSummary,
+  BotSyncMemoryMode,
+  BotSyncMemoryPayload,
+} from "./bots-types";
 
 export function updateManagedAttachmentSettings(
   transport: WebUIMutationTransport,
@@ -1365,7 +1498,7 @@ export async function configureChannel(
   transport: WebUIMutationTransport,
   name: string,
   values: Record<string, string | null>,
-  options: { enable?: boolean; instanceId?: string } = {},
+  options: { enable?: boolean; instanceId?: string; botId?: string } = {},
 ): Promise<ChannelConfigurePayload> {
   return mutation<ChannelConfigurePayload>(
     transport,
@@ -1375,6 +1508,7 @@ export async function configureChannel(
       values,
       ...(options.enable !== undefined ? { enable: options.enable } : {}),
       ...(options.instanceId ? { instance_id: options.instanceId } : {}),
+      ...(options.botId ? { bot_id: options.botId } : {}),
     },
     PACKAGE_MUTATION_TIMEOUT_MS,
   );

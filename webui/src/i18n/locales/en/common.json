@@ -1639,7 +1639,14 @@
       "install": "Install",
       "installChannel": "Install {{name}}",
       "noInstallNeeded": "No installation needed",
-      "installNeeded": "Requires dependencies"
+      "installNeeded": "Requires dependencies",
+      "botBinding": {
+        "title": "Chat bot",
+        "auto": "Create a dedicated bot when enabled",
+        "unbound": "No bot is bound yet. Enabling this channel creates and binds a dedicated bot.",
+        "bound": "New messages use this bot's persona, model, and memory.",
+        "saveError": "Could not save the bot binding: {{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "Enabled",
@@ -2890,6 +2897,11 @@
     "title": "Memory",
     "description": "Browse the current agent's resident memory and wiki, or import Markdown for Dream to organize.",
     "scope": "Current agent workspace",
+    "scopeSelect": {
+      "label": "Memory scope",
+      "global": "Global memory",
+      "bot": "{{name}} memory"
+    },
     "refresh": "Refresh",
     "refreshing": "Refreshing…",
     "tabs": {

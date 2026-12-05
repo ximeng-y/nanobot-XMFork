@@ -3,6 +3,7 @@ import type { SettingsExitGuard, SettingsFocusTarget, SettingsSectionKey } from 
 import { useSettingsController } from "@/components/settings/useSettingsController";
 import type { SendAttachment, SendOptions } from "@/hooks/useNanobotStream";
 import type { ThemePreference } from "@/hooks/useTheme";
+import type { BotSummary } from "@/lib/bots-types";
 import type { ChatSummary, SettingsPayload, SkillSummary } from "@/lib/types";
 
 export type { SettingsSectionKey } from "@/components/settings/contracts";
@@ -30,6 +31,7 @@ interface SettingsViewProps {
   ) => boolean | void | Promise<boolean | void>;
   titleOverrides?: Record<string, string>;
   sessions?: ChatSummary[];
+  bots?: readonly BotSummary[];
   onSectionChange?: (section: SettingsSectionKey) => void;
   onLogout?: () => void;
   onRestart?: () => void;
@@ -56,6 +58,7 @@ export function SettingsView({
   onStartAutomationChat,
   titleOverrides,
   sessions,
+  bots = [],
   onSectionChange,
   onLogout,
   onRestart,
@@ -89,6 +92,7 @@ export function SettingsView({
       onStartAutomationChat={onStartAutomationChat}
       titleOverrides={titleOverrides}
       sessions={sessions}
+      bots={bots}
       onLogout={onLogout}
       isRestarting={isRestarting}
       hostChromeInset={hostChromeInset}

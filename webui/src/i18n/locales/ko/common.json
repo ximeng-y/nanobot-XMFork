@@ -1457,7 +1457,14 @@
       "install": "설치",
       "installChannel": "{{name}} 설치",
       "noInstallNeeded": "설치 필요 없음",
-      "installNeeded": "종속 항목 필요"
+      "installNeeded": "종속 항목 필요",
+      "botBinding": {
+        "title": "채팅 Bot",
+        "auto": "활성화할 때 전용 Bot 만들기",
+        "unbound": "아직 연결된 Bot이 없습니다. 이 채널을 활성화하면 전용 Bot이 생성되고 연결됩니다.",
+        "bound": "새 메시지는 이 Bot의 페르소나, 모델, 메모리를 사용합니다.",
+        "saveError": "Bot 연결을 저장하지 못했습니다: {{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "활성화됨",
@@ -2708,6 +2715,11 @@
     "title": "메모리",
     "description": "현재 Agent의 상주 메모리와 Wiki를 보고, Markdown을 가져와 Dream이 정리하게 할 수 있습니다.",
     "scope": "현재 Agent 작업 공간",
+    "scopeSelect": {
+      "label": "메모리 범위",
+      "global": "전역 메모리",
+      "bot": "{{name}} 메모리"
+    },
     "refresh": "새로고침",
     "refreshing": "새로고침 중…",
     "tabs": {

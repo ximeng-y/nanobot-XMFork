@@ -52,6 +52,7 @@ import { RuntimeSettings } from "@/components/settings/system/RuntimeSettings";
 import type { SettingsController } from "@/components/settings/useSettingsController";
 import type { SendAttachment, SendOptions } from "@/hooks/useNanobotStream";
 import type { ThemePreference } from "@/hooks/useTheme";
+import type { BotSummary } from "@/lib/bots-types";
 import type { ChatSummary, SessionAutomationJob, SkillSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -75,6 +76,7 @@ interface SettingsPageProps {
   ) => boolean | void | Promise<boolean | void>;
   titleOverrides?: Record<string, string>;
   sessions?: ChatSummary[];
+  bots: readonly BotSummary[];
   onLogout?: () => void;
   isRestarting: boolean;
   hostChromeInset: boolean;
@@ -100,6 +102,7 @@ export function SettingsPage({
   onStartAutomationChat,
   titleOverrides,
   sessions,
+  bots,
   onLogout,
   isRestarting,
   hostChromeInset,
@@ -554,6 +557,7 @@ export function SettingsPage({
               selectSection("apps");
             }}
             token={token}
+            bots={bots}
             nanobotFeatures={systemState.nanobotFeatures}
             loading={systemState.nanobotFeaturesLoading}
             actionKey={systemState.nanobotFeatureAction}

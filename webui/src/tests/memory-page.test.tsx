@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MemoryPage } from "@/components/memory/MemoryPage";
 import type { MemoryImportEntry, MemoryPayload } from "@/lib/api";
+import type { BotSummary } from "@/lib/bots-types";
 import { readShellRoute, writeShellRoute } from "@/shell-route";
 
 const apiMocks = vi.hoisted(() => ({
@@ -124,8 +125,32 @@ const documentContents: Record<string, string> = {
   "memory/wiki/topic?2.md": "# Topic query\n",
 };
 
-function renderMemoryPage() {
-  return render(<MemoryPage onBackToChat={() => {}} />);
+function botSummary(id: string, name: string): BotSummary {
+  return {
+    id,
+    name,
+    kind: "custom",
+    channel_origin: null,
+    avatar: { type: "svg", file: "avatar.svg", seed: id, version: "1" },
+    default_model_preset: null,
+    default_model_missing: false,
+    access_mode: "restricted",
+    memory: {
+      use_global: true,
+      contribute_global: false,
+      enable_local: true,
+    },
+    persona_summary: "",
+    bound_channels: [],
+    has_local_memory: true,
+    created_at: "2026-12-05T00:00:00Z",
+    updated_at: "2026-12-05T00:00:00Z",
+    deleted_at: null,
+  };
+}
+
+function renderMemoryPage(bots: readonly BotSummary[] = []) {
+  return render(<MemoryPage bots={bots} onBackToChat={() => {}} />);
 }
 
 function deferred<T>() {
@@ -168,6 +193,104 @@ describe("memory page", () => {
     expect(readShellRoute()).toMatchObject(route);
   });
 
+  it("keeps files, previews, imports, and deletion in the selected scope", async () => {
+    const user = userEvent.setup();
+    const supportBot = botSummary("support", "Support Bot");
+    const botPayload: MemoryPayload = {
+      documents: [
+        { path: "AGENTS.md" },
+        { path: "MEMORY.md" },
+        { path: "USER.md" },
+      ],
+      imports: [pendingEntry, archivedEntries[0]],
+      max_import_bytes: 262_144,
+    };
+    const botLoad = deferred<MemoryPayload>();
+    apiMocks.fetchMemory.mockImplementation(
+      async (_token: string, _base: string, scope: string) =>
+        scope === "global" ? memoryPayload : botLoad.promise,
+    );
+    apiMocks.fetchMemoryDocument.mockImplementation(
+      async (_token: string, path: string, _base: string, scope: string) => ({
+        path,
+        content: `${scope}:${path}`,
+      }),
+    );
+    apiMocks.fetchMemoryImport.mockResolvedValue({
+      entry: pendingEntry,
+      content: "bot scope preview",
+    });
+    apiMocks.importMemoryFile.mockResolvedValue({
+      entry: { ...pendingEntry, id: "pending-uploaded", name: "notes.md" },
+    });
+    apiMocks.deleteArchivedMemoryImports.mockResolvedValue({
+      deleted: ["archive-1"],
+      failed: [],
+    });
+    renderMemoryPage([supportBot]);
+
+    expect(await screen.findByRole("button", { name: "SOUL.md" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "SOUL.md" }));
+    expect(await screen.findByText("global:SOUL.md")).toBeVisible();
+    expect(apiMocks.fetchMemory).toHaveBeenCalledWith("test-token", "", "global");
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Memory scope" }), {
+      target: { value: "bot:support" },
+    });
+    expect(screen.queryByRole("button", { name: "SOUL.md" })).not.toBeInTheDocument();
+    expect(screen.queryByText("global:SOUL.md")).not.toBeInTheDocument();
+
+    await act(async () => {
+      botLoad.resolve(botPayload);
+      await botLoad.promise;
+    });
+    expect(apiMocks.fetchMemory).toHaveBeenCalledWith("test-token", "", "bot:support");
+    expect(await screen.findByRole("button", { name: "MEMORY.md" })).toBeVisible();
+    await user.click(await screen.findByRole("button", { name: "AGENTS.md" }));
+    expect(apiMocks.fetchMemoryDocument).toHaveBeenCalledWith(
+      "test-token",
+      "AGENTS.md",
+      "",
+      "bot:support",
+    );
+    expect(await screen.findByText("bot:support:AGENTS.md")).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: /Import & archive/ }));
+    await user.click(within(screen.getByTestId("memory-import-pending-1"))
+      .getByRole("button", { name: "Preview original" }));
+    expect(await screen.findByText("bot scope preview")).toBeVisible();
+    expect(apiMocks.fetchMemoryImport).toHaveBeenCalledWith(
+      "test-token",
+      "pending-1",
+      "",
+      "bot:support",
+    );
+    const previewDialog = screen.getByRole("dialog");
+    await user.click(within(previewDialog).getByRole("button", { name: "Close" }));
+
+    const file = new File(["bot import\n"], "notes.md", { type: "text/markdown" });
+    await user.upload(screen.getByTestId("memory-file-input"), file);
+    await waitFor(() => {
+      expect(apiMocks.importMemoryFile).toHaveBeenCalledWith(
+        expect.any(Object),
+        "notes.md",
+        "Ym90IGltcG9ydAo=",
+        "bot:support",
+      );
+    });
+
+    await user.click(screen.getByLabelText("Select old-a.md"));
+    await user.click(screen.getByRole("button", { name: "Delete selected (1)" }));
+    const deleteDialog = await screen.findByRole("dialog", { name: "Delete imports?" });
+    await user.click(within(deleteDialog).getByRole("button", { name: "Delete" }));
+    expect(apiMocks.deleteArchivedMemoryImports).toHaveBeenCalledWith(
+      expect.any(Object),
+      ["archive-1"],
+      "bot:support",
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
   it("opens wiki-relative links inside the memory document list", async () => {
     const user = userEvent.setup();
     renderMemoryPage();
@@ -177,6 +300,8 @@ describe("memory page", () => {
       expect(apiMocks.fetchMemoryDocument).toHaveBeenCalledWith(
         "test-token",
         "memory/MEMORY.md",
+        "",
+        "global",
       );
     });
     await waitFor(() => {
@@ -191,6 +316,8 @@ describe("memory page", () => {
       expect(apiMocks.fetchMemoryDocument).toHaveBeenLastCalledWith(
         "test-token",
         "memory/wiki/Guides/Setup.md",
+        "",
+        "global",
       );
       expect(screen.getByTestId("memory-markdown")).toHaveTextContent("Setup guide");
     });
@@ -207,6 +334,8 @@ describe("memory page", () => {
       expect(apiMocks.fetchMemoryDocument).toHaveBeenLastCalledWith(
         "test-token",
         "memory/wiki/topic#2.md",
+        "",
+        "global",
       );
     });
 
@@ -215,6 +344,8 @@ describe("memory page", () => {
       expect(apiMocks.fetchMemoryDocument).toHaveBeenLastCalledWith(
         "test-token",
         "memory/wiki/topic?2.md",
+        "",
+        "global",
       );
     });
 
@@ -224,6 +355,8 @@ describe("memory page", () => {
     expect(apiMocks.fetchMemoryDocument).not.toHaveBeenCalledWith(
       "test-token",
       "memory/wiki/missing.md",
+      "",
+      "global",
     );
 
     await user.click(screen.getByRole("button", { name: "Encoded topic link" }));
@@ -231,6 +364,8 @@ describe("memory page", () => {
       expect(apiMocks.fetchMemoryDocument).toHaveBeenLastCalledWith(
         "test-token",
         "memory/wiki/topic#2.md",
+        "",
+        "global",
       );
       expect(screen.getByTestId("memory-markdown")).toHaveTextContent("Topic 2");
     });
@@ -261,7 +396,12 @@ describe("memory page", () => {
     expect(await screen.findByText("refreshed soul")).toBeVisible();
     expect(apiMocks.fetchMemory).toHaveBeenCalledTimes(2);
     expect(apiMocks.fetchMemoryDocument).toHaveBeenCalledTimes(3);
-    expect(apiMocks.fetchMemoryDocument).toHaveBeenLastCalledWith("test-token", "SOUL.md");
+    expect(apiMocks.fetchMemoryDocument).toHaveBeenLastCalledWith(
+      "test-token",
+      "SOUL.md",
+      "",
+      "global",
+    );
   });
 
   it("drops the selected document when refresh removes it from the list", async () => {
@@ -311,6 +451,7 @@ describe("memory page", () => {
         expect.any(Object),
         "notes.md",
         "5L2g5aW9Cg==",
+        "global",
       );
     });
     expect(await screen.findByText("Uploaded")).toBeVisible();
@@ -386,6 +527,7 @@ describe("memory page", () => {
       expect(apiMocks.deleteArchivedMemoryImports).toHaveBeenCalledWith(
         expect.any(Object),
         ["archive-1", "archive-2"],
+        "global",
       );
     });
     expect(await screen.findByText("Deleted 1; 1 could not be deleted.")).toBeVisible();

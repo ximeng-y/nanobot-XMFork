@@ -1457,7 +1457,14 @@
       "install": "インストール",
       "installChannel": "{{name}} をインストール",
       "noInstallNeeded": "インストール不要",
-      "installNeeded": "依存関係が必要"
+      "installNeeded": "依存関係が必要",
+      "botBinding": {
+        "title": "チャット Bot",
+        "auto": "有効化時に専用 Bot を作成",
+        "unbound": "まだ Bot が紐づいていません。このチャンネルを有効にすると専用 Bot が作成され、紐づきます。",
+        "bound": "新しいメッセージはこの Bot のペルソナ、モデル、メモリーを使用します。",
+        "saveError": "Bot の紐づけを保存できませんでした：{{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "有効",
@@ -2708,6 +2715,11 @@
     "title": "メモリー",
     "description": "現在の Agent の常駐メモリーと Wiki を閲覧し、Markdown を Dream に整理させるためにインポートできます。",
     "scope": "現在の Agent ワークスペース",
+    "scopeSelect": {
+      "label": "メモリーの範囲",
+      "global": "グローバルメモリー",
+      "bot": "{{name}} のメモリー"
+    },
     "refresh": "更新",
     "refreshing": "更新中…",
     "tabs": {

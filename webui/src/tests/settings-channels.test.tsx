@@ -7,6 +7,7 @@ import type {
   NanobotFeatureInfo,
   NanobotFeaturesPayload,
 } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
 import { requestMutationMock, jsonResponse, settingsPayload, renderSettingsView, installSettingsViewTestHooks } from "@/tests/settings-test-utils";
 
 
@@ -242,8 +243,88 @@ function configuredEmailFeature(overrides: Partial<NanobotFeatureInfo> = {}): Na
   };
 }
 
+function botSummary(id: string, name: string): BotSummary {
+  return {
+    id,
+    name,
+    kind: "custom",
+    channel_origin: null,
+    avatar: { type: "svg", file: "avatar.svg", seed: id, version: "1" },
+    default_model_preset: null,
+    default_model_missing: false,
+    access_mode: "restricted",
+    memory: {
+      use_global: true,
+      contribute_global: false,
+      enable_local: true,
+    },
+    persona_summary: "",
+    bound_channels: [],
+    has_local_memory: true,
+    created_at: "2026-12-05T00:00:00Z",
+    updated_at: "2026-12-05T00:00:00Z",
+    deleted_at: null,
+  };
+}
+
 describe("Settings channels", () => {
   installSettingsViewTestHooks();
+
+  it("binds an external channel to a selected active bot without touching credentials", async () => {
+    const emailFeature = configuredEmailFeature();
+    const configuredFeatures: NanobotFeaturesPayload = {
+      features: [emailFeature],
+      enabled_count: 1,
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") return jsonResponse(settingsPayload());
+      if (url === "/api/settings/nanobot-features") return jsonResponse(configuredFeatures);
+      return { ok: false, status: 404, json: async () => ({}) } as Response;
+    }));
+    requestMutationMock.mockImplementation(async (action: string) => {
+      if (action !== "settings.channel.configure") return settingsPayload();
+      return {
+        name: "email",
+        saved: true,
+        saved_keys: [],
+        nanobot_features: {
+          features: [
+            {
+              ...emailFeature,
+              bot_id: "support",
+            } as NanobotFeatureInfo,
+          ],
+          enabled_count: 1,
+        },
+      };
+    });
+    renderSettingsView({
+      initialSection: "channels",
+      bots: [botSummary("support", "Support Bot"), botSummary("research", "Research Bot")],
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "View Email settings" }));
+    expect(screen.getByText(
+      "No bot is bound yet. Enabling this channel creates and binds a dedicated bot.",
+    )).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Chat bot" })).toHaveValue("");
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Chat bot" }), {
+      target: { value: "support" },
+    });
+    await waitFor(() => {
+      expect(requestMutationMock).toHaveBeenCalledWith(
+        "settings.channel.configure",
+        { name: "email", values: {}, bot_id: "support" },
+        150_000,
+      );
+    });
+    expect(screen.getByRole("combobox", { name: "Chat bot" })).toHaveValue("support");
+    expect(screen.getByText(
+      "New messages use this bot's persona, model, and memory.",
+    )).toBeVisible();
+  });
 
   it("shows agent chat privacy before entering credentials or enabling the channel", async () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {

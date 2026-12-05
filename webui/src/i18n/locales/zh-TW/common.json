@@ -1457,7 +1457,14 @@
       "install": "安裝",
       "installChannel": "安裝 {{name}}",
       "noInstallNeeded": "無需安裝",
-      "installNeeded": "需要額外相依套件"
+      "installNeeded": "需要額外相依套件",
+      "botBinding": {
+        "title": "對話 Bot",
+        "auto": "啟用時自動建立專屬 Bot",
+        "unbound": "尚未綁定 Bot。啟用此頻道時會自動建立並綁定專屬 Bot。",
+        "bound": "後續新訊息會使用這個 Bot 的人設、模型與記憶。",
+        "saveError": "無法儲存 Bot 綁定：{{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "已啟用",
@@ -2708,6 +2715,11 @@
     "title": "記憶",
     "description": "瀏覽目前 Agent 的常駐記憶與 Wiki，也可以匯入 Markdown 交由 Dream 整理。",
     "scope": "目前 Agent 工作區",
+    "scopeSelect": {
+      "label": "記憶範圍",
+      "global": "全域記憶",
+      "bot": "{{name}} 的記憶"
+    },
     "refresh": "重新整理",
     "refreshing": "正在重新整理…",
     "tabs": {

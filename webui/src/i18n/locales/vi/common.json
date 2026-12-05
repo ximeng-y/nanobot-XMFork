@@ -1457,7 +1457,14 @@
       "install": "Cài đặt",
       "installChannel": "Cài đặt {{name}}",
       "noInstallNeeded": "Không cần cài đặt",
-      "installNeeded": "Cần phần phụ thuộc"
+      "installNeeded": "Cần phần phụ thuộc",
+      "botBinding": {
+        "title": "Bot trò chuyện",
+        "auto": "Tạo Bot riêng khi bật",
+        "unbound": "Chưa có Bot nào được liên kết. Khi bật kênh này, một Bot riêng sẽ được tạo và liên kết.",
+        "bound": "Tin nhắn mới sẽ dùng cá tính, mô hình và bộ nhớ của Bot này.",
+        "saveError": "Không thể lưu liên kết Bot: {{error}}"
+      }
     },
     "nanobotFeatures": {
       "enabled": "Đã bật",
@@ -2708,6 +2715,11 @@
     "title": "Bộ nhớ",
     "description": "Xem bộ nhớ thường trú và wiki của Agent hiện tại, hoặc nhập tệp Markdown để Dream tự sắp xếp.",
     "scope": "Không gian làm việc của Agent hiện tại",
+    "scopeSelect": {
+      "label": "Phạm vi bộ nhớ",
+      "global": "Bộ nhớ chung",
+      "bot": "Bộ nhớ của {{name}}"
+    },
     "refresh": "Làm mới",
     "refreshing": "Đang làm mới…",
     "tabs": {

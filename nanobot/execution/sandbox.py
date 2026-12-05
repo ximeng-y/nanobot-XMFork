@@ -282,6 +282,11 @@ def sandbox_protects_file_paths(
         return False
 
     def overlaps(root: Path, paths: tuple[Path, ...]) -> bool:
+        if sandbox == "seatbelt":
+            return any(
+                _seatbelt_is_within(root, path) or _seatbelt_is_within(path, root)
+                for path in paths
+            )
         return any(root.is_relative_to(path) or path.is_relative_to(root) for path in paths)
 
     try:

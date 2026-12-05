@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +35,7 @@ _XM5_WORKSPACE_STORES = (
 )
 _BOT_LAYOUT_STORES = (".agents", "default", "prompts")
 _MAX_RESERVATION_BYTES = 16 * 1024 * 1024
+LegacyHandoffBackupHashes = Callable[[str], Mapping[str, str] | None]
 
 
 def _stored_roots(raw: object) -> tuple[str, ...]:
@@ -202,7 +203,9 @@ class DataLease:
 
     def grant_profile_startup(self, participant: str, *, home: Path, data_dir: Path,
                               config: Path, workspace: Path,
-                              previous_version: str | None = None) -> DataStartupGrant:
+                              previous_version: str | None = None,
+                              legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
+                              ) -> DataStartupGrant:
         """按已备份的清单授权，兼容上一版的固定范围。"""
         if self.job_id is None:
             raise ValueError("Only an update job may grant profile startup")
@@ -218,6 +221,7 @@ class DataLease:
                     _additional_paths(paths, legacy),
                     job_id=self.job_id,
                     participant=participant,
+                    legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
                 )
                 return self.grant_startup(participant, legacy)
         return self.grant_startup(participant, paths)
@@ -302,61 +306,13 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(str(Path(path).absolute()))
 
 
-def legacy_handoff_previous_job_restored(
-    workspace: Path,
-    *,
-    job_id: str,
-    participant: str,
-) -> bool:
-    """Prove that the prior migration owner terminally restored the original service."""
-    from nanobot.installation_lock import installation_state_dir
-    from nanobot.update_plan import UpdatePlan
-    from nanobot.update_worker import JobStatus, Phase, WorkerSpec, read_record
-
-    try:
-        directory = installation_state_dir() / "jobs" / job_id
-        status = JobStatus.read(directory)
-        if status.phase is not Phase.RESTORED or not status.mutation_started:
-            return False
-        restoration = read_record(directory / "restoration.json")
-        if restoration != {"plan_id": job_id, "state": "restarting"}:
-            return False
-        spec = WorkerSpec.read(directory)
-        plan = UpdatePlan.model_validate_json((directory / "plan.json").read_bytes())
-        if (plan.id != job_id
-                or tuple(plan.restart_profiles) != spec.restart_profiles
-                or participant not in spec.restart_profiles):
-            return False
-        selected = next(
-            (item.receipt for item in plan.profiles if item.receipt.id == participant),
-            None,
-        )
-        if selected is None:
-            return False
-        activation = read_record(directory / "activation.json")
-        identity = activation.get(participant)
-        if (activation.get("plan_id") != spec.plan_id
-                or not isinstance(identity, dict)
-                or identity.get("instance_id") != selected.id
-                or identity.get("version") != selected.version
-                or selected.version != spec.baseline.app_version
-                or not isinstance(identity.get("run_id"), str)
-                or not identity["run_id"]):
-            return False
-        return (
-            Path(selected.workspace).resolve(strict=False)
-            == Path(workspace).resolve(strict=False)
-        )
-    except (KeyError, OSError, ValueError):
-        return False
-
-
 def _require_legacy_handoff_extras(
     workspace: Path,
     paths: Iterable[Path],
     *,
     job_id: str,
     participant: str,
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
 ) -> None:
     """Allow old migration sources and staging owned by this handoff or a restored predecessor."""
     from nanobot.bots.migration import (
@@ -371,7 +327,10 @@ def _require_legacy_handoff_extras(
     if os.path.lexists(agents_dir) or os.path.lexists(default_dir):
         try:
             marker_state = legacy_handoff_marker_state(
-                workspace, job_id=job_id, participant=participant,
+                workspace,
+                job_id=job_id,
+                participant=participant,
+                legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
             )
         except BotMigrationError as exc:
             raise InstallationBusyError(str(exc)) from exc
@@ -429,6 +388,7 @@ def profile_data_access(
     workspace: Path,
     grant: DataStartupGrant | None = None,
     bot_dirs: Iterable[str | Path] = (),
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
 ) -> Generator[None]:
     """旧 grant 保持精确匹配；未备份的新路径只能在额外租约下从零创建。"""
     paths = profile_data_paths(
@@ -459,6 +419,7 @@ def profile_data_access(
                         extra,
                         job_id=grant.job_id,
                         participant=grant.participant,
+                        legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
                     )
                     yield
                 return

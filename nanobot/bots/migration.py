@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import stat
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +20,7 @@ from loguru import logger
 from nanobot.bots._templates import load_default_persona, load_legacy_template
 from nanobot.bots.models import AccessMode, validate_access_mode
 from nanobot.bots.registry import BotRegistry
-from nanobot.utils.atomic_file import atomic_write_text, read_atomic_bytes
+from nanobot.utils.atomic_file import atomic_write_text, read_atomic_bytes, replace_atomic
 from nanobot.utils.gitstore import GitStore
 
 if TYPE_CHECKING:
@@ -68,6 +70,7 @@ _LEGACY_AUTHOR = b"nanobot <nanobot@dream>"
 _LEGACY_CORE_KEYS = {
     b"repositoryformatversion", b"filemode", b"symlinks", b"bare", b"logallrefupdates",
 }
+LegacyHandoffBackupHashes = Callable[[str], Mapping[str, str] | None]
 
 
 class BotMigrationError(RuntimeError):
@@ -180,7 +183,13 @@ def _write_handoff_marker(workspace: Path, marker: _HandoffMarker) -> None:
     atomic_write_text(path, content)
 
 
-def legacy_handoff_marker_state(workspace: Path, *, job_id: str, participant: str) -> str | None:
+def legacy_handoff_marker_state(
+    workspace: Path,
+    *,
+    job_id: str,
+    participant: str,
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
+) -> str | None:
     """Return this handoff's staging state after validating a restored predecessor."""
     workspace = Path(workspace).absolute()
     marker = _read_handoff_marker(workspace)
@@ -203,13 +212,12 @@ def legacy_handoff_marker_state(workspace: Path, *, job_id: str, participant: st
                 raise BotMigrationConflictError(
                     "legacy workspace staging belongs to an update that is already finalizing"
                 )
-            from nanobot.data_access import legacy_handoff_previous_job_restored
-
-            if not legacy_handoff_previous_job_restored(
-                workspace,
-                job_id=marker.job_id,
-                participant=participant,
-            ):
+            backup_hashes = (
+                legacy_handoff_backup_hashes(marker.job_id)
+                if legacy_handoff_backup_hashes is not None
+                else None
+            )
+            if backup_hashes is None:
                 raise BotMigrationConflictError(
                     "legacy workspace staging has no verified restoration of the prior service"
                 )
@@ -361,6 +369,7 @@ def _require_handoff_marker(
     job_id: str,
     participant: str,
     allow_predecessor: bool = False,
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
 ) -> _HandoffMarker:
     marker = _read_handoff_marker(workspace)
     if marker is None:
@@ -370,7 +379,12 @@ def _require_handoff_marker(
             raise BotMigrationConflictError(
                 "legacy workspace staging belongs to a different update participant"
             )
-        legacy_handoff_marker_state(workspace, job_id=job_id, participant=participant)
+        legacy_handoff_marker_state(
+            workspace,
+            job_id=job_id,
+            participant=participant,
+            legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
+        )
     return marker
 
 
@@ -380,6 +394,7 @@ def prepare_legacy_workspace_migration(
     job_id: str,
     participant: str,
     default_access_mode: AccessMode = "restricted",
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
 ) -> tuple[BotRegistry, Callable[[], None]]:
     """Copy legacy sources into the real Bot layout while retaining every old path."""
     workspace = Path(root).expanduser().resolve(strict=False)
@@ -415,7 +430,12 @@ def prepare_legacy_workspace_migration(
                 pass
             raise
     else:
-        legacy_handoff_marker_state(workspace, job_id=job_id, participant=participant)
+        legacy_handoff_marker_state(
+            workspace,
+            job_id=job_id,
+            participant=participant,
+            legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
+        )
 
     lock = FileLock(
         str(agents_dir / "migration.lock"),
@@ -427,6 +447,7 @@ def prepare_legacy_workspace_migration(
             job_id=job_id,
             participant=participant,
             allow_predecessor=True,
+            legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
         )
         state = _read_state(agents_dir / "state.json")
         layout_version = state.get("layout_version")
@@ -443,6 +464,7 @@ def prepare_legacy_workspace_migration(
                 job_id=job_id,
                 participant=participant,
                 access_mode=access_mode,
+                legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
             )
 
     def finalize() -> None:
@@ -744,7 +766,48 @@ def _merge_move(workspace: Path, source: Path, destination: Path, moved: list[st
     )
 
 
-def _copy_merge(workspace: Path, source: Path, destination: Path) -> None:
+def _backup_hash_key(path: Path) -> str:
+    return os.path.normcase(str(Path(path).absolute()))
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _replace_file_from_source(source: Path, destination: Path) -> None:
+    descriptor, temp_name = tempfile.mkstemp(prefix=".migration-", suffix=".tmp", dir=destination.parent)
+    os.close(descriptor)
+    temp = Path(temp_name)
+    try:
+        shutil.copy2(source, temp)
+        with temp.open("rb+") as handle:
+            os.fsync(handle.fileno())
+        replace_atomic(temp, destination)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _refresh_proven_staged_copy(
+    source: Path,
+    destination: Path,
+    backup_hashes: Mapping[str, str] | None,
+) -> bool:
+    if backup_hashes is None:
+        return False
+    expected = backup_hashes.get(_backup_hash_key(source))
+    if expected is None or _file_sha256(destination) != expected:
+        return False
+    _replace_file_from_source(source, destination)
+    return True
+
+
+def _copy_merge(
+    workspace: Path,
+    source: Path,
+    destination: Path,
+    backup_hashes: Mapping[str, str] | None = None,
+) -> None:
     """Copy legacy bytes into a staging target without overwriting existing data."""
     _check_workspace_path(workspace, source)
     _check_workspace_path(workspace, destination)
@@ -766,10 +829,12 @@ def _copy_merge(workspace: Path, source: Path, destination: Path) -> None:
     source_metadata = source.lstat()
     if stat.S_ISDIR(source_metadata.st_mode) and stat.S_ISDIR(destination_metadata.st_mode):
         for child in sorted(source.iterdir(), key=lambda path: path.name):
-            _copy_merge(workspace, child, destination / child.name)
+            _copy_merge(workspace, child, destination / child.name, backup_hashes)
         return
     if stat.S_ISREG(source_metadata.st_mode) and stat.S_ISREG(destination_metadata.st_mode):
         if _files_equal(source, destination):
+            return
+        if _refresh_proven_staged_copy(source, destination, backup_hashes):
             return
         if _gitignore_prefix_matches(source, destination):
             return
@@ -788,6 +853,7 @@ def _prepare_legacy_handoff_locked(
     job_id: str,
     participant: str,
     access_mode: AccessMode,
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = None,
 ) -> tuple[_HandoffMarker, BotRegistry]:
     """Create a complete Bot layout from copies while every legacy source stays in place."""
     markers_dir = workspace / ".agents"
@@ -807,6 +873,21 @@ def _prepare_legacy_handoff_locked(
     for name in current_sources:
         names[os.path.normcase(name)] = name
     source_names = tuple(sorted(names.values(), key=lambda name: (os.path.normcase(name), name)))
+    backup_hashes: Mapping[str, str] | None = None
+    if marker.job_id != job_id:
+        trusted = (
+            legacy_handoff_backup_hashes(marker.job_id)
+            if legacy_handoff_backup_hashes is not None
+            else None
+        )
+        if trusted is None:
+            raise BotMigrationConflictError(
+                "legacy workspace staging has no verified restoration of the prior service"
+            )
+        backup_hashes = {
+            _backup_hash_key(Path(path)): digest
+            for path, digest in trusted.items()
+        }
 
     if marker.status == "prepared":
         for name in source_names:
@@ -836,7 +917,7 @@ def _prepare_legacy_handoff_locked(
             raise BotMigrationError(
                 f"staged legacy workspace source is missing on both sides: {source}"
             )
-        _copy_merge(workspace, source, destination)
+        _copy_merge(workspace, source, destination, backup_hashes)
 
     _write_or_require_match(default_dir / "AGENTS.md", _merged_default_persona(workspace))
     registry = BotRegistry(workspace, default_access_mode=access_mode)
@@ -849,17 +930,6 @@ def _prepare_legacy_handoff_locked(
 
     if _read_handoff_marker(workspace) != marker:
         raise BotMigrationConflictError("legacy workspace staging changed during preparation")
-    if marker.job_id != job_id:
-        from nanobot.data_access import legacy_handoff_previous_job_restored
-
-        if not legacy_handoff_previous_job_restored(
-            workspace,
-            job_id=marker.job_id,
-            participant=participant,
-        ):
-            raise BotMigrationConflictError(
-                "legacy workspace staging no longer has a verified restored prior service"
-            )
     staged = _HandoffMarker(job_id, participant, marker.status, source_names)
     _write_handoff_marker(workspace, staged)
     return staged, registry

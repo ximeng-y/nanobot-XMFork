@@ -55,6 +55,7 @@ from nanobot.webui.sidebar_state import ensure_webui_session_archives
 
 if TYPE_CHECKING:
     from nanobot.bots import BotRegistry
+    from nanobot.data_access import LegacyHandoffBackupHashes
     from nanobot.update_profiles import ProfileReceipt
     from nanobot.update_restart import GatewayStartup
 
@@ -488,6 +489,16 @@ def _run_gateway(
     port = port if port is not None else config.gateway.port
     instance = gateway_instance or GatewayInstance.resolve(config_path=get_config_path())
     gateway_runtime = GatewayRuntime(paths=instance.paths)
+    resolve_legacy_handoff_backup_hashes = getattr(
+        update_startup,
+        "resolve_legacy_handoff_backup_hashes",
+        None,
+    )
+    legacy_handoff_backup_hashes: LegacyHandoffBackupHashes | None = (
+        cast("LegacyHandoffBackupHashes", resolve_legacy_handoff_backup_hashes())
+        if callable(resolve_legacy_handoff_backup_hashes)
+        else None
+    )
     with installation_access(allow_incomplete=update_startup is not None):
         if update_startup is not None:
             update_startup.validate_installation()
@@ -496,6 +507,7 @@ def _run_gateway(
             record_gateway_profile(instance, gateway_runtime, data_dir=get_data_dir(),
                                    workspace=config.workspace_path, port=port, verbose=verbose,
                                    grant=update_startup.grant if update_startup else None,
+                                   legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
                                    cooperative_stop=True) as profile,
         ):
             if update_startup is not None:
@@ -526,6 +538,7 @@ def _run_gateway(
                     job_id=startup.grant.job_id,
                     participant=startup.grant.participant,
                     default_access_mode=access_mode,
+                    legacy_handoff_backup_hashes=legacy_handoff_backup_hashes,
                 )
             else:
                 bot_registry = migrate_bot_workspace(

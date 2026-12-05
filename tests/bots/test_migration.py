@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -355,7 +356,6 @@ def test_legacy_handoff_predecessor_requires_verified_restoration(tmp_path: Path
 
 def test_legacy_handoff_takeover_rejects_different_staged_content(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workspace = tmp_path / "workspace"
     _write(workspace / "SOUL.md", "legacy persona\n")
@@ -368,16 +368,19 @@ def test_legacy_handoff_takeover_rejects_different_staged_content(
     )
     staged = workspace / ".agents/memory/MEMORY.md"
     staged.write_text("foreign staged content\n", encoding="utf-8")
-    monkeypatch.setattr(
-        "nanobot.data_access.legacy_handoff_previous_job_restored",
-        lambda *_args, **_kwargs: True,
-    )
+    source = workspace / "memory/MEMORY.md"
+    backup_hashes = {str(source): hashlib.sha256(source.read_bytes()).hexdigest()}
+
+    def previous_backup_hashes(job_id: str):
+        assert job_id == previous_job
+        return backup_hashes
 
     with pytest.raises(BotMigrationConflictError, match="different staged content"):
         prepare_legacy_workspace_migration(
             workspace,
             job_id=str(uuid4()),
             participant=participant,
+            legacy_handoff_backup_hashes=previous_backup_hashes,
         )
 
     marker = json.loads((workspace / ".agents/handoff.json").read_text(encoding="utf-8"))
@@ -385,6 +388,44 @@ def test_legacy_handoff_takeover_rejects_different_staged_content(
     assert marker["status"] == "prepared"
     assert (workspace / "memory/MEMORY.md").read_text(encoding="utf-8") == "legacy memory\n"
     assert staged.read_text(encoding="utf-8") == "foreign staged content\n"
+
+
+def test_legacy_handoff_takeover_refreshes_copy_proven_by_previous_backup(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    _write(workspace / "SOUL.md", "legacy persona\n")
+    _write(workspace / "memory/MEMORY.md", "legacy memory\n")
+    source_cursor = workspace / "memory/.dream_cursor"
+    _write(source_cursor, "1")
+    previous_job, participant = str(uuid4()), "a" * 64
+    prepare_legacy_workspace_migration(
+        workspace,
+        job_id=previous_job,
+        participant=participant,
+    )
+    staged_cursor = workspace / ".agents/memory/.dream_cursor"
+    assert staged_cursor.read_text(encoding="utf-8") == "1"
+    previous_hash = hashlib.sha256(source_cursor.read_bytes()).hexdigest()
+    source_cursor.write_text("2", encoding="utf-8")
+    retry_job = str(uuid4())
+
+    def previous_backup_hashes(job_id: str):
+        assert job_id == previous_job
+        return {str(source_cursor): previous_hash}
+
+    prepare_legacy_workspace_migration(
+        workspace,
+        job_id=retry_job,
+        participant=participant,
+        legacy_handoff_backup_hashes=previous_backup_hashes,
+    )
+
+    assert source_cursor.read_text(encoding="utf-8") == "2"
+    assert staged_cursor.read_text(encoding="utf-8") == "2"
+    marker = json.loads((workspace / ".agents/handoff.json").read_text(encoding="utf-8"))
+    assert marker["job_id"] == retry_job
+    assert marker["status"] == "prepared"
 
 
 def test_legacy_handoff_preserves_plain_gitignore_across_git_store_init(tmp_path: Path) -> None:

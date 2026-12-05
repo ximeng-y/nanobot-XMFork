@@ -344,6 +344,28 @@ async def test_relocated_instance_finds_queue_and_disabled_channel_does_not_send
     assert not original.exists()
 
 
+async def test_scheduled_attachment_with_matching_generation_reaches_adapter(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sessions = SessionManager(workspace, sessions_root=tmp_path / "sessions")
+    session = await sessions.state.get("whatsapp:synthetic")
+    manager = make_manager(tmp_path, sessions)
+    manager.config.agents.defaults.workspace = str(workspace)
+    manager.config.tools.restrict_to_workspace = True
+    attachment = workspace / "report.txt"
+    attachment.write_text("report")
+    msg = message(generation=session.generation)
+    msg.media = [str(attachment)]
+    channel = MagicMock(spec=BaseChannel, send=AsyncMock())
+    try:
+        await manager.bus.publish_outbound(msg)
+        await manager._send_scheduled(channel, msg)
+        channel.send.assert_awaited_once_with(msg)
+        assert rows(manager._outbox)[0]["status"] == "sent"
+    finally:
+        await sessions.state.aclose()
+
+
 async def test_recovery_rechecks_attachment_workspace_boundary(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

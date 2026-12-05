@@ -933,12 +933,12 @@ class ChannelManager:
             if msg.media:
                 # An accepted local path can become a symlink during an outage.
                 # Recheck the current source policy before the adapter opens it.
-                channel = channel_base_name(request.session_key)
+                session_channel = channel_base_name(request.session_key)
                 if self.bot_runtime is not None:
                     try:
                         scope = self.bot_runtime.scope_for_session(
                             session.metadata,
-                            channel=channel,
+                            channel=session_channel,
                             session_key=request.session_key,
                             messages=session.messages,
                         )
@@ -948,7 +948,7 @@ class ChannelManager:
                 else:
                     scope = WorkspaceScopeResolver(
                         self.config.workspace_path, self.config.tools.restrict_to_workspace,
-                    ).for_turn(channel=channel,
+                    ).for_turn(channel=session_channel,
                                message_metadata={}, session_metadata=session.metadata)
                 try:
                     for path in msg.media:

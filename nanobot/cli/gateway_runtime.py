@@ -479,8 +479,8 @@ def _run_gateway(
     gateway_instance: GatewayInstance | None = None,
     update_startup: "GatewayStartup | None" = None,
 ) -> None:
-    from nanobot.config.loader import get_config_path
     from nanobot.agent.bot_runtime import migrate_bot_workspace
+    from nanobot.config.loader import get_config_path
     from nanobot.update_profiles import record_gateway_profile
 
     port = port if port is not None else config.gateway.port

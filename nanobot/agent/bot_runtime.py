@@ -1,16 +1,19 @@
 from __future__ import annotations
 
-import inspect
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterator, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from loguru import logger
 
+from nanobot.agent.context import BotPromptMemory, ContextBuilder
+from nanobot.agent.dream import run_dream
+from nanobot.agent.memory import ArchiveOrigin, ArchiveTarget, MemoryStore
+from nanobot.bots import BotRegistry, migrate_workspace
 from nanobot.security.workspace_access import (
     WorkspaceScope,
     build_workspace_scope,
@@ -141,7 +144,7 @@ class BotTurnBinding:
 
 
 @contextmanager
-def bot_turn_context(binding: BotTurnBinding) -> Iterator[BotTurnBinding]:
+def bot_turn_context(binding: BotTurnBinding) -> Generator[BotTurnBinding, None, None]:
     """Expose one immutable Bot binding to nested tool and runner contexts."""
     token = _CURRENT_BOT_BINDING.set(binding)
     try:
@@ -163,19 +166,6 @@ class BotDeletionSnapshot:
     profile: BotProfileSnapshot | None
     bound_channels: tuple[str, ...]
     session_keys: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class _ArchiveOriginFallback:
-    bot_id: str
-    bot_name: str
-    channel: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class _ArchiveTargetFallback:
-    store: Any
-    origin: _ArchiveOriginFallback | None = None
 
 
 def _mapping_bool(value: object, name: str) -> bool:
@@ -226,25 +216,6 @@ def _profile_snapshot(profile: object) -> BotProfileSnapshot:
     )
 
 
-def _fallback_default_profile(
-    workspace: Path,
-    *,
-    default_restrict_to_workspace: bool,
-) -> BotProfileSnapshot:
-    return BotProfileSnapshot(
-        bot_id="default",
-        name="Nanobot",
-        kind="default",
-        channel_origin=None,
-        default_model_preset=None,
-        access_mode=default_access_mode(default_restrict_to_workspace),
-        use_global=True,
-        contribute_global=True,
-        enable_local=False,
-        profile=None,
-    )
-
-
 def _normalise_bot_id(value: object, *, default: str = "default") -> str:
     if not isinstance(value, str) or not value.strip():
         return default
@@ -255,18 +226,13 @@ def _normalise_bot_id(value: object, *, default: str = "default") -> str:
 
 
 class BotRuntimeResolver:
-    """Resolve one immutable Bot identity for every turn.
-
-    The resolver intentionally accepts a registry-like object instead of
-    importing the registry module.  Until the Bot foundation branch is merged,
-    the resolver can run in legacy/default mode with ``registry=None``.
-    """
+    """Resolve one immutable Bot identity for every turn."""
 
     def __init__(
         self,
         workspace: str | Path,
         *,
-        registry: _BotRegistry | None = None,
+        registry: BotRegistry | _BotRegistry | None = None,
         default_bot_id: str = "default",
         scoped_channel: str = "websocket",
         default_restrict_to_workspace: bool = True,
@@ -299,15 +265,12 @@ class BotRuntimeResolver:
 
     @property
     def enabled(self) -> bool:
-        """Whether the PR1 Bot registry is installed for this runtime."""
+        """Whether this resolver has a Bot registry."""
         return self.registry is not None
 
     def ensure_default(self) -> BotProfileSnapshot:
         if self.registry is None:
-            return _fallback_default_profile(
-                self.workspace,
-                default_restrict_to_workspace=self.default_restrict_to_workspace,
-            )
+            raise BotUnavailableError("Bot registry is not configured")
         profile = self.registry.ensure_default()
         return _profile_snapshot(profile)
 
@@ -324,14 +287,7 @@ class BotRuntimeResolver:
     ) -> BotProfileSnapshot | None:
         bot_id = _normalise_bot_id(bot_id)
         if self.registry is None:
-            return (
-                _fallback_default_profile(
-                    self.workspace,
-                    default_restrict_to_workspace=self.default_restrict_to_workspace,
-                )
-                if bot_id == "default"
-                else None
-            )
+            raise BotUnavailableError("Bot registry is not configured")
         profile = self.registry.get(bot_id, include_deleted=include_deleted)
         return _profile_snapshot(profile) if profile is not None else None
 
@@ -371,7 +327,7 @@ class BotRuntimeResolver:
 
     def _bot_dir(self, bot_id: str) -> Path:
         if self.registry is None:
-            return self.workspace
+            raise BotUnavailableError("Bot registry is not configured")
         return self.registry.bot_dir(bot_id)
 
     def bot_dir_for(self, bot_id: str) -> Path:
@@ -472,16 +428,10 @@ class BotRuntimeResolver:
     def _build_store(self, *, local: bool, bot_dir: Path) -> Any:
         if self._store_factory is not None:
             return self._store_factory(local=local, bot_dir=bot_dir)
-        try:
-            from nanobot.agent.memory import MemoryStore
-
-            factory = getattr(MemoryStore, "for_bot_memory", None)
-            if factory is None:
-                return None
-            return factory(bot_dir if local else self.workspace, local=local)
-        except Exception:
-            logger.exception("Could not create {} Bot memory store", "local" if local else "global")
-            return None
+        return MemoryStore.for_bot_memory(
+            bot_dir if local else self.workspace,
+            local=local,
+        )
 
     def global_store(self) -> Any:
         if self._global_store is None:
@@ -526,12 +476,8 @@ class BotRuntimeResolver:
         *,
         bot_id: str | None = None,
         global_memory: bool = False,
-    ) -> Iterator[BotTurnBinding]:
-        """Bind the target identity while one Dream process runs.
-
-        PR2's ``run_dream`` owns prompt and tool construction.  This context
-        supplies the matching turn scope without changing that public API.
-        """
+    ) -> Generator[BotTurnBinding, None, None]:
+        """Bind the target identity while one Dream process runs."""
         if global_memory:
             profile = self.ensure_default()
             scope = build_workspace_scope(
@@ -593,33 +539,15 @@ class BotRuntimeResolver:
                 return self.context_for_bot(bot_id, include_deleted=True)
         return None
 
-    @staticmethod
-    def _archive_target(store: Any, origin: Any) -> Any:
-        """Use PR2's archive target type when available."""
-        try:
-            from nanobot.agent.memory import ArchiveTarget
-        except ImportError:
-            return _ArchiveTargetFallback(store=store, origin=origin)
-        return ArchiveTarget(store=store, origin=origin)
-
-    @staticmethod
-    def _archive_origin(bot_id: str, bot_name: str, channel: str | None) -> Any:
-        try:
-            from nanobot.agent.memory import ArchiveOrigin
-        except ImportError:
-            return _ArchiveOriginFallback(
-                bot_id=bot_id,
-                bot_name=bot_name,
-                channel=channel,
-            )
-        return ArchiveOrigin(bot_id=bot_id, bot_name=bot_name, channel=channel)
-
-    def archive_targets_for_binding(self, binding: BotTurnBinding) -> tuple[Any, ...]:
+    def archive_targets_for_binding(
+        self,
+        binding: BotTurnBinding,
+    ) -> tuple[ArchiveTarget, ...]:
         """Return write targets captured by one immutable turn binding."""
         if binding.temporary or not binding.archive_targets:
             return ()
-        targets: list[Any] = []
-        origin = self._archive_origin(
+        targets: list[ArchiveTarget] = []
+        origin = ArchiveOrigin(
             binding.bot_id,
             binding.bot_name,
             channel_base_name(binding.workspace_scope.source_channel) or "internal",
@@ -631,14 +559,14 @@ class BotRuntimeResolver:
                 else binding.local_store
             )
             if store is not None:
-                targets.append(self._archive_target(store, origin))
+                targets.append(ArchiveTarget(store=store, origin=origin))
         return tuple(targets)
 
     def archive_targets_for_session(
         self,
         session_key: str,
         metadata: Mapping[str, Any] | None = None,
-    ) -> tuple[Any, ...]:
+    ) -> tuple[ArchiveTarget, ...]:
         """Resolve the current Bot switches for a session archive callback.
 
         Consolidation must follow the latest channel binding and session
@@ -720,23 +648,18 @@ class BotRuntimeResolver:
                 local_store=local_store,
             )
         else:
-            try:
-                from nanobot.agent.context import BotPromptMemory, ContextBuilder
-
-                prompt_memory = BotPromptMemory(
-                    shared_workspace=self.workspace,
-                    global_store=global_store,
-                    local_store=local_store,
-                )
-                context = ContextBuilder(
-                    binding.bot_dir,
-                    timezone=self.timezone,
-                    disabled_skills=list(self.disabled_skills),
-                    bot_memory=prompt_memory,
-                    memory_store=local_store,
-                )
-            except ImportError:
-                context = None
+            prompt_memory = BotPromptMemory(
+                shared_workspace=self.workspace,
+                global_store=global_store,
+                local_store=local_store,
+            )
+            context = ContextBuilder(
+                binding.bot_dir,
+                timezone=self.timezone,
+                disabled_skills=list(self.disabled_skills),
+                bot_memory=prompt_memory,
+                memory_store=local_store,
+            )
         self._contexts[key] = context
         return context
 
@@ -774,8 +697,9 @@ class BotRuntimeResolver:
         effective_include_memory = (
             include_memory and not temporary and (profile.use_global or profile.enable_local)
         )
+        excluded_paths = list(excluded)
         if not effective_include_memory and not temporary:
-            excluded.extend(self._memory_skill_paths(bot_dir))
+            excluded_paths.extend(self._memory_skill_paths(bot_dir))
         binding = BotTurnBinding(
             profile=profile,
             bot_dir=bot_dir,
@@ -786,7 +710,7 @@ class BotRuntimeResolver:
             default_model_preset=profile.default_model_preset,
             default_model_missing=self._default_model_missing(profile),
             archive_targets=self._archive_targets(profile, temporary=temporary),
-            memory_exclusions=tuple(dict.fromkeys(excluded)),
+            memory_exclusions=tuple(dict.fromkeys(excluded_paths)),
             memory_write_exclusions=write_excluded,
         )
         context = self._context_for_binding(binding)
@@ -989,15 +913,8 @@ def migrate_bot_workspace(
     workspace: str | Path,
     *,
     default_access_mode: Literal["restricted", "full"] = "restricted",
-) -> Any:
-    """Run the foundation branch migration when that module is available."""
-    try:
-        from nanobot.bots import migrate_workspace
-    except ModuleNotFoundError as exc:
-        if exc.name != "nanobot.bots":
-            raise
-        logger.debug("Bot registry is not installed; using legacy workspace runtime")
-        return None
+) -> BotRegistry:
+    """Migrate one workspace to the Bot registry layout."""
     return migrate_workspace(
         Path(workspace).expanduser().resolve(strict=False),
         default_access_mode=default_access_mode,
@@ -1007,24 +924,17 @@ def migrate_bot_workspace(
 def make_bot_runtime_resolver(
     workspace: str | Path,
     *,
-    registry: _BotRegistry | None = None,
+    registry: BotRegistry | _BotRegistry | None = None,
     default_restrict_to_workspace: bool = True,
     **kwargs: Any,
 ) -> BotRuntimeResolver:
-    """Build a resolver with a real registry when the foundation is present."""
+    """Build a resolver backed by the workspace Bot registry."""
     root = Path(workspace).expanduser().resolve(strict=False)
     if registry is None:
-        try:
-            from nanobot.bots import BotRegistry
-
-            registry = BotRegistry(
-                root,
-                default_access_mode=default_access_mode(default_restrict_to_workspace),
-            )
-        except ModuleNotFoundError as exc:
-            if exc.name != "nanobot.bots":
-                raise
-            registry = None
+        registry = BotRegistry(
+            root,
+            default_access_mode=default_access_mode(default_restrict_to_workspace),
+        )
     return BotRuntimeResolver(
         root,
         registry=registry,
@@ -1041,29 +951,16 @@ async def run_dream_for_store(
     bot_id: str | None = None,
     global_memory: bool = False,
 ) -> Any:
-    """Run one Dream target under the matching Bot scope.
-
-    The Dream dependency owns prompt construction and commit finalization.  This
-    adapter only supplies the immutable scope for the turn and bridges the old
-    shared-store API while the scoped ``store=`` parameter is being landed.
-    """
-    from nanobot.agent.dream import run_dream
-    from nanobot.agent.memory import MemoryStore
-
-    parameters = inspect.signature(run_dream).parameters
+    """Run one Dream target under the matching Bot scope."""
     runtime = getattr(loop, "bot_runtime", None)
 
     async def _invoke() -> Any:
-        kwargs: dict[str, Any] = {"commit_prefix": commit_prefix}
-        if "store" in parameters:
-            kwargs["store"] = store
-        else:
-            base_store = getattr(getattr(loop, "context", None), "memory", None)
-            if store is not base_store:
-                return None
-        if "session_key" in parameters:
-            kwargs["session_key"] = MemoryStore.dream_session_key()
-        return await run_dream(loop, **kwargs)
+        return await run_dream(
+            loop,
+            commit_prefix=commit_prefix,
+            store=store,
+            session_key=MemoryStore.dream_session_key(),
+        )
 
     if runtime is None:
         return await _invoke()

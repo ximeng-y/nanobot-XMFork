@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import shutil
+import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,13 +19,16 @@ from nanobot.agent.bot_runtime import (
     current_bot_binding,
     run_dream_for_store,
 )
+from nanobot.agent.context import BotPromptMemory, ContextBuilder
 from nanobot.agent.loop import AgentLoop
+from nanobot.agent.memory import ArchiveTarget
+from nanobot.bots import migrate_workspace
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.command.builtin import cmd_new
 from nanobot.command.router import CommandContext
 from nanobot.config.schema import ModelPresetConfig
-from nanobot.providers.base import GenerationSettings, LLMResponse
+from nanobot.providers.base import GenerationSettings, LLMProvider, LLMResponse
 from nanobot.providers.factory import ProviderSnapshot
 from nanobot.session.bot_identity import (
     BOT_ID_METADATA_KEY,
@@ -32,7 +38,18 @@ from nanobot.session.bot_identity import (
 )
 from nanobot.session.manager import Session, SessionPolicy
 from nanobot.session.model_selection import SessionModelPreset
-from nanobot.utils.llm_runtime import LLMRuntime
+
+
+@pytest.fixture
+def runtime_assembly_workspace() -> Iterator[Path]:
+    """Keep real registry and store fixtures inside this worktree's .XMTEMP."""
+    base = Path(__file__).resolve().parents[2] / ".XMTEMP" / "runtime-tests"
+    base.mkdir(parents=True, exist_ok=True)
+    path = Path(tempfile.mkdtemp(prefix="bot-runtime-", dir=base))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
 
 
 @dataclass(frozen=True)
@@ -318,6 +335,82 @@ def test_temporary_turn_keeps_persona_but_excludes_both_memory_layers(
     assert binding.workspace_scope.read_only_roots == (tmp_path / "skills",)
 
 
+def test_real_registry_and_scoped_memory_assembly(
+    runtime_assembly_workspace: Path,
+) -> None:
+    workspace = runtime_assembly_workspace
+    registry = migrate_workspace(workspace)
+    profile = registry.create(
+        "Writer",
+        agents_md="Writer persona.",
+        memory={
+            "use_global": True,
+            "contribute_global": False,
+            "enable_local": True,
+        },
+    )
+    resolver = BotRuntimeResolver(
+        workspace,
+        registry=registry,
+        timezone="UTC",
+    )
+    metadata = {"bot_id": profile.id, BOT_LOCKED_METADATA_KEY: True}
+    messages = [{"role": "user", "content": "hello"}]
+
+    binding = resolver.resolve_for_turn(
+        metadata,
+        channel="websocket",
+        session_key="websocket:writer",
+        messages=messages,
+    )
+
+    assert resolver.profile_for_session(
+        metadata,
+        channel="websocket",
+        session_key="websocket:writer",
+        messages=messages,
+    ).bot_id == profile.id
+    assert resolver.scope_for_session(
+        metadata,
+        channel="websocket",
+        session_key="websocket:writer",
+        messages=messages,
+    ).project_path == registry.bot_dir(profile.id)
+    assert isinstance(binding.context_builder, ContextBuilder)
+    assert isinstance(binding.context_builder.bot_memory, BotPromptMemory)
+    assert binding.global_store.layout == "global"
+    assert binding.local_store.layout == "bot"
+    assert binding.context_builder.memory is binding.local_store
+
+    binding.global_store.user_file.write_text("Global user facts.", encoding="utf-8")
+    binding.local_store.memory_file.write_text("Local writer facts.", encoding="utf-8")
+    prompt = binding.context_builder.build_system_prompt()
+    assert "Writer persona." in prompt
+    assert "Global user facts." in prompt
+    assert "Local writer facts." in prompt
+
+    targets = resolver.archive_targets_for_binding(binding)
+    assert targets
+    assert all(isinstance(target, ArchiveTarget) for target in targets)
+    assert [target.store.layout for target in targets] == ["bot"]
+
+    temporary = resolver.resolve_for_turn(
+        metadata,
+        channel="websocket",
+        session_key="websocket:temporary",
+        messages=messages,
+        temporary=True,
+    )
+    assert temporary.include_persona is True
+    assert temporary.include_memory is False
+    assert temporary.context_builder.bot_memory.global_store is None
+    assert temporary.context_builder.bot_memory.local_store is None
+    temporary_prompt = temporary.context_builder.build_system_prompt()
+    assert "Writer persona." in temporary_prompt
+    assert "Global user facts." not in temporary_prompt
+    assert "Local writer facts." not in temporary_prompt
+
+
 def test_archive_targets_use_latest_binding_and_normalized_channel(tmp_path: Path) -> None:
     resolver = _resolver(tmp_path)
     metadata = {"bot_id": "writer", BOT_LOCKED_METADATA_KEY: True}
@@ -377,9 +470,10 @@ async def test_dream_turn_binding_is_visible_to_scoped_store_run(
         seen.append((commit_prefix, session_key, binding))
         return "ok"
 
-    import nanobot.agent.dream as dream_module
-
-    monkeypatch.setattr(dream_module, "run_dream", fake_run_dream)
+    monkeypatch.setattr(
+        "nanobot.agent.bot_runtime.run_dream",
+        fake_run_dream,
+    )
     local_store = resolver.local_store("writer")
 
     result = await run_dream_for_store(
@@ -511,8 +605,9 @@ def test_bot_default_model_missing_is_introspectable(tmp_path: Path) -> None:
     assert resolver.default_model_missing("writer") is True
 
 
-class _RecordingProvider:
+class _RecordingProvider(LLMProvider):
     def __init__(self, model: str) -> None:
+        super().__init__(provider_name=model)
         self.model = model
         self.calls: list[str | None] = []
         self.generation = GenerationSettings(max_tokens=256, temperature=0.1)
@@ -526,6 +621,73 @@ class _RecordingProvider:
 
     def estimate_prompt_tokens(self, messages, tools=None, model=None) -> tuple[int, str]:
         return 100, "test"
+
+
+@pytest.mark.asyncio
+async def test_real_registry_provider_and_store_assembly_drives_bot_turn(
+    runtime_assembly_workspace: Path,
+) -> None:
+    workspace = runtime_assembly_workspace
+    registry = migrate_workspace(workspace)
+    profile = registry.create(
+        "Provider Writer",
+        agents_md="Provider persona.",
+        default_model_preset="bot-model",
+        memory={
+            "use_global": True,
+            "contribute_global": False,
+            "enable_local": True,
+        },
+    )
+    resolver = BotRuntimeResolver(
+        workspace,
+        registry=registry,
+        model_preset_names=lambda: {"default", "bot-model"},
+        timezone="UTC",
+    )
+    global_provider = _RecordingProvider("global-model")
+    bot_provider = _RecordingProvider("bot-model")
+    presets = {
+        "default": ModelPresetConfig(model="global-model", context_window_tokens=8_000),
+        "bot-model": ModelPresetConfig(model="bot-model", context_window_tokens=16_000),
+    }
+    providers = {"default": global_provider, "bot-model": bot_provider}
+
+    def load_preset(name: str) -> ProviderSnapshot:
+        preset = presets[name]
+        return ProviderSnapshot(
+            provider=providers[name],
+            model=preset.model,
+            context_window_tokens=preset.context_window_tokens,
+            signature=(name, preset.model),
+        )
+
+    loop = AgentLoop(
+        bus=MessageBus(),
+        provider=global_provider,
+        workspace=workspace,
+        model="global-model",
+        context_window_tokens=8_000,
+        model_presets=presets,
+        preset_snapshot_loader=load_preset,
+        bot_runtime=resolver,
+    )
+
+    response = await loop.process_direct(
+        "hello",
+        session_key="websocket:real-provider",
+        channel="websocket",
+        bot_id=profile.id,
+    )
+
+    assert response is not None and response.content == "ok"
+    assert bot_provider.calls == ["bot-model"]
+    assert global_provider.calls == []
+    session = loop.sessions.get_or_create("websocket:real-provider")
+    assert session.metadata["bot_id"] == profile.id
+    assert session.metadata["bot_name_snapshot"] == "Provider Writer"
+    assert resolver.global_store().layout == "global"
+    assert resolver.local_store(profile.id).layout == "bot"
 
 
 @pytest.mark.asyncio

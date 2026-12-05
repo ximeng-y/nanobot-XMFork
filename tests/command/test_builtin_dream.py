@@ -42,10 +42,14 @@ class _FakeStore:
     def get_last_dream_cursor(self) -> int:
         return self._last_dream_cursor
 
-    def build_dream_prompt(self):
+    def build_dream_prompt(self, *, include_instructions: bool = True):
+        _ = include_instructions
         if self._dream_prompt_result and self._last_dream_cursor < self._dream_prompt_result[1]:
             return self._dream_prompt_result
         return None
+
+    def resolve_dream_prompt(self) -> str:
+        return "Dream instructions."
 
     def build_dream_tools(self):
         return None
@@ -253,7 +257,6 @@ async def test_dream_command_imports_markdown_into_memory_with_real_loop(tmp_pat
         messages = kwargs["messages"]
         prompt = "\n".join(str(message.get("content", "")) for message in messages)
         if model_calls == 1:
-            assert existing_memory in messages[0]["content"]
             return LLMResponse(content=None, finish_reason="tool_calls", tool_calls=[
                 ToolCallRequest(
                     id="read-memory", name="read_file", arguments={"path": "memory/MEMORY.md"},

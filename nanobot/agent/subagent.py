@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import time
 import uuid
@@ -1036,16 +1035,13 @@ class SubagentManager:
             prompt_kwargs: dict[str, Any] = {
                 "channel": channel,
                 "workspace": project_workspace,
+                "include_persona": bot.include_persona,
                 "include_memory": bot.include_memory,
                 "has_cron": has_cron,
             }
-            if "include_persona" in inspect.signature(
-                prompt_context.build_system_prompt
-            ).parameters:
-                prompt_kwargs["include_persona"] = bot.include_persona
             bot_prompt = prompt_context.build_system_prompt(**prompt_kwargs)
             memory_store = bot.local_store or bot.global_store
-            memory_dir = getattr(memory_store, "memory_dir", None)
+            memory_dir = memory_store.memory_dir if memory_store is not None else None
             role_prompt = render_template(
                 "agent/subagent_system.md",
                 workspace=str(project_workspace),

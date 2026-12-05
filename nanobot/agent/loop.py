@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
 import os
 import time
 import weakref
@@ -100,7 +99,6 @@ from nanobot.session.bot_identity import (
     mark_trusted_bot_id,
     trusted_bot_id_from_metadata,
 )
-from nanobot.session.keys import channel_base_name, is_dream_session
 from nanobot.session.conversation import (
     CONVERSATION_OPERATION_META,
     CONVERSATION_REPLAY_NODE_META,
@@ -109,6 +107,7 @@ from nanobot.session.conversation import (
 )
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.image_attachments import persist_user_image_blocks
+from nanobot.session.keys import channel_base_name, is_dream_session
 from nanobot.session.manager import SESSION_CACHE_MAX_SIZE, Session, SessionManager, SessionPolicy
 from nanobot.session.message_metadata import input_history_metadata, persisted_message
 from nanobot.session.model_selection import (
@@ -443,16 +442,15 @@ class AgentLoop:
         self.tools = tool_registry if tool_registry is not None else ToolRegistry()
         self._exec_session_manager = ExecSessionManager()
         self.runner = AgentRunner()
-        consolidator_kwargs: dict[str, Any] = {
-            "store": self.context.memory,
-            "sessions": self.sessions,
-            "build_messages": self._build_compaction_messages,
-            "get_tool_definitions": self.tools.get_definitions,
-            "resolve_prompt_context": self._resolve_persisted_prompt_context,
-        }
-        if "archive_targets" in inspect.signature(Consolidator).parameters:
-            consolidator_kwargs["archive_targets"] = self._archive_targets_for_session
-        self.consolidator = Consolidator(**consolidator_kwargs)
+        assert self.context.memory is not None
+        self.consolidator = Consolidator(
+            store=self.context.memory,
+            sessions=self.sessions,
+            build_messages=self._build_compaction_messages,
+            get_tool_definitions=self.tools.get_definitions,
+            resolve_prompt_context=self._resolve_persisted_prompt_context,
+            archive_targets=self._archive_targets_for_session,
+        )
         self.subagents = SubagentManager(
             workspace=workspace,
             bus=bus,
@@ -719,6 +717,7 @@ class AgentLoop:
         external: bool,
     ) -> None:
         """Persist the non-transcript identity header without locking a draft."""
+        assert self.bot_runtime is not None
         locked = not external and bot_identity_is_locked(session.metadata, session.messages)
         self.bot_runtime.apply_session_identity(
             session.metadata,
@@ -1626,13 +1625,10 @@ class AgentLoop:
         transcript_kwargs: dict[str, Any] = {
             "channel": request_ctx.channel,
             "workspace": effective_scope.project_path,
+            "include_persona": include_persona,
             "include_memory": include_memory,
             "has_cron": has_cron,
         }
-        if "include_persona" in inspect.signature(
-            prompt_context.build_transcript
-        ).parameters:
-            transcript_kwargs["include_persona"] = include_persona
         transcript_builder = partial(
             prompt_context.build_transcript,
             **transcript_kwargs,
@@ -1678,9 +1674,14 @@ class AgentLoop:
                 turn_scope_stack.enter_context(exclude_file_paths(*bot.memory_exclusions))
             elif not include_memory and not is_dream_turn:
                 memory = self.context.memory
+                assert memory is not None
                 skills = self.context.skills
+                assert skills.builtin_skills is not None
+                memory_paths = (memory.user_file, memory.memory_dir)
+                if memory.soul_file is not None:
+                    memory_paths = (memory.soul_file, *memory_paths)
                 turn_scope_stack.enter_context(exclude_file_paths(
-                    memory.soul_file, memory.user_file, memory.memory_dir,
+                    *memory_paths,
                     skills.workspace_skills / "memory", skills.builtin_skills / "memory",
                 ))
             if bot is not None and bot.memory_write_exclusions and not is_dream_turn:
@@ -2518,6 +2519,7 @@ class AgentLoop:
                 session_key=ctx.session_key,
                 ephemeral=ctx.ephemeral,
             )
+            assert ctx.bot is not None
             external = self.bot_runtime.session_is_external(msg.channel)
             await self._persist_bot_header(
                 session=session,

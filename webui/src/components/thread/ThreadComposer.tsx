@@ -71,8 +71,9 @@ import {
 } from "@/components/ui/tooltip";
 import {
   WorkspaceAccessMenu,
-  WorkspaceProjectPicker,
 } from "@/components/thread/WorkspaceControls";
+import { BotSelector } from "@/components/bots/BotSelector";
+import type { BotSummary } from "@/lib/bots-types";
 import {
   ModelPresetBadge,
   type ModelPresetOption,
@@ -191,6 +192,13 @@ interface ThreadComposerProps {
   onLoadWorkspaceProjects?: () => Promise<WorkspacesPayload>;
   onBrowseWorkspaceDirectories?: (path: string, query: string, showHidden: boolean) => Promise<WorkspaceDirectoriesPayload>;
   onWorkspaceScopeChange?: (scope: WorkspaceScopePayload) => void;
+  bots?: readonly BotSummary[];
+  selectedBot?: BotSummary | null;
+  botSelectionLocked?: boolean;
+  botSelectionDisabled?: boolean;
+  botAvatarToken?: string;
+  onBotSelect?: (bot: BotSummary) => void;
+  onCreateBot?: () => void;
   pendingQueueKey?: string | null;
   draftKey?: string;
   draftStore?: ComposerDraftStore;
@@ -475,18 +483,15 @@ export function ThreadComposer({
   onInspectAttachment,
   goalState,
   workspaceScope = null,
-  workspaceControlsHidden = false,
-  workspacePickerLayoutAnchor,
-  workspaceDefaultScope = null,
-  workspaceControls = null,
   workspaceScopeDisabled = false,
-  workspaceProjectLocked = false,
-  workspaceError = null,
-  onLoadWorkspaceProjects,
-  onResolveWorkspaceProject,
-  onFavoriteWorkspaceProject,
-  onBrowseWorkspaceDirectories,
   onWorkspaceScopeChange,
+  bots = [],
+  selectedBot = null,
+  botSelectionLocked = false,
+  botSelectionDisabled = false,
+  botAvatarToken,
+  onBotSelect,
+  onCreateBot,
   pendingQueueKey = null,
   draftKey,
   draftStore,
@@ -689,17 +694,6 @@ export function ThreadComposer({
   const chipRefs = useRef(new Map<string, HTMLButtonElement>());
   const previousPendingQueueKeyRef = useRef(pendingQueueKey);
   const isHero = variant === "hero";
-  const projectPickerAvailable =
-    !workspaceProjectLocked
-    && !!workspaceDefaultScope
-    && !!onWorkspaceScopeChange
-    && !!onLoadWorkspaceProjects
-    && !!onBrowseWorkspaceDirectories
-    && !!onResolveWorkspaceProject
-    && !!onFavoriteWorkspaceProject
-    && workspaceControls?.can_change_project !== false;
-  const showProjectPicker = projectPickerAvailable && !workspaceControlsHidden;
-
   const resolvedPlaceholder = placeholder ?? t("thread.composer.placeholder");
   const showCompactPlaceholder = placeholder === undefined && compactPlaceholder;
   const displayedPlaceholder = showCompactPlaceholder ? t("thread.composer.placeholderCompact") : resolvedPlaceholder;
@@ -772,14 +766,14 @@ export function ThreadComposer({
   } = useClipboardAndDrop(addFiles);
 
   useEffect(() => {
-    if (compactWhenIdle || interactionDisabled || hasTouchPrimaryPointer || (workspaceError && showProjectPicker)) {
+    if (compactWhenIdle || interactionDisabled || hasTouchPrimaryPointer) {
       return;
     }
     const el = textareaRef.current;
     if (!el) return;
     const id = requestAnimationFrame(() => el.focus());
     return () => cancelAnimationFrame(id);
-  }, [compactWhenIdle, hasTouchPrimaryPointer, interactionDisabled, showProjectPicker, workspaceError]);
+  }, [compactWhenIdle, hasTouchPrimaryPointer, interactionDisabled]);
 
   useEffect(() => () => {
     if (blurFrame.current !== null) cancelAnimationFrame(blurFrame.current);
@@ -1840,7 +1834,7 @@ export function ThreadComposer({
   const compactIdle = compactWhenIdle && !compactControls && !isHero && !composerFocused
     && value.length === 0 && images.length === 0 && !inlineError && !(onTranscribeAudio && voiceSetupError)
     && !normalizedQuotedContext && !queuedPrompt
-    && !isDragging && !sessionDragPreview && !voiceRecorder.isRecording && !showProjectPicker;
+    && !isDragging && !sessionDragPreview && !voiceRecorder.isRecording;
   useLayoutEffect(() => {
     if (!compactWhenIdle || compactControls) return;
     const form = formRef.current;
@@ -1862,7 +1856,7 @@ export function ThreadComposer({
     observer?.observe(actions);
     return () => observer?.disconnect();
   }, [compactControls, compactWhenIdle, modelLabel, voiceRecorder.isRecording, workspaceScope]);
-  const accessControl = workspaceScope && !workspaceControlsHidden ? (
+  const accessControl = workspaceScope ? (
     <WorkspaceAccessMenu
       scope={workspaceScope}
       disabled={interactionDisabled || workspaceScopeDisabled}
@@ -1870,19 +1864,15 @@ export function ThreadComposer({
       hintBoundaryRef={formRef}
     />
   ) : null;
-  const workspaceControl = showProjectPicker ? (
-    <WorkspaceProjectPicker
-      layoutAnchor={workspacePickerLayoutAnchor}
-      disabled={interactionDisabled || workspaceScopeDisabled}
-      scope={workspaceScope}
-      defaultScope={workspaceDefaultScope}
-      controls={workspaceControls}
-      error={workspaceError}
-      onFavoriteProject={onFavoriteWorkspaceProject}
-      onResolveProject={onResolveWorkspaceProject}
-      onLoadProjects={onLoadWorkspaceProjects}
-      onBrowseDirectories={onBrowseWorkspaceDirectories}
-      onChange={onWorkspaceScopeChange}
+  const botControl = selectedBot && onBotSelect ? (
+    <BotSelector
+      bots={bots}
+      selectedBot={selectedBot}
+      locked={botSelectionLocked}
+      disabled={interactionDisabled || botSelectionDisabled}
+      token={botAvatarToken}
+      onSelect={onBotSelect}
+      onCreate={onCreateBot}
     />
   ) : null;
   const modelControl = modelLabel && !voiceRecorder.isRecording ? (
@@ -2166,7 +2156,7 @@ export function ThreadComposer({
             isHero
               ? cn(
                   "gap-x-1.5",
-                  showProjectPicker && compactControls ? "pb-1.5" : "pb-3.5",
+                  botControl && compactControls ? "pb-1.5" : "pb-3.5",
                 )
               : "gap-x-2 pb-2",
           )}
@@ -2306,15 +2296,15 @@ export function ThreadComposer({
           </div>
         </div>
       </div>
-      {workspaceControl || mobileWorkspaceControls && accessControl || usageInMeta && usageControl ? (
+      {botControl || mobileWorkspaceControls && accessControl || usageInMeta && usageControl ? (
         <div className={cn(
           "thread-composer-meta mx-auto mt-1 flex w-full min-w-0 items-center gap-x-2 pr-2 sm:pr-3",
           mobileWorkspaceControls ? "flex-nowrap gap-x-1 pr-0" : "flex-wrap gap-y-1",
           isHero ? "max-w-[58rem]" : "max-w-[49.5rem]",
           paletteBeside && "col-start-1 row-start-2",
         )}>
-          <div className={cn("thread-composer-workspace-group flex min-w-0 items-center gap-1", mobileWorkspaceControls ? "flex-1" : "flex-auto max-[359px]:flex-wrap")}>
-            {workspaceControl}
+          <div className={cn("thread-composer-bot-group flex min-w-0 items-center gap-1", mobileWorkspaceControls ? "flex-1" : "flex-auto max-[359px]:flex-wrap")}>
+            {botControl}
           </div>
           {usageInMeta && usageControl || mobileWorkspaceControls && accessControl ? (
             <div className={cn("ml-auto flex shrink-0 items-center gap-1", mobileWorkspaceControls && "h-11 max-w-[calc(100%-3rem)]")}>

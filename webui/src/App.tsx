@@ -98,6 +98,8 @@ import type {
   WorkspaceScopePayload,
   WorkspacesPayload,
 } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
+import type { BotSelection, BotSessionFields } from "@/lib/bot-session";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -521,6 +523,8 @@ function Shell({
   const [sidebarDragging, setSidebarDragging] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [botsManagerOpen, setBotsManagerOpen] = useState(false);
+  const [botsManagerCreateFromSelector, setBotsManagerCreateFromSelector] = useState(false);
+  const [createdBotForSelector, setCreatedBotForSelector] = useState<BotSummary | null>(null);
   useEffect(() => {
     // These portals sit outside the local host panel; don't leave them over a remote view.
     if (!localActive || managingConnections) {
@@ -1005,10 +1009,11 @@ function Shell({
     workspaceScope?: WorkspaceScopePayload | null,
     _initialMessage?: string,
     modelPreset?: string | null,
+    bot?: BotSelection,
   ) => {
     try {
       const scope = workspaceScope ?? activeWorkspaceScope;
-      const chatId = await createChat(scope, modelPreset);
+      const chatId = await createChat(scope, modelPreset, bot);
       const key = `websocket:${chatId}`;
       pendingCreatedSessionKeyRef.current = key;
       navigate({
@@ -1064,17 +1069,24 @@ function Shell({
       workspaceScope?: WorkspaceScopePayload | null,
       initialMessage?: string,
       modelPreset?: string | null,
+      bot?: BotSelection,
     ) => {
       try {
-        const chatId = await client.newTemporaryChat();
+        const chatId = await client.newTemporaryChat(5_000, bot);
         const session = createTemporaryChatSession(chatId);
         const restrictedScope = workspaceScope
-          ? normalizeWorkspaceScope(scopeWithAccessMode(workspaceScope, "restricted"))
+          ? normalizeWorkspaceScope(scopeWithAccessMode(
+              workspaceScope,
+              bot?.accessMode ?? "restricted",
+            ))
           : null;
-        const nextSession: ChatSummary = {
+        const nextSession: ChatSummary & BotSessionFields = {
           ...session,
           preview: initialMessage ?? "",
           modelPreset: modelPreset ?? null,
+          botId: bot?.botId ?? botsCatalog?.default_bot_id ?? "default",
+          botLocked: false,
+          projectLocked: false,
           ...(restrictedScope ? { workspaceScope: restrictedScope } : {}),
         };
         setTemporarySessions((current) => ({
@@ -1097,7 +1109,7 @@ function Shell({
         return null;
       }
     },
-    [client, navigate],
+    [botsCatalog?.default_bot_id, client, navigate],
   );
 
   const onForkChat = useCallback(async (
@@ -1414,12 +1426,32 @@ function Shell({
   const onOpenBots = useCallback(() => {
     setSessionSearchOpen(false);
     setMobileSidebarOpen(false);
+    setBotsManagerCreateFromSelector(false);
     setBotsManagerOpen(true);
   }, []);
 
   const onBotCatalogChanged = useCallback(() => {
     void refreshBots();
   }, [refreshBots]);
+
+  const onCreateBotFromComposer = useCallback(() => {
+    setBotsManagerCreateFromSelector(true);
+    setBotsManagerOpen(true);
+  }, []);
+
+  const onBotsManagerOpenChange = useCallback((open: boolean) => {
+    setBotsManagerOpen(open);
+    if (!open) setBotsManagerCreateFromSelector(false);
+  }, []);
+
+  const onBotCreated = useCallback(async (bot: BotSummary) => {
+    if (botsManagerCreateFromSelector) {
+      setCreatedBotForSelector(bot);
+      setBotsManagerCreateFromSelector(false);
+    }
+    await refreshBots();
+    setCreatedBotForSelector(null);
+  }, [botsManagerCreateFromSelector, refreshBots]);
 
   const onAddPane = useCallback(async () => {
     const tabKey = activeTabKey;
@@ -1436,7 +1468,14 @@ function Shell({
     setCreatingPane(true);
     try {
       const scope = activeWorkspaceScope;
-      const chatId = await createChat(scope);
+      const activeBotId = (activeSession as ChatSummary & BotSessionFields).botId
+        ?? botsCatalog?.default_bot_id
+        ?? "default";
+      const activeBot = botsCatalog?.bots.find((bot) => bot.id === activeBotId);
+      const chatId = await createChat(scope, null, {
+        botId: activeBotId,
+        ...(activeBot ? { accessMode: activeBot.access_mode } : {}),
+      });
       const paneKey = `websocket:${chatId}`;
       pendingCreatedSessionKeyRef.current = paneKey;
       updateWorkbenchState((current) => addWorkbenchPane(current, activeKey, paneKey));
@@ -1465,6 +1504,7 @@ function Shell({
     activeTabKey,
     activeTabState,
     activeWorkspaceScope,
+    botsCatalog,
     createChat,
     creatingPane,
     navigate,
@@ -2355,14 +2395,15 @@ function Shell({
           ) : null}
           <BotsManagerDialog
             open={botsManagerOpen}
-            onOpenChange={setBotsManagerOpen}
+            onOpenChange={onBotsManagerOpenChange}
             bots={botsCatalog?.bots ?? []}
             defaultAgentsMd={botsCatalog?.default_agents_md ?? ""}
             modelPresets={settingsSnapshot?.model_presets ?? []}
             transport={client}
             token={getToken()}
             onChanged={onBotCatalogChanged}
-            onCreated={onBotCatalogChanged}
+            onCreated={onBotCreated}
+            initialCreate={botsManagerCreateFromSelector}
           />
         <main ref={managementMain}
           data-theme-surface
@@ -2456,6 +2497,10 @@ function Shell({
                             onInspectImagePreset={onInspectImagePreset}
                             onOpenSandboxSettings={onOpenSandboxSettings}
                             skills={skills}
+                            bots={botsCatalog?.bots ?? []}
+                            defaultBotId={botsCatalog?.default_bot_id ?? "default"}
+                            createdBot={context.active ? createdBotForSelector : null}
+                            onCreateBot={context.active ? onCreateBotFromComposer : undefined}
                           />
                         );
                       }
@@ -2524,6 +2569,10 @@ function Shell({
                           onInspectImagePreset={onInspectImagePreset}
                           onOpenSandboxSettings={onOpenSandboxSettings}
                           skills={skills}
+                          bots={botsCatalog?.bots ?? []}
+                          defaultBotId={botsCatalog?.default_bot_id ?? "default"}
+                          createdBot={context.active ? createdBotForSelector : null}
+                          onCreateBot={context.active ? onCreateBotFromComposer : undefined}
                         />
                       );
                     }}

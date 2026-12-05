@@ -24,6 +24,7 @@ import { SessionInfoPopover } from "@/components/thread/SessionInfoPopover";
 import type { ComposerDraft, ComposerDraftStore } from "@/lib/composer-draft";
 import { ThreadComposer } from "@/components/thread/ThreadComposer";
 import { ThreadWelcomeMark } from "@/components/thread/ThreadWelcomeMark";
+import { BotWelcomeCard } from "@/components/bots/BotSelector";
 import {
   ComposerUsagePopover,
   type ComposerContextUsage,
@@ -54,8 +55,6 @@ import {
   fetchInstalledCliApps,
   fetchMcpPresets,
   fetchSettings,
-  fetchWorkspaces,
-  fetchWorkspaceDirectories,
   listSlashCommands,
 } from "@/lib/api";
 import {
@@ -82,8 +81,9 @@ import type {
   UIMessage,
   WorkspaceScopePayload,
   WorkspacesPayload,
-  ProjectDirectory,
 } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
+import type { BotAccessMode, BotSelection, BotSessionFields } from "@/lib/bot-session";
 import { projectThreadEvents } from "@/lib/thread-event-projection";
 import { projectWebuiThreadMessages } from "@/lib/thread-display-projection";
 import { ThreadMessageCache } from "@/lib/thread-message-cache";
@@ -218,6 +218,7 @@ interface ThreadShellProps {
     workspaceScope?: WorkspaceScopePayload | null,
     initialMessage?: string,
     modelPreset?: string | null,
+    bot?: BotSelection,
   ) => Promise<string | null>;
   pendingFirstMessage?: PendingFirstMessage & { id: string; chatId: string } | null;
   onPendingFirstMessageConsumed?: (id: string) => void;
@@ -248,6 +249,10 @@ interface ThreadShellProps {
   workspaceScopeDisabled?: boolean;
   workspaceError?: string | null;
   onWorkspaceScopeChange?: (scope: WorkspaceScopePayload) => void;
+  bots?: readonly BotSummary[];
+  defaultBotId?: string;
+  createdBot?: BotSummary | null;
+  onCreateBot?: () => void;
   settingsSnapshot?: SettingsPayload | null;
   settingsLoading?: boolean;
   onOpenModelSettings?: () => void;
@@ -384,11 +389,12 @@ export function ThreadShell({
   composerInputAriaLabel,
   emptyComposerVariant = "hero",
   workspaceScope = null,
-  workspaceDefaultScope = null,
-  workspaceControls = null,
   workspaceScopeDisabled = false,
-  workspaceError = null,
   onWorkspaceScopeChange,
+  bots = [],
+  defaultBotId = "default",
+  createdBot = null,
+  onCreateBot,
   settingsSnapshot = null,
   settingsLoading = false,
   onOpenModelSettings,
@@ -421,6 +427,32 @@ export function ThreadShell({
       ? current : { key: historyKey, turnIds, hasMessages: messages.length > 0 });
   }, [historyKey]);
   const previewSessionKey = session?.key ?? null;
+  const botSession = session as (ChatSummary & BotSessionFields) | null;
+  const sessionBotId = typeof botSession?.botId === "string" && botSession.botId.trim()
+    ? botSession.botId.trim()
+    : null;
+  const [botOverride, setBotOverride] = useState<{
+    botId: string;
+    accessMode?: BotAccessMode;
+  } | null>(null);
+  const selectedBotId = botOverride?.botId ?? sessionBotId ?? defaultBotId;
+  const selectedBot = bots.find((bot) => bot.id === selectedBotId)
+    ?? (createdBot?.id === selectedBotId ? createdBot : null);
+  const botLocked = botSession
+    ? (botSession.botLocked ?? botSession.projectLocked ?? true)
+    : false;
+  const selectedBotAccessMode = botOverride?.accessMode
+    ?? selectedBot?.access_mode
+    ?? "restricted";
+  useEffect(() => {
+    setBotOverride(null);
+  }, [session?.key]);
+  useEffect(() => {
+    if (!botLocked || !sessionBotId) return;
+    setBotOverride((current) => (
+      current && current.botId !== sessionBotId ? null : current
+    ));
+  }, [botLocked, sessionBotId]);
   const mentionSessions = useMemo(
     () => sessions.filter((candidate) => candidate.key !== historyKey).map((candidate) => {
       const renamedTitle = titleOverrides[candidate.key]?.trim();
@@ -431,6 +463,35 @@ export function ThreadShell({
   const { client, getToken, ingressLimits, modelName, token, webuiCapabilities } = useClient();
   const [online, setOnline] = useState(client.status === "open");
   useEffect(() => client.onStatus((status) => setOnline(status === "open")), [client]);
+  const selectBot = useCallback((bot: BotSummary) => {
+    const accessMode = bot.access_mode;
+    setBotOverride({ botId: bot.id, accessMode });
+    if (session && chatId && !botLocked) {
+      client.setBot(chatId, bot.id, accessMode);
+    }
+  }, [botLocked, chatId, client, session]);
+  useEffect(() => {
+    if (!createdBot) return;
+    if (!botLocked) selectBot(createdBot);
+  }, [botLocked, createdBot, selectBot]);
+  const botAccessScope = useMemo<WorkspaceScopePayload | null>(() => {
+    if (!selectedBot) return workspaceScope;
+    return {
+      ...(workspaceScope ?? { project_path: "" }),
+      access_mode: selectedBotAccessMode,
+      restrict_to_workspace: selectedBotAccessMode === "restricted",
+    };
+  }, [selectedBot, selectedBotAccessMode, workspaceScope]);
+  const changeWorkspaceAccess = useCallback((scope: WorkspaceScopePayload) => {
+    if (!selectedBot) {
+      onWorkspaceScopeChange?.(scope);
+      return;
+    }
+    setBotOverride({ botId: selectedBot.id, accessMode: scope.access_mode });
+    if (session && chatId) {
+      client.setBot(chatId, selectedBot.id, scope.access_mode);
+    }
+  }, [chatId, client, onWorkspaceScopeChange, selectedBot, session]);
   const cancelGoal = useCallback(async () => {
     if (!chatId || client.status !== "open") throw new Error(t("thread.composer.cancelGoalOffline"));
     await client.sendSystemCommand(chatId, "/cancel_goal").catch(() => {
@@ -441,23 +502,6 @@ export function ThreadShell({
       throw new Error(t("thread.composer.cancelGoalFailed"));
     }
   }, [chatId, client, t]);
-  const favoriteWorkspaceProject = useCallback(
-    async (path: string, pinned: boolean) => {
-      const response = await client.requestMutation<{ favorite_projects: ProjectDirectory[] }>("workspace.favorite", { path, pinned });
-      return response.favorite_projects;
-    },
-    [client],
-  );
-  const resolveWorkspaceProject = useCallback(
-    (path: string) => client.requestMutation<ProjectDirectory>("workspace.resolve_project", { path }),
-    [client],
-  );
-  const loadWorkspaceProjects = useCallback(() => fetchWorkspaces(getToken()), [getToken]);
-  const browseWorkspaceDirectories = useCallback(
-    (path: string, query: string, showHidden: boolean, allowPartial = false) =>
-      fetchWorkspaceDirectories(getToken(), path, query, showHidden, allowPartial),
-    [getToken],
-  );
   const [booting, setBooting] = useState(false);
   const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([]);
   const [mentionCatalogRequestCount, setMentionCatalogRequestCount] = useState(0);
@@ -537,7 +581,6 @@ export function ThreadShell({
   const { width: filePreviewWidth, panelRef: previewPanelRef, startResize: handleFilePreviewResizeStart, cancelResize: cancelPreviewResize } = useFilePreviewResize(
     shellRef, previewOpen, previewState.width, setFilePreviewWidth,
   );
-  const [conversationElement, setConversationElement] = useState<HTMLDivElement | null>(null);
   const [composerSurface, setComposerSurface] = useState<HTMLDivElement | null>(null);
   const alignSidebar = useCallback(() => {
     if (!sidebarOpen || !inlineComposer || !contextSidebarHost || !composerSurface) return;
@@ -784,9 +827,10 @@ export function ThreadShell({
 
   const showHeroComposer = displayMessages.length === 0 && !initialHistoryLoading;
   const composerVariant = showHeroComposer ? emptyComposerVariant : "thread";
-  // Only unpersisted drafts can choose a project; history pages do not own this state.
-  const projectLocked = !!session && session.projectLocked !== false;
   const sessionModelPreset = session?.modelPreset?.trim() || null;
+  const botModelPreset = selectedBot && !selectedBot.default_model_missing
+    ? selectedBot.default_model_preset?.trim() || null
+    : null;
   const [localModelPreset, setLocalModelPreset] = useState<string | null>(null);
   useEffect(() => {
     setLocalModelPreset(null);
@@ -801,6 +845,9 @@ export function ThreadShell({
       : null)
     || (sessionModelPreset && (!settings || configuredPresetNames.has(sessionModelPreset))
       ? sessionModelPreset
+      : null)
+    || (botModelPreset && (!settings || configuredPresetNames.has(botModelPreset))
+      ? botModelPreset
       : null)
     || settings?.agent.model_preset
     || "default"
@@ -883,14 +930,15 @@ export function ThreadShell({
   const withWorkspaceScope = useCallback(
     (options?: SendOptions): SendOptions | undefined => {
       const modelOptions = selectedModelOptions();
-      if (!workspaceScope && !modelOptions) return options;
+      const messageWorkspaceScope = selectedBot ? null : workspaceScope;
+      if (!messageWorkspaceScope && !modelOptions) return options;
       return {
         ...(options ?? {}),
-        ...(workspaceScope ? { workspaceScope } : {}),
+        ...(messageWorkspaceScope ? { workspaceScope: messageWorkspaceScope } : {}),
         ...(modelOptions ? { modelOptions } : {}),
       };
     },
-    [selectedModelOptions, workspaceScope],
+    [selectedBot, selectedModelOptions, workspaceScope],
   );
 
   const refreshModelSettings = useCallback(async () => {
@@ -1073,7 +1121,10 @@ export function ThreadShell({
         draftKey, draft: draftStore?.get(draftKey, persistDraft),
       };
       setPendingFirstTargetChatId(null);
-      const newId = await onCreateChat?.(workspaceScope, content, localModelPreset);
+      const botSelection = selectedBot
+        ? { botId: selectedBot.id, accessMode: selectedBotAccessMode }
+        : undefined;
+      const newId = await onCreateChat?.(workspaceScope, content, localModelPreset, botSelection);
       if (!newId) {
         pendingFirstRef.current = null;
         setPendingFirstTargetChatId(null);
@@ -1087,7 +1138,11 @@ export function ThreadShell({
       setPendingFirstTargetChatId(newId);
       return delivery;
     },
-    [booting, client, draftKey, draftStore, localModelPreset, moveModelOptionsToSession, onCreateChat, persistDraft, withWorkspaceScope, workspaceScope],
+    [
+      booting, client, draftKey, draftStore, localModelPreset, moveModelOptionsToSession,
+      onCreateChat, persistDraft, selectedBot, selectedBotAccessMode, withWorkspaceScope,
+      workspaceScope,
+    ],
   );
 
   const inspectAttachment = useCallback(async (path: string) => {
@@ -1338,19 +1393,16 @@ export function ThreadShell({
           onInspectAttachment={inspectAttachment}
           onTranscribeAudio={transcribeAudio}
           goalState={currentGoalState}
-          onFavoriteWorkspaceProject={favoriteWorkspaceProject}
-          onResolveWorkspaceProject={resolveWorkspaceProject}
-          onLoadWorkspaceProjects={loadWorkspaceProjects}
-          workspacePickerLayoutAnchor={conversationElement}
-          onBrowseWorkspaceDirectories={browseWorkspaceDirectories}
-          workspaceScope={workspaceScope}
-          workspaceControlsHidden={temporary}
-          workspaceDefaultScope={workspaceDefaultScope}
-          workspaceControls={workspaceControls}
+          bots={bots}
+          selectedBot={selectedBot}
+          botSelectionLocked={botLocked}
+          botSelectionDisabled={workspaceScopeDisabled}
+          botAvatarToken={token}
+          onBotSelect={selectBot}
+          onCreateBot={onCreateBot}
+          workspaceScope={botAccessScope}
           workspaceScopeDisabled={workspaceScopeDisabled}
-          workspaceProjectLocked={projectLocked}
-          workspaceError={workspaceError}
-          onWorkspaceScopeChange={onWorkspaceScopeChange}
+          onWorkspaceScopeChange={changeWorkspaceAccess}
           pendingQueueKey={temporary ? null : chatId}
           transcriptionProvider={settingsSnapshot?.transcription?.provider}
           ingressLimits={ingressLimits}
@@ -1395,19 +1447,16 @@ export function ThreadShell({
           onInspectAttachment={inspectAttachment}
           onTranscribeAudio={transcribeAudio}
           goalState={currentGoalState}
-          onFavoriteWorkspaceProject={favoriteWorkspaceProject}
-          onResolveWorkspaceProject={resolveWorkspaceProject}
-          onLoadWorkspaceProjects={loadWorkspaceProjects}
-          workspacePickerLayoutAnchor={conversationElement}
-          onBrowseWorkspaceDirectories={browseWorkspaceDirectories}
-          workspaceScope={workspaceScope}
-          workspaceControlsHidden={temporary}
-          workspaceDefaultScope={workspaceDefaultScope}
-          workspaceControls={workspaceControls}
+          bots={bots}
+          selectedBot={selectedBot}
+          botSelectionLocked={botLocked}
+          botSelectionDisabled={workspaceScopeDisabled}
+          botAvatarToken={token}
+          onBotSelect={selectBot}
+          onCreateBot={onCreateBot}
+          workspaceScope={botAccessScope}
           workspaceScopeDisabled={workspaceScopeDisabled}
-          workspaceProjectLocked={projectLocked}
-          workspaceError={workspaceError}
-          onWorkspaceScopeChange={onWorkspaceScopeChange}
+          onWorkspaceScopeChange={changeWorkspaceAccess}
           transcriptionProvider={settingsSnapshot?.transcription?.provider}
           ingressLimits={ingressLimits}
           quotedContext={quotedContext}
@@ -1422,7 +1471,16 @@ export function ThreadShell({
   ) : (
     <>
       <h1 className="sr-only">{session ? title : t(temporary || temporaryChatEnabled ? "temporaryChat.title" : "sidebar.newChat")}</h1>
-      <ThreadWelcomeMark />
+      {selectedBot || botSession?.botName ? (
+        <BotWelcomeCard
+          bot={selectedBot}
+          fallbackName={botSession?.botName}
+          modelLabel={modelBadgeLabel ?? activeModelPreset}
+          token={token}
+        />
+      ) : (
+        <ThreadWelcomeMark />
+      )}
     </>
   );
   const sessionInfoAction = historyKey ? (
@@ -1472,7 +1530,7 @@ export function ThreadShell({
       active={composerActive}
       enabled={!temporary && !!session?.key.startsWith("websocket:") && webuiCapabilities.includes("webui.subagents.v1")}>
     <section ref={setSidebarHost} style={{ "--sidebar-enter-width": `${sidebarEnterWidth}px`, "--sidebar-enter-mobile-width": sidebarEnterWidth ? "100%" : "0px" } as CSSProperties} data-preview-open={sidebarOpen || undefined} className="thread-preview-layout relative flex min-h-0 flex-1 overflow-hidden">
-      <div ref={setConversationElement} className={cn(
+      <div className={cn(
         "thread-conversation relative flex min-w-0 flex-1 flex-col overflow-hidden",
         headerPortalTarget === undefined && !hideHeader && "thread-workspace",
       )}>

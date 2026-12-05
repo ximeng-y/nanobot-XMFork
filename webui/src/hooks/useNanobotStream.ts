@@ -131,13 +131,18 @@ function createTranscript(messages: UIMessage[], saved: ThreadTranscriptSnapshot
 }
 
 export function useNanobotStream(
-  chatId: string | null,
+  requestedChatId: string | null,
   initialMessages: UIMessage[] = EMPTY_INITIAL_MESSAGES,
   hasPendingToolCalls = false,
   onTurnEnd?: () => void,
   onStreamDetach?: (messages: UIMessage[]) => void,
   completedTurnIds: readonly string[] = EMPTY_COMPLETED_TURN_IDS,
-  history?: { key: string | null; cache?: ThreadMessageCache; temporary?: boolean },
+  history?: {
+    key: string | null;
+    cache?: ThreadMessageCache;
+    temporary?: boolean;
+    readOnly?: boolean;
+  },
   historyActiveTurnId: string | null = null,
 ): {
   messages: UIMessage[];
@@ -188,6 +193,8 @@ export function useNanobotStream(
   dismissStreamError: () => void;
 } {
   const { client, getToken } = useClient();
+  const readOnly = history?.readOnly === true;
+  const chatId = readOnly ? null : requestedChatId;
   const historyKey = history?.key ?? null;
   const temporary = history?.temporary === true;
   const messageCache = history?.cache;
@@ -200,6 +207,12 @@ export function useNanobotStream(
   const refreshHistory = useCallback(() => setRefreshSeq((value) => value + 1), []);
   const refreshHistoryRef = useRef(refreshHistory);
   refreshHistoryRef.current = refreshHistory;
+  useEffect(() => {
+    if (!readOnly || !historyKey) return;
+    return client.onExternalSessionUpdate((sessionKey) => {
+      if (sessionKey === historyKey) refreshHistoryRef.current();
+    });
+  }, [client, historyKey, readOnly]);
   const [runState, setRunState] = useState(() => chatId ? client.getRunState(chatId) : null);
   const isStreaming = runState?.active ?? false;
   const runStartedAt = runState?.startedAt ?? null;

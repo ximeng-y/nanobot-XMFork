@@ -14,6 +14,23 @@ _ERROR_HINT = (
     "and decide whether and how to proceed.]"
 )
 
+# 这些入口只使用受控文件操作，或不提供宿主机任意文件/进程访问。
+# Shell（含 rg）、MCP、CLI 应用和未审计的扩展无法兑现记忆排除，普通 Bot 轮次不开放。
+_BOT_MEMORY_SAFE_MODULES = frozenset({
+    "nanobot.agent.tools.filesystem",
+    "nanobot.agent.tools.apply_patch",
+    "nanobot.agent.tools.search",
+    "nanobot.agent.tools.web",
+    "nanobot.agent.tools.message",
+    "nanobot.agent.tools.subagent",
+    "nanobot.agent.tools.sessions",
+    "nanobot.agent.tools.session_messages",
+    "nanobot.agent.tools.cron",
+    "nanobot.agent.tools.image_generation",
+    "nanobot.agent.tools.self",
+    "nanobot.goal.tools",
+})
+
 
 def with_tool_error_hint(payload: str) -> str:
     """Append tool error guidance exactly once."""
@@ -35,6 +52,7 @@ class ToolRegistry:
 
     def __init__(self):
         self._tools: dict[str, Tool] = {}
+        self._preferred_tools: dict[str, str] = {}
         self._cached_definitions: list[dict[str, Any]] | None = None
 
     def register(self, tool: Tool) -> None:
@@ -49,13 +67,39 @@ class ToolRegistry:
 
     def get(self, name: str) -> Tool | None:
         """Get a tool by name."""
-        return self._tools.get(name)
+        tool = self._tools.get(name)
+        preferred = self._tools.get(self._preferred_tools.get(name, ""))
+        if preferred is not None and self._available_in_turn(preferred):
+            return None
+        return tool if tool is not None and self._available_in_turn(tool) else None
+
+    def prefer_tool(self, name: str, *, over: set[str]) -> None:
+        """仅在首选工具本轮可用时隐藏替代工具，保留按权限选择的原生入口。"""
+        self._preferred_tools.update(dict.fromkeys(over, name))
+
+    @staticmethod
+    def _available_in_turn(tool: Tool) -> bool:
+        from nanobot.agent.bot_runtime import current_bot_binding
+        from nanobot.session.keys import is_dream_session
+
+        binding = current_bot_binding()
+        request = current_request_context()
+        if request is not None and is_dream_session(request.session_key or ""):
+            return True
+        if binding is None and (
+            request is None or (request.persist_session and request.bot_id is None)
+        ):
+            return True
+        return type(tool).__module__ in _BOT_MEMORY_SAFE_MODULES
 
     def get_runtime_context_providers(self) -> list[RuntimeContextProvider]:
         """Return tool-owned providers in stable tool-name order."""
         providers: list[RuntimeContextProvider] = []
         for name in sorted(self._tools):
-            provider = self._tools[name].runtime_context_provider()
+            tool = self.get(name)
+            if tool is None:
+                continue
+            provider = tool.runtime_context_provider()
             if provider is not None:
                 providers.append(provider)
         return providers
@@ -115,7 +159,11 @@ class ToolRegistry:
             mcp_tools.sort(key=self._schema_name)
             self._cached_definitions = builtins + mcp_tools
 
-        return self._cached_definitions
+        available = set(self.tool_names)
+        return [
+            schema for schema in self._cached_definitions
+            if self._schema_name(schema) in available
+        ]
 
     def prepare_call(
         self,
@@ -215,10 +263,10 @@ class ToolRegistry:
     @property
     def tool_names(self) -> list[str]:
         """Get list of registered tool names."""
-        return list(self._tools.keys())
+        return [name for name in self._tools if self.get(name) is not None]
 
     def __len__(self) -> int:
-        return len(self._tools)
+        return len(self.tool_names)
 
     def __contains__(self, name: str) -> bool:
         return self.has(name)

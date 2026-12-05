@@ -13,6 +13,7 @@ from loguru import logger
 from nanobot.agent.context import BotPromptMemory, ContextBuilder
 from nanobot.agent.dream import run_dream
 from nanobot.agent.memory import ArchiveOrigin, ArchiveTarget, MemoryStore
+from nanobot.agent.skill_metadata import BUILTIN_SKILLS_DIR
 from nanobot.bots import BotRegistry, migrate_workspace
 from nanobot.security.workspace_access import (
     WorkspaceScope,
@@ -379,6 +380,7 @@ class BotRuntimeResolver:
         return (
             self.workspace / "skills" / "memory",
             bot_dir / "skills" / "memory",
+            BUILTIN_SKILLS_DIR / "memory",
         )
 
     def _build_scope(
@@ -390,7 +392,6 @@ class BotRuntimeResolver:
         temporary: bool,
     ) -> tuple[
         WorkspaceScope,
-        tuple[Path, ...],
         tuple[Path, ...],
         tuple[Path, ...],
     ]:
@@ -410,6 +411,8 @@ class BotRuntimeResolver:
             excluded.extend(global_memory)
         if temporary or not profile.enable_local:
             excluded.extend(bot_memory)
+        # Full 也不能读取其他 Bot；临时轮次同时屏蔽它们的全部记忆。
+        excluded.extend(path for path in self.bot_dirs() if path != bot_dir)
         if temporary:
             read_only_roots = [self.workspace / "skills"]
             excluded.extend(memory_skills)
@@ -423,7 +426,11 @@ class BotRuntimeResolver:
             read_only_roots=tuple(read_only_roots),
             read_only_files=(),
         )
-        return scope, tuple(dict.fromkeys(excluded)), tuple(dict.fromkeys(memory_skills)), ()
+        return (
+            scope,
+            tuple(dict.fromkeys(excluded)),
+            global_memory,
+        )
 
     def _build_store(self, *, local: bool, bot_dir: Path) -> Any:
         if self._store_factory is not None:
@@ -567,21 +574,17 @@ class BotRuntimeResolver:
         session_key: str,
         metadata: Mapping[str, Any] | None = None,
     ) -> tuple[ArchiveTarget, ...]:
-        """Resolve the current Bot switches for a session archive callback.
-
-        Consolidation must follow the latest channel binding and session
-        identity, not a stale turn object.  A deleted Bot still compacts into
-        a session checkpoint, but contributes no memory-journal targets.
-        """
+        """按片段已持久化的 Bot 身份查询最新开关，不按当前渠道绑定改署来源。"""
         channel = channel_base_name(session_key)
         try:
-            profile = self.profile_for_session(
-                metadata or {},
-                channel=channel,
-                session_key=session_key,
+            profile = self._profile_or_raise(
+                bot_id_from_metadata(metadata) or self.default_bot_id
             )
         except BotRuntimeError:
             return ()
+        name = metadata.get(BOT_NAME_SNAPSHOT_METADATA_KEY) if metadata is not None else None
+        if isinstance(name, str) and name:
+            profile = replace(profile, name=name)
         binding = self._snapshot(
             profile,
             channel=channel,
@@ -688,7 +691,7 @@ class BotRuntimeResolver:
         include_persona: bool = True,
     ) -> BotTurnBinding:
         bot_dir = self._bot_dir(profile.bot_id)
-        scope, excluded, write_excluded, _ = self._build_scope(
+        scope, excluded, write_excluded = self._build_scope(
             profile,
             bot_dir=bot_dir,
             channel=channel,

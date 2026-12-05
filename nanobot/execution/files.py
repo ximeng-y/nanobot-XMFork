@@ -56,6 +56,11 @@ def _require_visible(path: Path, exclusions: tuple[Path, ...]) -> Path:
     return path
 
 
+def require_file_visibility(path: Path) -> None:
+    """对已通过路径授权的附件同样应用本轮的文件读取排除。"""
+    _require_visible(resolve_path(path), _FILE_EXCLUSIONS.get())
+
+
 class NotRegularFileError(OSError):
     """The opened resource is not a regular file."""
 

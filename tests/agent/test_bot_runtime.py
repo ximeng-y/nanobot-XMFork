@@ -411,7 +411,7 @@ def test_real_registry_and_scoped_memory_assembly(
     assert "Local writer facts." not in temporary_prompt
 
 
-def test_archive_targets_use_latest_binding_and_normalized_channel(tmp_path: Path) -> None:
+def test_archive_targets_use_persisted_identity_and_latest_switches(tmp_path: Path) -> None:
     resolver = _resolver(tmp_path)
     metadata = {"bot_id": "writer", BOT_LOCKED_METADATA_KEY: True}
     resolver.bind_channel("feishu", "reviewer")
@@ -421,9 +421,9 @@ def test_archive_targets_use_latest_binding_and_normalized_channel(tmp_path: Pat
         metadata,
     )
 
-    assert {target.origin.bot_id for target in targets} == {"reviewer"}
+    assert {target.origin.bot_id for target in targets} == {"writer"}
     assert {target.origin.channel for target in targets} == {"feishu"}
-    assert {target.store.layout for target in targets} == {"global", "bot"}
+    assert {target.store.layout for target in targets} == {"bot"}
 
 
 def test_archive_callback_skips_nonpersistent_turn(tmp_path: Path) -> None:

@@ -81,16 +81,18 @@ async def test_transient_session_keeps_history_without_persisting_or_durable_too
     calls = loop.provider.chat_stream_with_retry.await_args_list
     private_markers = (
         "private durable memory", "private agent profile", "private user profile",
-        "Memory skill discovery cue", "Memory skill body", "memory/wiki/index.md",
+        "Memory skill discovery cue", "Memory skill body",
+        str((tmp_path / "memory" / "wiki" / "index.md").resolve()),
     )
     for call in calls[:2]:
-        provider_context = str(call.kwargs["messages"])
+        provider_context = "\n".join(str(row["content"]) for row in call.kwargs["messages"])
         assert all(marker not in provider_context for marker in private_markers)
         assert "shared project guidance" in provider_context
     transient_messages = calls[0].kwargs["messages"]
     ordinary_messages = calls[2].kwargs["messages"]
+    ordinary_content = "\n".join(str(row["content"]) for row in ordinary_messages)
     assert "Project helper procedure" in str(transient_messages)
-    assert all(marker in str(ordinary_messages) for marker in private_markers)
+    assert all(marker in ordinary_content for marker in private_markers)
     assert "Scheduling is unavailable" in transient_messages[0]["content"]
     assert "cron/SKILL.md" not in transient_messages[0]["content"]
     assert "## Update a Task" not in transient_messages[-1]["content"]

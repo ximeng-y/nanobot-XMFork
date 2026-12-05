@@ -37,7 +37,12 @@ from nanobot.agent.pending_inputs import PendingInputs
 from nanobot.agent.runner import AgentCheckpoint, AgentRunner, AgentRunResult, AgentRunSpec
 from nanobot.agent.session_inbox import SessionExecutionClosedError, SessionInbox, SessionInboxes
 from nanobot.agent.subagent import SubagentManager
-from nanobot.agent.tools.context import RequestContext, bind_request_context, reset_request_context
+from nanobot.agent.tools.context import (
+    RequestContext,
+    bind_request_context,
+    request_context,
+    reset_request_context,
+)
 from nanobot.agent.tools.exec_session import ExecSessionManager
 from nanobot.agent.tools.file_state import FileStateStore, bind_file_states, reset_file_states
 from nanobot.agent.tools.message import capture_message_deliveries
@@ -95,6 +100,7 @@ from nanobot.session import turn_continuation
 from nanobot.session.automation_turns import automation_history_overrides
 from nanobot.session.bot_identity import (
     BOT_LOCKED_METADATA_KEY,
+    bot_id_from_metadata,
     bot_identity_is_locked,
     mark_trusted_bot_id,
     trusted_bot_id_from_metadata,
@@ -449,7 +455,9 @@ class AgentLoop:
             build_messages=self._build_compaction_messages,
             get_tool_definitions=self.tools.get_definitions,
             resolve_prompt_context=self._resolve_persisted_prompt_context,
-            archive_targets=self._archive_targets_for_session,
+            archive_targets=(
+                self._archive_targets_for_session if self.bot_runtime is not None else None
+            ),
         )
         self.subagents = SubagentManager(
             workspace=workspace,
@@ -517,7 +525,9 @@ class AgentLoop:
         session = self.sessions.state.peek_header(session_key)
         if session is None or not session.policy.persist:
             return ()
-        return self.bot_runtime.archive_targets_for_session(session_key, metadata)
+        return self.bot_runtime.archive_targets_for_session(
+            session_key, metadata if metadata is not None else session.metadata,
+        )
 
     def _resolve_persisted_prompt_context(
         self,
@@ -1215,12 +1225,13 @@ class AgentLoop:
         include_memory: bool,
         context: ContextBuilder | None = None,
     ) -> list[RuntimeContextBlock]:
-        providers = [
-            *tools.get_runtime_context_providers(),
-            *self._runtime_context_providers,
-        ]
-        blocks = runtime_context_blocks_from_metadata(request.metadata)
-        blocks.extend(await resolve_runtime_context(providers, request))
+        with request_context(request):
+            providers = [
+                *tools.get_runtime_context_providers(),
+                *self._runtime_context_providers,
+            ]
+            blocks = runtime_context_blocks_from_metadata(request.metadata)
+            blocks.extend(await resolve_runtime_context(providers, request))
         text = request.original_user_text or ""
         prompt_context = context or self.context
         skill_context = (
@@ -1467,7 +1478,7 @@ class AgentLoop:
                     if current_binding is None or current_binding.bot_id != request.bot_id:
                         return None
                     bot = current_binding
-                scope = request.workspace_scope
+                scope = bot.workspace_scope if bot is not None else None
             else:
                 scope = await self.runner.prepare_prompt(
                     self.workspace_scopes.for_turn,
@@ -1768,7 +1779,8 @@ class AgentLoop:
                     runtime=runtime,
                     session_key=consolidation_session_key,
                     tools=effective_tools.get_definitions(),
-                    persist=session is not None and not ephemeral,
+                    persist=session is not None and not ephemeral and not is_dream_turn,
+                    session_metadata=session.metadata if session is not None else None,
                     source_ids_resolver=(
                         session.conversation.source_ids_for_messages
                         if session is not None and session.conversation is not None
@@ -1780,7 +1792,8 @@ class AgentLoop:
                     runtime=runtime,
                     session_key=consolidation_session_key,
                     tools=effective_tools.get_definitions(),
-                    persist=session is not None and not ephemeral,
+                    persist=session is not None and not ephemeral and not is_dream_turn,
+                    session_metadata=session.metadata if session is not None else None,
                     source_ids_resolver=(
                         session.conversation.source_ids_for_messages
                         if session is not None and session.conversation is not None
@@ -2521,6 +2534,28 @@ class AgentLoop:
             )
             assert ctx.bot is not None
             external = self.bot_runtime.session_is_external(msg.channel)
+            previous_bot_id = bot_id_from_metadata(session.metadata)
+            if (
+                external
+                and previous_bot_id is not None
+                and previous_bot_id != ctx.bot.bot_id
+                and session.policy.persist
+                and not ctx.ephemeral
+            ):
+                # 改写头部前完成旧身份的归档边界；原聊天、会话 key 和记忆游标均保留。
+                # 使用原文检查点，不为渠道改绑额外调用模型。
+                archive_end = len(session.messages)
+                summary = await self.consolidator.archiver.archive_session(
+                    session,
+                    archive_end=archive_end,
+                    runtime=self.runtime_resolver.admit(),
+                    input_token_budget=0,
+                )
+                if summary:
+                    await self.sessions.state.commit_summary(
+                        session, summary, archive_end=archive_end,
+                    )
+                    ctx.session = session = await self.sessions.state.get(ctx.session_key)
             await self._persist_bot_header(
                 session=session,
                 binding=ctx.bot,

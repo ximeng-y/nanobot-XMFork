@@ -19,6 +19,7 @@ from nanobot.agent.tools.schema import (
 from nanobot.attachments.store import AttachmentCapacityError
 from nanobot.config.network import NetworkConfig
 from nanobot.config.paths import get_media_dir
+from nanobot.execution.files import require_file_visibility
 from nanobot.providers.image_generation import (
     ImageGenerationError,
     ImageGenerationProvider,
@@ -149,6 +150,7 @@ class ImageGenerationTool(Tool):
                 extra_allowed_roots=[get_media_dir()] if access.allowed_root is not None else None,
                 strict=True,
             )
+            require_file_visibility(resolved)
         except WorkspaceBoundaryError as exc:
             raise ImageGenerationError(
                 "reference_images must be inside the workspace or nanobot media directory"

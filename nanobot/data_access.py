@@ -30,7 +30,9 @@ _DATA_STORES = (
 )
 _WORKSPACE_STORES = (
     ".agents", ".nanobot", "memory", "skills", "sessions", "cron", "triggers",
-    "AGENTS.md", "TOOLS.md", "SOUL.md", "USER.md", "HEARTBEAT.md",
+    "AGENTS.md", "TOOLS.md", "SOUL.md", "USER.md", "HEARTBEAT.md", "prompts",
+    # 旧布局尚无注册表时也租用迁移目标，避免迁移后改变 handoff 的路径集合。
+    "default",
 )
 _MAX_RESERVATION_BYTES = 16 * 1024 * 1024
 
@@ -251,13 +253,13 @@ def profile_data_paths(
     CLI/config workspace paths may be relative; bind them to this runtime's cwd
     without following symlinks before passing the inventory to strict leases.
     """
-    return tuple(path.absolute() for path in (
+    return tuple(dict.fromkeys(path.absolute() for path in (
         config, home / "history" / "cli_history", home / "sessions",
         *(data_dir / name for name in _DATA_STORES),
         *(workspace / name for name in _WORKSPACE_STORES),
         *_registered_bot_dirs(workspace),
         *(Path(path) for path in bot_dirs),
-    ))
+    )))
 
 
 @contextmanager

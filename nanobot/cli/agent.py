@@ -87,16 +87,6 @@ def agent(
     if not isinstance(bot, str):
         bot = None
     runtime_config = _load_runtime_config(config, workspace)
-    from nanobot.agent.bot_runtime import migrate_bot_workspace
-
-    migrate_bot_workspace(
-        runtime_config.workspace_path,
-        default_access_mode=(
-            "restricted"
-            if runtime_config.tools.restrict_to_workspace
-            else "full"
-        ),
-    )
     theme = theme.strip().lower()
     if theme not in {"auto", "dark", "light"}:
         raise typer.BadParameter("must be auto, dark, or light", param_hint="--theme")
@@ -190,7 +180,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
         migrate_bot_workspace,
     )
 
-    session_id = session_id or "cli:direct"
     registry = migrate_bot_workspace(
         runtime_config.workspace_path,
         default_access_mode=(
@@ -218,6 +207,15 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
             raise typer.BadParameter(str(exc), param_hint="--bot") from exc
         selected_bot_id = profile.bot_id
         bot_runtime.default_bot_id = selected_bot_id
+
+    if session_id is None:
+        session_id = (
+            "cli:direct"
+            if selected_bot_id == "default"
+            else f"cli:{selected_bot_id}"
+        )
+    else:
+        session_id = session_id or "cli:direct"
 
     try:
         provider = make_provider(runtime_config)

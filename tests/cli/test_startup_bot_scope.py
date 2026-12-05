@@ -1,0 +1,256 @@
+"""启动迁移租约、更新交接和 CLI Bot 会话的离线回归。"""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from typer.testing import CliRunner
+
+from nanobot.agent.bot_runtime import BotLockedError, migrate_bot_workspace
+from nanobot.bots import BotRegistry
+from nanobot.cli import agent as cli_agent
+from nanobot.cli import gateway_runtime
+from nanobot.cli.commands import app
+from nanobot.config.schema import Config
+from nanobot.data_access import data_access, profile_data_access, profile_data_paths
+from nanobot.gateway.runtime import GatewayInstance
+from nanobot.installation_lock import InstallationBusyError
+from nanobot.providers.base import GenerationSettings, LLMProvider, LLMResponse
+from nanobot.session.manager import SessionManager
+from nanobot.update_profiles import _profile_id
+
+
+@pytest.fixture
+def startup_scope(tmp_path, monkeypatch):
+    private_home = tmp_path / "private-home"
+    private_home.mkdir()
+    monkeypatch.setenv("HOME", str(private_home))
+    monkeypatch.setenv("USERPROFILE", str(private_home))
+    home = private_home / ".nanobot"
+    config_path = home / "config.json"
+    monkeypatch.setattr("nanobot.config.home._home_path", home)
+    monkeypatch.setattr("nanobot.config.loader._current_config_path", config_path)
+    config = Config.model_validate({
+        "agents": {"defaults": {
+            "workspace": str(tmp_path / "workspace"),
+            "dream": {"enabled": False},
+        }},
+        "gateway": {"heartbeat": {"enabled": False}},
+    })
+    config.bind_source_path(config_path)
+    monkeypatch.setattr(cli_agent, "_load_runtime_config", lambda *_args: config)
+    config.workspace_path.mkdir()
+    (config.workspace_path / "SOUL.md").write_text("Legacy test persona.\n", encoding="utf-8")
+    provider = MagicMock(spec=LLMProvider)
+    provider.provider_name = "offline-test"
+    provider.generation = GenerationSettings()
+    provider.get_default_model.return_value = "offline-test"
+    provider.estimate_prompt_tokens = MagicMock(return_value=(100, "test"))
+    provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="offline reply"))
+    provider.aclose = AsyncMock()
+    monkeypatch.setattr("nanobot.providers.factory.make_provider", lambda *_args: provider)
+    monkeypatch.setattr(cli_agent, "consume_restart_notice_from_env", lambda: None)
+    return config, dict(home=home, data_dir=home, config=config_path,
+                        workspace=config.workspace_path), provider
+
+
+def _invoke_classic(*options):
+    return CliRunner().invoke(app, ["agent", "--classic", "-m", "hello", *options])
+
+
+@pytest.mark.parametrize("entrypoint", ["gateway", "classic"])
+@pytest.mark.parametrize("store", ["SOUL.md", ".agents", "default", "prompts"])
+def test_startup_migrates_only_after_inventory_lease(startup_scope, monkeypatch, entrypoint, store):
+    config, selectors, _provider = startup_scope
+    workspace = config.workspace_path
+    paths_before = profile_data_paths(**selectors)
+    migrate = MagicMock(wraps=migrate_bot_workspace)
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace", migrate)
+    initialized = []
+
+    def claimed(_config, **_kwargs):
+        assert not (workspace / "SOUL.md").exists()
+        assert (workspace / "default/AGENTS.md").is_file()
+        assert profile_data_paths(**selectors) == paths_before
+        with pytest.raises(InstallationBusyError):
+            with data_access([workspace / store], updating=True):
+                pytest.fail("初始化结束前释放了迁移租约")
+        initialized.append(True)
+
+    monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed)
+    with data_access([workspace / store], updating=True):
+        if entrypoint == "gateway":
+            with pytest.raises(InstallationBusyError):
+                gateway_runtime._run_gateway(config)
+        else:
+            result = _invoke_classic()
+            assert isinstance(result.exception, InstallationBusyError)
+    assert (workspace / "SOUL.md").read_text(encoding="utf-8") == "Legacy test persona.\n"
+    assert not (workspace / ".agents").exists()
+    assert not (workspace / "default").exists()
+    assert not initialized
+    migrate.assert_not_called()
+
+    if entrypoint == "gateway":
+        gateway_runtime._run_gateway(config)
+        assert initialized == [True]
+    else:
+        result = _invoke_classic()
+        assert result.exit_code == 0, result.output
+    migrate.assert_called_once()
+    assert (workspace / ".agents/migration-backup/persona/SOUL.md").read_text(
+        encoding="utf-8",
+    ) == "Legacy test persona.\n"
+    assert profile_data_paths(**selectors) == paths_before
+    with data_access(paths_before, updating=True):
+        pass
+
+
+def test_gateway_reuses_migrated_registry_before_store_construction(startup_scope, monkeypatch):
+    config, _selectors, _provider = startup_scope
+    migrate = MagicMock(wraps=migrate_bot_workspace)
+    monkeypatch.setattr("nanobot.agent.bot_runtime.migrate_bot_workspace", migrate)
+    monkeypatch.setattr(gateway_runtime, "_prepare_webui_bundle_for_gateway",
+                        lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(gateway_runtime, "warmup_token_encoding", lambda: None)
+    monkeypatch.setattr(gateway_runtime, "_webui_endpoint_reachable", lambda *_args: False)
+    sessions = MagicMock()
+    channels = MagicMock()
+    monkeypatch.setattr("nanobot.session.manager.SessionManager", sessions)
+    monkeypatch.setattr("nanobot.channels.manager.ChannelManager", channels)
+
+    def resolve(workspace, *, registry, **_kwargs):
+        assert workspace == config.workspace_path
+        assert registry.get("default") is not None
+        migrate.assert_called_once()
+        assert not (workspace / "SOUL.md").exists()
+        raise RuntimeError("stop before store construction")
+
+    monkeypatch.setattr("nanobot.agent.bot_runtime.make_bot_runtime_resolver", resolve)
+    with pytest.raises(RuntimeError, match="stop before store construction"):
+        gateway_runtime._run_gateway(config, health_server_enabled=False, webui_static_dist=False)
+    sessions.assert_not_called()
+    channels.assert_not_called()
+
+
+@pytest.mark.parametrize("legacy_delivery", [False, True])
+def test_gateway_handoff_keeps_pre_migration_grant_scope(startup_scope, monkeypatch, legacy_delivery):
+    config, selectors, _provider = startup_scope
+    paths = profile_data_paths(**selectors)
+    if legacy_delivery:
+        paths = tuple(path for path in paths if path != selectors["data_dir"] / "delivery")
+    job_id = str(uuid4())
+    instance = GatewayInstance.resolve(config_path=selectors["config"])
+    participant = _profile_id(str(instance.paths.state_path.resolve()))
+    with data_access(paths, updating=True, job_id=job_id) as owner:
+        owner.reserve()
+
+    with data_access(paths, job_id=job_id) as handoff:
+        grant = handoff.grant_profile_startup(participant, **selectors)
+        validated = []
+
+        def validate_profile(profile):
+            assert profile.id == participant
+            assert (config.workspace_path / "SOUL.md").exists()
+            validated.append("profile")
+
+        startup = SimpleNamespace(
+            grant=grant,
+            validate_installation=lambda: validated.append("installation"),
+            validate_profile=validate_profile,
+        )
+
+        def claimed(_config, **_kwargs):
+            assert validated == ["installation", "profile"]
+            assert not (config.workspace_path / "SOUL.md").exists()
+            # 迁移不改变启动者已经获准的 inventory。
+            current = profile_data_paths(**selectors)
+            if legacy_delivery:
+                current = tuple(path for path in current if path != selectors["data_dir"] / "delivery")
+            assert current == paths
+
+        monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway", claimed)
+        gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
+        with profile_data_access(**selectors, grant=grant):
+            assert BotRegistry(config.workspace_path).get("default") is not None
+        handoff.release_reservation()
+
+
+def test_gateway_rejects_incomplete_handoff_before_migration(startup_scope, monkeypatch):
+    config, selectors, _provider = startup_scope
+    paths = profile_data_paths(**selectors)
+    incomplete = tuple(path for path in paths if path != config.workspace_path / "default")
+    job_id = str(uuid4())
+    instance = GatewayInstance.resolve(config_path=selectors["config"])
+    participant = _profile_id(str(instance.paths.state_path.resolve()))
+    with data_access(paths, updating=True, job_id=job_id) as owner:
+        owner.reserve()
+    with data_access(paths, job_id=job_id) as handoff:
+        grant = handoff.grant_startup(participant, incomplete)
+        startup = SimpleNamespace(
+            grant=grant,
+            validate_installation=lambda: None,
+            validate_profile=lambda _profile: pytest.fail("不完整 grant 获准了"),
+        )
+        monkeypatch.setattr(gateway_runtime, "_run_claimed_gateway",
+                            lambda *_args, **_kwargs: pytest.fail("不完整 grant 启动了"))
+        with pytest.raises(InstallationBusyError):
+            gateway_runtime._run_gateway(config, gateway_instance=instance, update_startup=startup)
+        assert (config.workspace_path / "SOUL.md").read_text(
+            encoding="utf-8",
+        ) == "Legacy test persona.\n"
+        assert not (config.workspace_path / "default").exists()
+        handoff.release_reservation()
+
+
+def test_cli_implicit_sessions_do_not_collide_with_existing_default(startup_scope):
+    config, selectors, provider = startup_scope
+    first = _invoke_classic()
+    assert first.exit_code == 0, first.output
+    custom = BotRegistry(config.workspace_path).create("Other Bot")
+
+    for selector in (custom.id, custom.name):
+        result = _invoke_classic("--bot", selector)
+        assert result.exit_code == 0, result.output
+    default = _invoke_classic("--bot", "default")
+    assert default.exit_code == 0, default.output
+    assert provider.chat_stream_with_retry.await_count == 4
+    sessions = SessionManager(config.workspace_path, sessions_root=selectors["data_dir"] / "sessions")
+    default_session = sessions.get_or_create("cli:direct")
+    other_session = sessions.get_or_create(f"cli:{custom.id}")
+    assert default_session.metadata["bot_id"] == "default"
+    assert other_session.metadata["bot_id"] == custom.id
+    assert len(default_session.messages) == 4
+    assert len(other_session.messages) == 4
+
+
+@pytest.mark.parametrize("session", ["cli:chosen", "cli:direct", "chosen", ""])
+def test_cli_explicit_session_retains_name_and_bot_lock(startup_scope, session):
+    config, selectors, provider = startup_scope
+    first = _invoke_classic("--session", session)
+    assert first.exit_code == 0, first.output
+    custom = BotRegistry(config.workspace_path).create("Other Bot")
+    blocked = _invoke_classic("--session", session, "--bot", custom.id)
+    assert isinstance(blocked.exception, BotLockedError)
+    assert "session is locked to Bot 'default'" in str(blocked.exception)
+    assert provider.chat_stream_with_retry.await_count == 1
+    other = _invoke_classic("--session", "cli:other-chosen", "--bot", custom.id)
+    assert other.exit_code == 0, other.output
+    sessions = SessionManager(config.workspace_path, sessions_root=selectors["data_dir"] / "sessions")
+    key = session or "cli:direct"
+    assert sessions.get_or_create(key).metadata["bot_id"] == "default"
+    assert sessions.get_or_create("cli:other-chosen").metadata["bot_id"] == custom.id
+
+
+def test_native_tui_bootstrap_does_not_migrate_without_gateway_lease(startup_scope, monkeypatch):
+    config, _selectors, _provider = startup_scope
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    launch = MagicMock(return_value=0)
+    monkeypatch.setattr("nanobot.cli.tui_launcher.launch_tui", launch)
+    cli_agent.agent(message=None, session_id=None, bot=None, workspace=None, config=None,
+                    markdown=True, logs=False, classic=False, theme="auto")
+    launch.assert_called_once()
+    assert (config.workspace_path / "SOUL.md").read_text(encoding="utf-8") == "Legacy test persona.\n"
+    assert not (config.workspace_path / ".agents").exists()

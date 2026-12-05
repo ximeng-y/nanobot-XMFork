@@ -88,6 +88,8 @@ CORE_COMMAND_SPECS: tuple[BuiltinCommandSpec, ...] = (
         "Run Dream",
         "Manually trigger memory consolidation.",
         "sparkles",
+        "[bot|global|all]",
+        accepts_args=True,
     ),
     BuiltinCommandSpec(
         "/dream-log",
@@ -941,6 +943,7 @@ def register_core_commands(router: CommandRouter) -> None:
     router.exact("/trigger", cmd_trigger)
     router.prefix("/trigger ", cmd_trigger)
     router.exact("/dream", cmd_dream)
+    router.prefix("/dream ", cmd_dream)
     router.exact("/dream-log", cmd_dream_log)
     router.prefix("/dream-log ", cmd_dream_log)
     router.exact("/dream-restore", cmd_dream_restore)

@@ -54,6 +54,7 @@ from nanobot.webui.dev import WebUIDevError, WebUIDevServer
 from nanobot.webui.sidebar_state import ensure_webui_session_archives
 
 if TYPE_CHECKING:
+    from nanobot.bots import BotRegistry
     from nanobot.update_profiles import ProfileReceipt
     from nanobot.update_restart import GatewayStartup
 
@@ -483,14 +484,6 @@ def _run_gateway(
     from nanobot.update_profiles import record_gateway_profile
 
     port = port if port is not None else config.gateway.port
-    migrate_bot_workspace(
-        config.workspace_path,
-        default_access_mode=(
-            "restricted"
-            if config.tools.restrict_to_workspace
-            else "full"
-        ),
-    )
     instance = gateway_instance or GatewayInstance.resolve(config_path=get_config_path())
     gateway_runtime = GatewayRuntime(paths=instance.paths)
     with installation_access(allow_incomplete=update_startup is not None):
@@ -505,8 +498,17 @@ def _run_gateway(
         ):
             if update_startup is not None:
                 update_startup.validate_profile(profile)
+            bot_registry = migrate_bot_workspace(
+                config.workspace_path,
+                default_access_mode=(
+                    "restricted"
+                    if config.tools.restrict_to_workspace
+                    else "full"
+                ),
+            )
             _run_claimed_gateway(
                 config, port=port, gateway_instance=instance, gateway_runtime=gateway_runtime,
+                bot_registry=bot_registry,
                 health_identity=profile.health_identity, update_startup=update_startup,
                 update_profile=profile,
                 open_browser_url=open_browser_url, open_browser_ready_url=open_browser_ready_url,
@@ -523,6 +525,7 @@ def _run_claimed_gateway(
     config: Config,
     *,
     port: int,
+    bot_registry: "BotRegistry",
     gateway_instance: GatewayInstance,
     gateway_runtime: GatewayRuntime,
     health_identity: GatewayHealthIdentity,
@@ -594,17 +597,7 @@ def _run_claimed_gateway(
         mode=webui_bundle_mode,
         webui_static_dist=webui_static_dist,
     )
-    from nanobot.agent.bot_runtime import (
-        make_bot_runtime_resolver,
-        migrate_bot_workspace,
-    )
-
-    bot_registry = migrate_bot_workspace(
-        config.workspace_path,
-        default_access_mode=(
-            "restricted" if config.tools.restrict_to_workspace else "full"
-        ),
-    )
+    from nanobot.agent.bot_runtime import make_bot_runtime_resolver
     bot_runtime = make_bot_runtime_resolver(
         config.workspace_path,
         registry=bot_registry,

@@ -79,7 +79,12 @@ test("keeps the welcome marks proportional and inside split panes as the window 
     await page.setViewportSize({ width, height: 936 });
     for (const pane of await panes.all()) {
       const region = await box(pane.getByTestId("thread-empty-region"));
-      const mark = await box(pane.getByTestId("thread-welcome-mark"));
+      const welcomeMark = pane.getByTestId("thread-welcome-mark");
+      const mark = await box(welcomeMark);
+      await expect(welcomeMark.locator(".thread-welcome-mark__focus")).toHaveCSS("mask-image", /nanobot_mark_outline\.svg/);
+      await expect(welcomeMark.locator(".thread-welcome-mark__fill")).toHaveCSS("background-image", /nanobot_mark\.svg/);
+      await expect(welcomeMark.locator(".thread-welcome-mark__fill")).toHaveCSS("filter", "grayscale(1)");
+      await expect(welcomeMark).toHaveCSS("pointer-events", "none");
       expect(mark.x).toBeGreaterThanOrEqual(region.x - 0.1);
       expect(mark.x + mark.width).toBeLessThanOrEqual(region.x + region.width + 0.1);
       expect(mark.width / mark.height).toBeCloseTo(783 / 742, 2);

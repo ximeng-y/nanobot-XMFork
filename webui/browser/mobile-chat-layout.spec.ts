@@ -35,7 +35,7 @@ for (const { width, dark } of [{ width: 360, dark: false }, { width: 314, dark: 
         expect(box.width).toBeGreaterThanOrEqual(44);
       }
       expect(botBox.width).toBeGreaterThanOrEqual(44);
-      expect(botBox.height).toBeGreaterThanOrEqual(32);
+      expect(botBox.height).toBeGreaterThanOrEqual(44);
       expect(botBox.x + botBox.width).toBeLessThanOrEqual(usageBox.x);
       expect(usageBox.x + usageBox.width).toBeLessThanOrEqual(accessBox.x);
       expect(botBox.y + botBox.height / 2).toBeCloseTo(accessBox.y + accessBox.height / 2, 1);

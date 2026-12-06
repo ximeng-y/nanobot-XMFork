@@ -84,7 +84,7 @@ def _message(content: str = "Please review") -> InboundMessage:
 
 
 @pytest.mark.parametrize("operation", ["retry", "edit"])
-async def test_branch_replay_uses_prefix_once_and_original_generation(
+async def test_branch_replay_uses_prefix_once_and_current_generation(
     loop: AgentLoop, tmp_path: Path, operation: str,
 ) -> None:
     quote = RuntimeContextBlock(source="quote", content="unique quoted context")
@@ -139,7 +139,7 @@ async def test_branch_replay_uses_prefix_once_and_original_generation(
     ))
     assert response is not None and response.content == "Reviewed"
     kwargs = loop.provider.chat_stream_with_retry.await_args.kwargs
-    assert kwargs["max_tokens"] == 123
+    assert kwargs["max_tokens"] == 999
     history = [
         row for row in kwargs["messages"] if row.get("role") in {"user", "assistant"}
     ]

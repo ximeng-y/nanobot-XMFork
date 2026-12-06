@@ -870,59 +870,6 @@ class AgentLoop:
         )
         return self.runtime_resolver.apply_model_options(runtime, options)
 
-    async def runtime_for_descriptor(
-        self,
-        session: Session,
-        descriptor: Mapping[str, Any],
-    ) -> LLMRuntime:
-        """Restore a saved non-secret request selection without changing defaults."""
-        preset = descriptor.get("preset")
-        runtime = (
-            self.runtime_resolver.resolve_preset(preset)
-            if isinstance(preset, str) and preset
-            else self.llm_runtime()
-        )
-        model = descriptor.get("model")
-        if isinstance(model, str) and model and model != runtime.model:
-            runtime = dataclasses.replace(runtime, model=model)
-        provider = descriptor.get("provider")
-        if (
-            isinstance(provider, str)
-            and provider
-            and provider != getattr(runtime.provider, "provider_name", None)
-        ):
-            raise ValueError(
-                "the configured model connection no longer matches this message"
-            )
-        options = descriptor.get("model_options")
-        if isinstance(options, Mapping):
-            runtime = self.runtime_resolver.apply_model_options(
-                runtime,
-                ModelOptions.parse(cast(Mapping[str, Any], options)),
-            )
-        generation = descriptor.get("generation")
-        if isinstance(generation, Mapping):
-            generation = cast(Mapping[str, Any], generation)
-            temperature = generation.get("temperature")
-            max_tokens = generation.get("max_tokens")
-            reasoning_effort = generation.get("reasoning_effort")
-            runtime = runtime.with_generation_overrides(
-                temperature=float(temperature) if isinstance(temperature, (int, float)) else None,
-                max_tokens=int(max_tokens) if isinstance(max_tokens, int) else None,
-                reasoning_effort=(
-                    str(reasoning_effort)
-                    if isinstance(reasoning_effort, str)
-                    else None
-                ),
-            )
-        context_window = descriptor.get("context_window")
-        if isinstance(context_window, int) and context_window > 0:
-            runtime = dataclasses.replace(
-                runtime,
-                context_window_tokens=context_window,
-            )
-        return runtime
-
     async def set_session_model_preset(
         self,
         session_key: str,
@@ -2712,10 +2659,8 @@ class AgentLoop:
                     f"saved request belongs to Bot {descriptor_bot_id!r}, "
                     f"not {ctx.bot.bot_id!r}"
                 )
-            runtime = await self.runtime_for_descriptor(
-                session, descriptor_data,
-            )
-        elif runtime is None:
+        # 分支操作只重放原输入及其上下文，模型设置始终按当前会话解析。
+        if runtime is None:
             runtime = await self.runtime_for_session(
                 session,
                 input_metadata=ctx.msg.metadata if ctx.kind is TurnKind.USER else None,
@@ -2814,10 +2759,19 @@ class AgentLoop:
                     else None
                 ),
             }
+            # 模型字段以本轮实际 runtime 为准，旧快照只回放非模型上下文。
+            runtime_owned_keys = {
+                "provider", "model", "preset", "model_options",
+                "generation", "context_window",
+            }
             if isinstance(request_descriptor, Mapping):
                 descriptor = {
                     **descriptor,
-                    **dict(cast(Mapping[str, Any], request_descriptor)),
+                    **{
+                        key: value
+                        for key, value in cast(Mapping[str, Any], request_descriptor).items()
+                        if key not in runtime_owned_keys
+                    },
                 }
             session.pending_request_descriptor = sanitize_request_descriptor(descriptor)
         if ctx.kind is TurnKind.USER:

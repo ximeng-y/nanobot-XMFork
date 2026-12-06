@@ -1417,15 +1417,9 @@ class WebUICommandRouter:
         counts_as_chat = prepared_dispatch is not None or (
             not is_user_shell and builtin_command_starts_agent_turn(content)
         )
-        option_envelope = envelope
-        if prepared_dispatch is not None and "model_options" in request_descriptor:
-            option_envelope = {
-                **envelope,
-                "model_options": request_descriptor["model_options"],
-            }
         try:
             options = self._model_options_for_message(
-                option_envelope,
+                envelope,
                 content,
                 trusted_webui=trusted_webui,
                 is_user_shell=is_user_shell,

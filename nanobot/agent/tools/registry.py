@@ -58,6 +58,8 @@ class ToolRegistry:
     def register(self, tool: Tool) -> None:
         """Register a tool."""
         self._tools[tool.name] = tool
+        # 同名新实例不再继承旧工具被其他工具遮蔽的关系。
+        self._preferred_tools.pop(tool.name, None)
         self._cached_definitions = None
 
     def unregister(self, name: str) -> None:

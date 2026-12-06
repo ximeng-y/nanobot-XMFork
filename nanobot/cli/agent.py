@@ -180,6 +180,12 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
         migrate_bot_workspace,
     )
 
+    try:
+        provider = make_provider(runtime_config)
+    except ValueError as exc:
+        _print_agent_start_error(exc)
+        raise typer.Exit(1) from exc
+
     registry = migrate_bot_workspace(
         runtime_config.workspace_path,
         default_access_mode=(
@@ -216,12 +222,6 @@ def _run_classic(runtime_config: Config, *, message: str | None, session_id: str
         )
     else:
         session_id = session_id or "cli:direct"
-
-    try:
-        provider = make_provider(runtime_config)
-    except ValueError as exc:
-        _print_agent_start_error(exc)
-        raise typer.Exit(1) from exc
 
     bus = MessageBus()
 

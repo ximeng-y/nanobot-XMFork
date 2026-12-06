@@ -94,6 +94,15 @@ async function selectTopic(name: string) {
   fireEvent.click(within(sidebar).getByRole("button", { name }));
 }
 
+function newTopicAction(): HTMLElement {
+  const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+  const action = within(sidebar)
+    .getAllByRole("button", { name: "New topic" })
+    .find((button) => !button.closest("[data-sidebar-bot-group-header], [data-sidebar-tab-group]"));
+  if (!action) throw new Error("Sidebar new-topic action is unavailable");
+  return action;
+}
+
 describe("temporary chat navigation", () => {
   beforeAll(async () => {
     await Promise.all([
@@ -541,7 +550,7 @@ describe("temporary chat navigation", () => {
     act(() => TestSocket.current.open());
     const firstChatId = await startTemporaryChat("Count from one to three");
     const firstTurnId = TestSocket.current.sent.find((frame) => frame.type === "message")?.turn_id;
-    await selectTopic("New topic");
+    fireEvent.click(newTopicAction());
     const secondChatId = await startTemporaryChat("List three colors");
     act(() => {
       TestSocket.current.receive({ event: "delta", chat_id: firstChatId, turn_id: firstTurnId, text: "one two three" });

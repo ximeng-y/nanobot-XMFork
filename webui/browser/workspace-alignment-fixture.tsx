@@ -1,28 +1,40 @@
 import { useState } from "react";
 import { ThreadComposer } from "@/components/thread/ThreadComposer";
 import { ComposerUsagePopover } from "@/components/thread/ComposerUsagePopover";
-import type { WorkspaceScopePayload, WorkspacesPayload } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
+import type { WorkspaceScopePayload } from "@/lib/types";
 import { ingressLimitsFixture } from "./ingress-limits-fixture";
 
 const initialScope: WorkspaceScopePayload = { project_path: "/workspace", access_mode: "full" };
-const catalog: WorkspacesPayload = {
-  schema_version: 1, default_access_mode: "full", default_scope: initialScope,
-  recent_projects: [], controls: { can_change_project: true },
+const defaultBot: BotSummary = {
+  id: "default",
+  name: "Default Bot",
+  kind: "default",
+  channel_origin: null,
+  avatar: { type: "svg", file: "", seed: "workspace-alignment", version: "v1" },
+  default_model_preset: "default",
+  default_model_missing: false,
+  access_mode: "full",
+  memory: { use_global: true, contribute_global: false, enable_local: false },
+  persona_summary: "",
+  bound_channels: [],
+  has_local_memory: false,
+  created_at: "2026-12-05T00:00:00Z",
+  updated_at: "2026-12-05T00:00:00Z",
+  deleted_at: null,
 };
 
 export function WorkspaceAlignmentFixture({ parameters }: { parameters: URLSearchParams }) {
   const [scope, setScope] = useState(initialScope);
+  const [bot, setBot] = useState(defaultBot);
   return <main className="mx-auto w-full max-w-5xl px-4 pt-24" style={{ maxWidth: parameters.has("containerWidth") ? Number(parameters.get("containerWidth")) : undefined }}>
     <ComposerUsagePopover context={parameters.has("usage") ? { contextTokens: 500, contextWindowTokens: 1000 } : null} rounds={[]}>
       {(renderContextUsage) => <ThreadComposer variant={parameters.get("composerVariant") === "thread" ? "thread" : "hero"}
-        onSend={() => {}} workspaceScope={scope} workspaceDefaultScope={initialScope}
+        onSend={() => {}} workspaceScope={scope}
         renderContextUsage={renderContextUsage}
         ingressLimits={ingressLimitsFixture}
-        workspaceControls={catalog.controls} onWorkspaceScopeChange={setScope}
-        onLoadWorkspaceProjects={async () => catalog}
-        onResolveWorkspaceProject={async path => ({ path, name: "workspace" })}
-        onFavoriteWorkspaceProject={async () => []}
-        onBrowseWorkspaceDirectories={async path => ({ path, parent: null, entries: [], truncated: false, host: "fixture", platform: "Linux" })} />}
+        onWorkspaceScopeChange={setScope}
+        bots={[defaultBot]} selectedBot={bot} onBotSelect={setBot} />}
     </ComposerUsagePopover>
   </main>;
 }

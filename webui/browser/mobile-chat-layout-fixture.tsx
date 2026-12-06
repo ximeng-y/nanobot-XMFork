@@ -5,7 +5,8 @@ import { ComposerUsagePopover } from "@/components/thread/ComposerUsagePopover";
 import { ThreadHeader } from "@/components/thread/ThreadHeader";
 import { ThreadViewport } from "@/components/thread/ThreadViewport";
 import { Button } from "@/components/ui/button";
-import type { UIMessage, WorkspaceScopePayload, WorkspacesPayload } from "@/lib/types";
+import type { BotSummary } from "@/lib/bots-types";
+import type { UIMessage, WorkspaceScopePayload } from "@/lib/types";
 
 const messages: UIMessage[] = [
   { id: "layout-question-1", role: "user", content: "手机上的聊天布局，能不能再紧凑自然一些？", createdAt: 1_700_000_000_000 },
@@ -14,19 +15,30 @@ const messages: UIMessage[] = [
   { id: "layout-answer-2", role: "assistant", content: "这版保留熟悉的输入方式，只调整空间和边缘。\n\n**辅助信息合成一行**\n\n工作区在左，上下文用量与权限在右。手机上用圆环和百分比表示 Context，详细用量仍可点开查看。\n\n**把空间还给消息**\n\n输入框下方不再堆两层状态，底部只保留舒适的安全间距，按钮仍然容易点击。\n\n**顶部自然收边**\n\n靠近顶栏的内容轻轻淡出，不再突然截成半行；正文仍然可以自由滚动。", createdAt: 1_700_000_003_000 },
 ];
 const initialScope: WorkspaceScopePayload = { project_path: "/projects/nanobot", project_name: "nanobot", access_mode: "full" };
-const catalog: WorkspacesPayload = {
-  schema_version: 1,
-  default_access_mode: "full",
-  default_scope: initialScope,
-  recent_projects: [{ path: "/projects/nanobot", name: "nanobot" }],
-  controls: { can_change_project: true },
+const defaultBot: BotSummary = {
+  id: "default",
+  name: "Default Bot",
+  kind: "default",
+  channel_origin: null,
+  avatar: { type: "svg", file: "", seed: "mobile-chat-layout", version: "v1" },
+  default_model_preset: "default",
+  default_model_missing: false,
+  access_mode: "full",
+  memory: { use_global: true, contribute_global: false, enable_local: false },
+  persona_summary: "",
+  bound_channels: [],
+  has_local_memory: false,
+  created_at: "2026-12-05T00:00:00Z",
+  updated_at: "2026-12-05T00:00:00Z",
+  deleted_at: null,
 };
 
 export function MobileChatLayoutFixture({ parameters }: { parameters: URLSearchParams }) {
   const [dark, setDark] = useState(parameters.has("dark"));
-  const [scope, setScope] = useState<WorkspaceScopePayload>(() => parameters.has("long-project")
-    ? { ...initialScope, project_name: "nanobot-mobile-layout-preview" }
-    : initialScope);
+  const [scope, setScope] = useState<WorkspaceScopePayload>(initialScope);
+  const [bot, setBot] = useState<BotSummary>(() => parameters.has("long-project")
+    ? { ...defaultBot, name: "nanobot-mobile-layout-preview" }
+    : defaultBot);
   useEffect(() => { document.documentElement.classList.toggle("dark", dark); }, [dark]);
   return (
     <main className="thread-workspace relative flex min-w-0 flex-col overflow-hidden bg-background" style={{ height: "100dvh" }}>
@@ -41,12 +53,9 @@ export function MobileChatLayoutFixture({ parameters }: { parameters: URLSearchP
           composer={<ThreadComposer variant="thread" onSend={() => {}}
             modelLabel="6.1-max" modelProvider="openai-codex" onTranscribeAudio={async () => ""}
             renderContextUsage={renderContextUsage}
-            workspaceScope={scope} workspaceDefaultScope={initialScope} workspaceControls={catalog.controls}
-            workspaceProjectLocked={!parameters.has("project")}
-            onWorkspaceScopeChange={setScope} onLoadWorkspaceProjects={async () => catalog}
-            onResolveWorkspaceProject={async path => ({ path, name: "nanobot" })}
-            onFavoriteWorkspaceProject={async () => []}
-            onBrowseWorkspaceDirectories={async path => ({ path, parent: null, entries: [], truncated: false, host: "preview", platform: "Linux" })}
+            workspaceScope={scope}
+            onWorkspaceScopeChange={setScope}
+            bots={[bot]} selectedBot={bot} onBotSelect={setBot}
           />}
         />}
       </ComposerUsagePopover>

@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.runner_helpers import make_run_spec
 from nanobot.agent.progress_hook import AgentProgressHook
 from nanobot.agent.runner import AgentRunner
 from nanobot.agent.tools.base import ToolResult
@@ -12,6 +11,7 @@ from nanobot.agent.tools.registry import with_tool_error_hint
 from nanobot.config.schema import AgentDefaults
 from nanobot.providers.base import LLMResponse, ToolCallRequest
 from nanobot.utils.progress_events import output_events
+from tests.agent.runner_helpers import make_run_spec
 
 _DEFAULTS = AgentDefaults()
 

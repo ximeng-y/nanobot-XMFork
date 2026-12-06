@@ -16,10 +16,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent.session_helpers import mock_session_manager, run_session
 from nanobot.agent.loop import AgentLoop
 from nanobot.bus.queue import MessageBus
 from nanobot.session.recovery import RUNTIME_CHECKPOINT_KEY
+from tests.agent.session_helpers import mock_session_manager, run_session
 
 
 def _make_provider():

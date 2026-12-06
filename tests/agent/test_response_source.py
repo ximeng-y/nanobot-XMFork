@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.runner_helpers import failed_test_consolidator
 from nanobot.agent.progress_hook import AgentProgressHook
 from nanobot.agent.runner import AgentRunner, AgentRunSpec
 from nanobot.agent.tools.registry import ToolRegistry
@@ -22,6 +21,7 @@ from nanobot.providers.factory import make_provider, provider_signature
 from nanobot.providers.fallback_provider import FallbackProvider
 from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.webui.transcript import WebUITranscriptRecorder
+from tests.agent.runner_helpers import failed_test_consolidator
 
 
 class AnswerProvider(LLMProvider):

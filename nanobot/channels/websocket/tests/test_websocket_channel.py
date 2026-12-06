@@ -3661,11 +3661,11 @@ async def test_context_compaction_is_structured_persisted_and_summary_free(histo
 async def test_deferred_dream_reply_is_delivered_and_replayed_after_command_turn_end(history, monkeypatch) -> None:
     finish_dream = asyncio.Event()
 
-    async def run_dream(*_args, **_kwargs):
+    async def run_dream_for_store(*_args, **_kwargs):
         await finish_dream.wait()
         return DreamResult(had_input=True, changed=True)
 
-    monkeypatch.setattr("nanobot.agent.dream.run_dream", run_dream)
+    monkeypatch.setattr("nanobot.agent.bot_runtime.run_dream_for_store", run_dream_for_store)
     bus = MessageBus()
     channel = _ch(bus, session_manager=history.sessions)
     chat_id = "chat-dream"
@@ -3673,8 +3673,10 @@ async def test_deferred_dream_reply_is_delivered_and_replayed_after_command_turn
     channel._attach(mock_ws, chat_id)
     metadata = await history.metadata(chat_id, {WEBUI_TURN_METADATA_KEY: "dream-turn"})
     msg = InboundMessage("websocket", "user", chat_id, "/dream", metadata=metadata)
+    dream_store = object()
     context = CommandContext(msg=msg, session=None, key=msg.session_key, raw=msg.content,
-                             loop=cast(Any, SimpleNamespace(bus=bus)))
+                             loop=cast(Any, SimpleNamespace(bus=bus,
+                                                           context=SimpleNamespace(memory=dream_store))))
 
     acknowledgement = await cmd_dream(context)
     try:

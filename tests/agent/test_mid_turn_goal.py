@@ -3,7 +3,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.session_helpers import stop_loop
 from nanobot.agent.goal_permission import goal_mutation_allowed, goal_mutation_permission
 from nanobot.agent.loop import AgentLoop as CoreAgentLoop
 from nanobot.bus.events import InboundMessage
@@ -22,6 +21,7 @@ from nanobot.session.goal_state import GOAL_STATE_KEY
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.manager import SessionManager
 from nanobot.session.webui_turns import WebuiTurnCoordinator
+from tests.agent.session_helpers import stop_loop
 
 
 def _assembled_loop(*args, **kwargs):
@@ -123,7 +123,7 @@ async def test_scheduled_goal_command_cannot_generate_internal_input(tmp_path):
 
 @pytest.mark.parametrize("boundary", ["text", "tool", "error", "empty"])
 async def test_goal_at_iteration_limit_stays_queued_for_a_tool_capable_turn(tmp_path, boundary):
-    from agent.session_helpers import run_session
+    from tests.agent.session_helpers import run_session
 
     provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
@@ -277,7 +277,7 @@ async def test_internal_continuation_cannot_inherit_goal_permission(tmp_path):
 
 
 async def test_goal_checkpoint_failure_finishes_visible_run_without_restarting(tmp_path, monkeypatch):
-    from agent.session_helpers import run_session
+    from tests.agent.session_helpers import run_session
 
     bus = MessageBus()
     provider = MagicMock(aclose=AsyncMock())
@@ -331,7 +331,7 @@ async def test_goal_checkpoint_failure_finishes_visible_run_without_restarting(t
 
 
 async def test_active_goal_keeps_candidate_history_until_successful_closure(tmp_path):
-    from agent.session_helpers import run_session
+    from tests.agent.session_helpers import run_session
 
     bus = MessageBus()
     provider = MagicMock(aclose=AsyncMock())
@@ -433,7 +433,7 @@ async def test_active_goal_keeps_candidate_history_until_successful_closure(tmp_
 
 
 async def test_replaced_goal_uses_current_objective_for_same_run_prompt(tmp_path):
-    from agent.session_helpers import run_session
+    from tests.agent.session_helpers import run_session
 
     provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"

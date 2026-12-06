@@ -8,12 +8,12 @@ from nanobot.events import EventSink
 async def test_prompt_scopes_isolate_parallel_runs_and_cleanup_after_cancel(tmp_path):
     from unittest.mock import MagicMock
 
-    from agent.runner_helpers import make_run_spec
     from nanobot.agent.hook import AgentHook, CompositeHook
     from nanobot.agent.runner import AgentRunner
     from nanobot.context_sources import PromptSourcesEvent, capture_sources, record_source
     from nanobot.providers.base import LLMResponse
     from nanobot.webui.context_source_hook import ContextSourceHook
+    from tests.agent.runner_helpers import make_run_spec
 
     entered = asyncio.Event()
     events = []
@@ -63,13 +63,13 @@ async def test_compaction_publishes_rebuilt_sources_and_success_before_cancellat
     from functools import partial
     from unittest.mock import AsyncMock, MagicMock
 
-    from agent.runner_helpers import make_run_spec
     from nanobot.agent.context import ContextBuilder, TranscriptInput
     from nanobot.agent.runner import AgentRunner
     from nanobot.context_sources import PromptSourcesEvent
     from nanobot.events import ContextCompactionEvent
     from nanobot.providers.base import LLMProvider
     from nanobot.webui.context_source_hook import ContextSourceHook
+    from tests.agent.runner_helpers import make_run_spec
 
     (tmp_path / "SOUL.md").write_text("Be precise.", encoding="utf-8")
     entered = asyncio.Event()

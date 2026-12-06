@@ -82,6 +82,14 @@ function setNavigatorPlatform(platform: string): void {
   });
 }
 
+function sidebarNewTopicAction(sidebar: HTMLElement): HTMLElement {
+  const action = within(sidebar)
+    .getAllByRole("button", { name: "New topic" })
+    .find((button) => !button.closest("[data-sidebar-bot-group-header], [data-sidebar-tab-group]"));
+  if (!action) throw new Error("Sidebar new-topic action is unavailable");
+  return action;
+}
+
 function jsonResponse(body: unknown): Response {
   return {
     ok: true,
@@ -1250,7 +1258,7 @@ describe("App layout", () => {
     expect(window.location.hash).toBe("#/chat/websocket%3Aexisting-chat");
     expect(screen.queryByRole("button", { name: "Temporary chat" })).not.toBeInTheDocument();
 
-    fireEvent.click(within(sidebar).getByRole("button", { name: "New topic" }));
+    fireEvent.click(sidebarNewTopicAction(sidebar));
     const temporaryToggle = screen.getByRole("button", { name: "Temporary chat" });
     expect(temporaryToggle).toHaveClass("h-8", "w-8", "rounded-control");
     expect(within(temporaryToggle).queryByText("Temporary chat")).not.toBeInTheDocument();
@@ -1376,6 +1384,15 @@ describe("App layout", () => {
       createdAt: null,
       updatedAt: null,
       preview: "Legacy topic",
+      botId: "default",
+      botName: "Default Bot",
+      botLocked: true,
+      projectLocked: true,
+      workspaceScope: {
+        project_path: "/tmp/workspace/default",
+        access_mode: "restricted",
+        restrict_to_workspace: true,
+      },
     }];
     window.history.replaceState(null, "", "/#/chat/websocket%3Alegacy-chat");
     mockFetchRoutes(botChatRoutes());
@@ -1385,6 +1402,15 @@ describe("App layout", () => {
     await user.click(screen.getByRole("button", { name: "Workspace access mode: Default Permission" }));
     await user.click(await screen.findByRole("menuitemradio", { name: "Full Access" }));
     expect(setBotSpy).toHaveBeenCalledWith("legacy-chat", "default", "full");
+    act(() => sessionUpdateHandlers.forEach((handler) => handler(
+      "legacy-chat",
+      "thread",
+      {
+        project_path: "/tmp/workspace/default",
+        access_mode: "full",
+        restrict_to_workspace: false,
+      },
+    )));
     expect(screen.getByRole("button", { name: "Workspace access mode: Full Access" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Current Bot: Default Bot" })).toBeDisabled();
   });
@@ -3502,15 +3528,15 @@ describe("App layout", () => {
 
     await waitFor(() => expect(connectSpy).toHaveBeenCalled());
     const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
-    await waitFor(() =>
-      expect(within(sidebar).getByText("Topics")).toBeInTheDocument(),
-    );
-    const group = within(sidebar).getByText("Topics").closest("section");
-    expect(group).toBeTruthy();
-    const labels = within(group as HTMLElement)
-      .getAllByRole("button")
-      .map((button) => button.textContent?.trim())
-      .filter(Boolean);
+    await waitFor(() => expect(
+      sidebar.querySelector('[data-sidebar-bot-group-header="default"]'),
+    ).not.toBeNull());
+    const group = sidebar
+      .querySelector('[data-sidebar-bot-group-header="default"]')!
+      .closest("section") as HTMLElement;
+    const labels = Array.from(group.querySelectorAll<HTMLElement>("[data-sidebar-tab]"))
+      .map((row) => row.querySelector<HTMLElement>("button > span > span.truncate")?.textContent?.trim())
+      .filter((title): title is string => Boolean(title));
 
     expect(labels).toEqual(["Alpha plan", "New topic", "Zulu work"]);
   });
@@ -4235,7 +4261,7 @@ describe("App layout", () => {
     const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
     expect(within(sidebar).getByText("Q2 roadmap")).toBeInTheDocument();
     expect(within(sidebar).getByText("Travel ideas")).toBeInTheDocument();
-    const newChatButton = within(sidebar).getByRole("button", { name: "New topic" });
+    const newChatButton = sidebarNewTopicAction(sidebar);
     const searchButton = within(sidebar).getByRole("button", { name: "Search" });
     expect(
       newChatButton.compareDocumentPosition(searchButton) &
@@ -4730,7 +4756,10 @@ describe("App layout", () => {
       .toBeInTheDocument();
     expect(within(researchGroup).getByRole("button", { name: "Alpha" }))
       .toBeInTheDocument();
-    expect(within(sidebar).getAllByRole("button", { name: "New topic" })).toHaveLength(2);
+    expect(within(sidebar).getAllByRole("button", { name: "New topic" })
+      .filter((button) => !button.closest("[data-sidebar-bot-group-header]"))).toHaveLength(2);
+    expect(within(sidebar).getAllByRole("button", { name: "New topic" })
+      .filter((button) => button.closest("[data-sidebar-bot-group-header]"))).toHaveLength(1);
   });
 
   it("keeps a named group and its remaining pane active after deleting a pane", async () => {
@@ -5009,7 +5038,7 @@ describe("App layout", () => {
 
     expect(screen.queryByRole("button", { name: "Start a new topic" })).not.toBeInTheDocument();
     const rail = screen.getByRole("navigation", { name: "Sidebar navigation" });
-    expect(within(rail).getByRole("button", { name: "New topic" })).toBeInTheDocument();
+    expect(sidebarNewTopicAction(rail)).toBeInTheDocument();
     expect(within(rail).getByRole("button", { name: "Search" })).toBeInTheDocument();
     expect(within(rail).queryByRole("button", { name: "View" })).not.toBeInTheDocument();
     expect(within(rail).queryByRole("button", { name: "Existing chat" })).not.toBeInTheDocument();
@@ -5018,7 +5047,7 @@ describe("App layout", () => {
     await waitFor(() => expect(sidebarAside.style.width).toBe("272px"));
 
     const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: "New topic" }));
+    fireEvent.click(sidebarNewTopicAction(sidebar));
     expect(createChatSpy).not.toHaveBeenCalled();
     expect(screen.getByTestId("thread-welcome-mark")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Start a new topic" })).not.toBeInTheDocument();

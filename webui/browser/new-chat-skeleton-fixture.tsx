@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ThreadShell } from "@/components/thread/ThreadShell";
 import { PaneWorkbench } from "@/components/workbench/PaneWorkbench";
+import type { BotSummary } from "@/lib/bots-types";
 import type { WorkspaceScopePayload } from "@/lib/types";
 import { StartupSkeleton } from "@/components/StartupSkeleton";
 import { settings } from "@/dev/gallery/settings";
@@ -8,12 +9,31 @@ import "@/components/startup-skeleton.css";
 
 const noop = () => {};
 
+const defaultBot: BotSummary = {
+  id: "default",
+  name: "Default Bot",
+  kind: "default",
+  channel_origin: null,
+  avatar: { type: "svg", file: "", seed: "new-chat-skeleton", version: "v1" },
+  default_model_preset: "default",
+  default_model_missing: false,
+  access_mode: "full",
+  memory: { use_global: true, contribute_global: false, enable_local: false },
+  persona_summary: "Your everyday assistant.",
+  bound_channels: [],
+  has_local_memory: false,
+  created_at: "2026-12-05T00:00:00Z",
+  updated_at: "2026-12-05T00:00:00Z",
+  deleted_at: null,
+};
+
 export function NewChatSkeletonFixture() {
   const params = new URLSearchParams(location.search);
   const [workspaceScope, setWorkspaceScope] = useState<WorkspaceScopePayload>({ project_path: "/workspace", access_mode: "full" });
   const sidebarExpanded = !params.has("collapsed");
   const sidebarWidth = Number(params.get("sidebarWidth") ?? 272);
   const dark = params.has("dark");
+  const botScenario = params.has("bot");
   document.documentElement.classList.toggle("dark", dark);
   return <div className="flex overflow-hidden bg-background" style={{ height: "100dvh" }}>
     {params.has("loading") ? <StartupSkeleton sidebarExpanded={sidebarExpanded} sidebarWidth={sidebarWidth} /> : <>
@@ -29,6 +49,9 @@ export function NewChatSkeletonFixture() {
             navigationFrame={context.navigationFrame} multiplePanes={context.multiplePanes} emptyComposerVariant="thread" />}
         /> : <ThreadShell session={null} title="nanobot" onToggleSidebar={noop} theme={dark ? "dark" : "light"}
           hideSidebarToggleForHostChrome onTemporaryChatEnabledChange={noop} settingsSnapshot={settings}
+          bots={botScenario ? [defaultBot] : []}
+          defaultBotId="default"
+          draftBot={botScenario ? { botId: "default", accessMode: "full" } : null}
           workspaceScope={workspaceScope}
           workspaceDefaultScope={{ project_path: "/workspace", access_mode: "full" }}
           workspaceControls={{ can_change_project: true, can_browse_directories: true }} onWorkspaceScopeChange={setWorkspaceScope} />}

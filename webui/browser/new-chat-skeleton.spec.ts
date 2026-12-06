@@ -30,7 +30,7 @@ for (const c of cases) for (const locale of ["en", "zh-CN"]) {
         localStorage.setItem("nanobot.locale", language);
       }, locale);
       await page.route("**/api/commands", (route) => route.fulfill({ json: { commands: [] } }));
-      const url = `/browser/fixture.html?case=new-chat-skeleton${c.extra}${locale === "zh-CN" ? "&dark" : ""}`;
+      const url = `/browser/fixture.html?case=new-chat-skeleton${c.extra}${locale === "zh-CN" ? "&dark" : ""}&bot`;
       await page.goto(url);
       await expect(page.locator(".thread-composer-surface")).toBeVisible();
       await page.evaluate(async () => { await document.fonts.ready; });
@@ -41,29 +41,24 @@ for (const c of cases) for (const locale of ["en", "zh-CN"]) {
           return { x, y, width, height };
         })),
         composer: await box(page.locator(".thread-composer-surface")),
-        mark: await box(page.getByTestId("thread-welcome-mark")),
+        welcome: await box(page.getByTestId("bot-welcome-card")),
         input: await box(page.locator(".thread-composer-input")),
         footer: await box(page.locator(".thread-composer-footer")),
-        workspaceRow: await box(page.locator(".thread-composer-meta")),
-        workspaceControl: await box(page.locator(".thread-composer-workspace")),
+        botRow: await box(page.locator(".thread-composer-meta")),
+        botControl: await box(page.getByTestId("bot-selector")),
       };
       await expect(page.getByTestId("thread-empty-region").getByRole("heading", {
         level: 1, name: locale === "en" ? "New topic" : "新建话题",
       })).toHaveClass("sr-only");
-      await expect(page.getByTestId("thread-welcome-mark").locator(".thread-welcome-mark__focus")).toHaveCSS("mask-image", /nanobot_mark_outline\.svg/);
-      await expect(page.getByTestId("thread-welcome-mark").locator(".thread-welcome-mark__fill")).toHaveCSS("background-image", /nanobot_mark\.svg/);
-      await expect(page.getByTestId("thread-welcome-mark").locator(".thread-welcome-mark__fill")).toHaveCSS("filter", "grayscale(1)");
-      expect(Math.abs(loaded.mark.x + loaded.mark.width / 2 - loaded.composer.x - loaded.composer.width / 2)).toBeLessThanOrEqual(1);
-      expect(loaded.mark.y).toBeLessThan(loaded.composer.y);
-      expect(loaded.mark.y + loaded.mark.height).toBeGreaterThan(loaded.composer.y);
-      await expect(page.getByTestId("thread-welcome-mark")).toHaveCSS("pointer-events", "none");
+      await expect(page.getByTestId("thread-empty-region").getByTestId("bot-welcome-card")).toBeVisible();
+      expect(Math.abs(loaded.welcome.x + loaded.welcome.width / 2 - loaded.composer.x - loaded.composer.width / 2)).toBeLessThanOrEqual(1);
       await page.goto(`${url}&loading`);
       sameBox(await box(page.locator(".startup-chat-header")), loaded.header);
       sameBox(await box(page.locator(".startup-composer-surface")), loaded.composer);
       sameBox(await box(page.locator(".startup-composer-input")), loaded.input);
       sameBox(await box(page.locator(".startup-composer-footer")), loaded.footer);
-      sameBox(await box(page.locator(".startup-workspace-row")), loaded.workspaceRow);
-      expect((await box(page.locator(".startup-workspace-row .startup-workspace"))).x).toBeCloseTo(loaded.workspaceControl.x, 1);
+      sameBox(await box(page.locator(".startup-workspace-row")), loaded.botRow);
+      expect((await box(page.locator(".startup-workspace-row .startup-workspace"))).x).toBeCloseTo(loaded.botControl.x, 1);
       const controls = page.locator(".startup-header-menu:visible, .startup-header-actions > div");
       await expect(controls).toHaveCount(loaded.controls.length);
       for (let i = 0; i < loaded.controls.length; i++) sameBox(await box(controls.nth(i)), loaded.controls[i]);

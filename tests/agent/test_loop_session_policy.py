@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from loguru import logger
 
-from agent.session_helpers import run_session
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.runner import AgentRunResult
@@ -22,6 +21,7 @@ from nanobot.runtime_context import RuntimeContextBlock
 from nanobot.session.manager import SessionPolicy
 from nanobot.webui.temporary_chats import WebUITemporaryChats
 from nanobot.webui.workspaces import WebUIWorkspaceController
+from tests.agent.session_helpers import run_session
 
 
 def _message(key: str, content: str) -> InboundMessage:

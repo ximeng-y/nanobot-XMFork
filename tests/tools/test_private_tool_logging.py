@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from agent.runner_helpers import make_run_spec
 from loguru import logger
 from mcp import types
 from mcp.shared.exceptions import McpError
@@ -29,6 +28,7 @@ from nanobot.agent.tools.web import WebFetchTool, WebSearchTool, _redact_url_for
 from nanobot.agent.turn_hooks import AgentTurnHookSpec, build_agent_turn_hook
 from nanobot.config.schema import MCPServerConfig, WebSearchConfig
 from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+from tests.agent.runner_helpers import make_run_spec
 
 _SECRET = "synthetic-private-detail"
 

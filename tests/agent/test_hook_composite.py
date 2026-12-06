@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent.session_helpers import mock_session_manager
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.hook import (
     AgentHook,
@@ -19,6 +18,7 @@ from nanobot.agent.progress_hook import AgentProgressHook
 from nanobot.agent.tools.context import RequestContext
 from nanobot.events import NO_EVENTS
 from nanobot.utils.progress_events import output_events
+from tests.agent.session_helpers import mock_session_manager
 
 
 def _ctx() -> AgentHookContext:

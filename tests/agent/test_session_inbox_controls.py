@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.session_helpers import run_session, stop_loop, visible_message
 from nanobot.agent.automation_turns import AutomationTurnError
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.session_inbox import SessionInbox
@@ -30,6 +29,7 @@ from nanobot.session.recovery import (
 )
 from nanobot.triggers.local_session_turns import LOCAL_TRIGGER_META
 from nanobot.webui.recovery import RecoveryCoordinator
+from tests.agent.session_helpers import run_session, stop_loop, visible_message
 
 
 @pytest.fixture

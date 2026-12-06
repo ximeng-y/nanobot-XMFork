@@ -2,7 +2,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.runner_helpers import make_run_spec
 from nanobot.agent.hook import AgentHook
 from nanobot.agent.runner import AgentRunner
 from nanobot.config.schema import AgentDefaults
@@ -14,6 +13,7 @@ from nanobot.providers.base import (
     ToolCallRequest,
 )
 from nanobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
+from tests.agent.runner_helpers import make_run_spec
 
 
 @pytest.fixture

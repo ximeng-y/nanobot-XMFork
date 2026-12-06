@@ -11,7 +11,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 import httpx
 import openai
 import pytest
-from agent.runner_helpers import failed_test_consolidator
 from loguru import logger
 from openai import AsyncOpenAI
 
@@ -24,6 +23,7 @@ from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 from nanobot.providers.registry import ModelAPICapabilities, find_by_name
 from nanobot.utils.llm_runtime import LLMRuntime
+from tests.agent.runner_helpers import failed_test_consolidator
 
 
 class _EventStream(httpx.AsyncByteStream):

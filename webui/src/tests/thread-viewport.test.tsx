@@ -1063,8 +1063,11 @@ describe("ThreadViewport", () => {
     expect(screen.getByText("welcome").parentElement).toHaveClass(
       "min-h-0",
       "items-center",
-      "sm:items-end",
-      "sm:pb-8",
+      "justify-center",
+      "px-3",
+      "py-6",
+      "sm:px-4",
+      "sm:pb-10",
     );
     expect(screen.getByTestId("thread-composer-motion")).toContainElement(
       screen.getByText("composer"),

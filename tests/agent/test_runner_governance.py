@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import tiktoken
 
-from agent.runner_helpers import make_run_spec
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.context_governance import (
     BACKFILL_CONTENT,
@@ -32,6 +31,7 @@ from nanobot.providers.conversation_state import ProviderConversationStateContro
 from nanobot.providers.fallback_provider import FallbackProvider
 from nanobot.runtime_context import public_history_message
 from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT
+from tests.agent.runner_helpers import make_run_spec
 
 _MAX_TOOL_RESULT_CHARS = AgentDefaults().max_tool_result_chars
 

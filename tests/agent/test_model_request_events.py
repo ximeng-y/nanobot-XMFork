@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.runner_helpers import make_run_spec
 from nanobot.agent.context_governance import ContextWindowExceededError
 from nanobot.agent.hook import AgentHookContext
 from nanobot.agent.progress_hook import AgentProgressHook
@@ -14,6 +13,7 @@ from nanobot.agent.runner import AgentRunner
 from nanobot.agent.tools.execution import execute_tool_calls
 from nanobot.events import EventSink, ModelRequestEvent
 from nanobot.providers.base import LLMResponse, LLMUsage, ToolCallRequest
+from tests.agent.runner_helpers import make_run_spec
 
 
 def spec(provider, sink, **kwargs):

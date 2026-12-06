@@ -6,13 +6,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent.runner_helpers import make_run_spec
-from agent.session_helpers import run_session, visible_message
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.session_inbox import SessionInbox
 from nanobot.agent.tools.context import RequestContext
 from nanobot.config.schema import AgentDefaults
 from nanobot.providers.base import LLMResponse, ToolCallRequest
+from tests.agent.runner_helpers import make_run_spec
+from tests.agent.session_helpers import run_session, visible_message
 
 _MAX_TOOL_RESULT_CHARS = AgentDefaults().max_tool_result_chars
 

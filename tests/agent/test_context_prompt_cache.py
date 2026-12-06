@@ -206,10 +206,12 @@ def test_build_messages_passes_channel_to_system_prompt(tmp_path) -> None:
 
 @pytest.mark.parametrize("disabled", [False, True])
 def test_memory_skill_is_discoverable_and_lazy_only_when_enabled(tmp_path, disabled) -> None:
-    builder = ContextBuilder(_make_workspace(tmp_path), disabled_skills=["memory"] if disabled else None)
+    workspace = _make_workspace(tmp_path)
+    builder = ContextBuilder(workspace, disabled_skills=["memory"] if disabled else None)
     system, user = builder.build_messages(history=[], current_message="$memory Find the decision")
 
-    assert "memory/wiki/index.md" in system["content"]
+    wiki_index = str((workspace / "memory" / "wiki" / "index.md").resolve())
+    assert wiki_index in system["content"]
     assert ("**memory**" in system["content"]) is not disabled
     assert "Search Past Events" not in system["content"]
     assert ("Search Past Events" in user["content"]) is not disabled

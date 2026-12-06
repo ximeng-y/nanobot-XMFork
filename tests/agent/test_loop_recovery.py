@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.session_helpers import save_completed_subagent
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.session_inbox import SessionInboxes
 from nanobot.agent.turn_delivery import TurnDeliveryFactory
@@ -27,6 +26,7 @@ from nanobot.session.turn_continuation import INTERNAL_CONTINUATION_META
 from nanobot.session.webui_turns import WebuiTurnCoordinator, WebuiTurnRoutePolicy
 from nanobot.webui.recovery import RecoveryCoordinator
 from nanobot.webui.transcript import WebUITranscriptRecorder
+from tests.agent.session_helpers import save_completed_subagent
 
 
 @pytest.mark.asyncio

@@ -24,22 +24,30 @@ for (const { width, dark } of [{ width: 360, dark: false }, { width: 314, dark: 
       await page.addInitScript(() => localStorage.setItem("nanobot.locale", "en"));
       await page.route("**/api/**", route => route.fulfill({ json: {} }));
       await page.goto(`/browser/fixture.html?case=mobile-chat-layout&project&long-project${dark ? "&dark" : ""}`);
-      const workspace = page.getByRole("button", { name: "Switch directory" });
+      const bot = page.getByTestId("bot-selector");
       const usage = page.getByRole("button", { name: "Context 22%. Open context usage" });
       const access = page.getByRole("button", { name: "Workspace access mode: Full Access" });
       await expect(usage).toHaveText("22%");
-      const boxes = await Promise.all([workspace, usage, access].map(control => control.boundingBox()));
-      const [directoryBox, usageBox, accessBox] = boxes.map(box => box!);
-      for (const box of boxes) {
-        expect(box!.height).toBeGreaterThanOrEqual(44);
-        expect(box!.width).toBeGreaterThanOrEqual(44);
-        expect(box!.y).toBeCloseTo(accessBox.y, 1);
+      const boxes = await Promise.all([bot, usage, access].map(control => control.boundingBox()));
+      const [botBox, usageBox, accessBox] = boxes.map(box => box!);
+      for (const box of [usageBox, accessBox]) {
+        expect(box.height).toBeGreaterThanOrEqual(44);
+        expect(box.width).toBeGreaterThanOrEqual(44);
       }
-      expect(directoryBox.x + directoryBox.width).toBeLessThanOrEqual(usageBox.x);
+      expect(botBox.width).toBeGreaterThanOrEqual(44);
+      expect(botBox.height).toBeGreaterThanOrEqual(44);
+      expect(botBox.x + botBox.width).toBeLessThanOrEqual(usageBox.x);
       expect(usageBox.x + usageBox.width).toBeLessThanOrEqual(accessBox.x);
+      expect(botBox.y + botBox.height / 2).toBeCloseTo(accessBox.y + accessBox.height / 2, 1);
+      expect(usageBox.y + usageBox.height / 2).toBeCloseTo(accessBox.y + accessBox.height / 2, 1);
       expect(accessBox.x + accessBox.width).toBeLessThanOrEqual(width);
       expect(740 - accessBox.y - accessBox.height).toBeCloseTo(8, 1);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+
+      await bot.click();
+      await expect(page.getByRole("menu", { name: /Choose Bot\. Current:/ })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(bot).toBeFocused();
 
       await usage.click();
       const details = page.getByRole("dialog", { name: "Context usage" });
@@ -77,8 +85,7 @@ test.describe("desktop transcript spacing", () => {
     const access = page.getByRole("button", { name: "Workspace access mode: Full Access" });
     await expect(access).toBeVisible();
     expect(await access.evaluate(node => !!node.closest(".thread-composer-footer-primary"))).toBe(true);
-    const meta = (await page.locator(".thread-composer-meta").boundingBox())!;
-    expect(900 - meta.y - meta.height).toBeCloseTo(18, 1);
+    const meta = (await page.locator(".thread-composer-meta").boundingBox())!;    expect(900 - meta.y - meta.height).toBeCloseTo(18, 1);
     const scroller = page.locator(".thread-message-viewport");
     await expect(scroller).toHaveCSS("--thread-top-clearance", "0px");
     await expect(scroller).toHaveCSS("--thread-top-fade-height", "0px");

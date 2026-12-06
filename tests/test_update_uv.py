@@ -22,7 +22,6 @@ from zipfile import ZipFile
 import httpx
 import pytest
 from packaging.tags import sys_tags
-from test_update_jobs import _preparer_script, wheel
 
 import nanobot.update_jobs as jobs
 from nanobot.installation_lock import (
@@ -38,6 +37,7 @@ from nanobot.update_plan import InstallationSnapshot, UpdatePlan
 from nanobot.update_stop import stop_reviewed_gateways
 from nanobot.update_uv import UV_TRANSACTION_VERSION, cache_digest, uv_environment
 from nanobot.update_worker import JobStatus, Phase, WorkerSpec, inspect_environment
+from tests.test_update_jobs import _preparer_script, wheel
 
 pytestmark = pytest.mark.skipif(os.name != "posix" or not shutil.which("uv"), reason="Native POSIX uv required")
 

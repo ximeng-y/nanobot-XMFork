@@ -3,7 +3,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.runner_helpers import make_run_spec
 from nanobot.agent.hooks import FileEditActivityHook
 from nanobot.agent.progress_hook import AgentProgressHook
 from nanobot.agent.runner import AgentRunner
@@ -15,6 +14,7 @@ from nanobot.events import EventSink
 from nanobot.providers.base import LLMResponse, ToolCallRequest
 from nanobot.utils.file_edit_events import Indel
 from nanobot.utils.progress_events import output_events
+from tests.agent.runner_helpers import make_run_spec
 
 _MAX_TOOL_RESULT_CHARS = AgentDefaults().max_tool_result_chars
 

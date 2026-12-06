@@ -5,8 +5,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import pytest
-
 from nanobot.agent.bot_runtime import BotRuntimeError
 from nanobot.channels.bot_binding import (
     ensure_channel_bot_binding,

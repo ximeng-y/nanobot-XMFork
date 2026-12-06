@@ -10,12 +10,12 @@ from ddgs.engines.wikipedia import Wikipedia
 from ddgs.exceptions import TimeoutException
 from ddgs.http_client import HttpClient
 
-from agent.runner_helpers import make_run_spec
 from nanobot.agent.runner import AgentRunner
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.tools.web import WebSearchTool
 from nanobot.config.schema import AgentDefaults, WebSearchConfig
 from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+from tests.agent.runner_helpers import make_run_spec
 
 
 @pytest.mark.asyncio

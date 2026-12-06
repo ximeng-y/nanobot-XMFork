@@ -1080,7 +1080,11 @@ with installation_access():
         configs = [item for item in entries if item["path"] == plan.profiles[0].receipt.config]
         assert len(configs) == 1
         assert archive.read(configs[0]["member"]) == b'{"fixture":"private credential"}'
-        assert not any(item["path"].endswith("private-project.py") for item in entries)
+        migrated = [item for item in entries
+                    if item["path"] == str((Path(plan.profiles[0].receipt.workspace)
+                                            / "private-project.py").resolve())]
+        assert len(migrated) == 1
+        assert archive.read(migrated[0]["member"]) == b"not nanobot state"
     assert not pending_update_path(plan.installation.environment).exists()
     write_record(pending_update_path(plan.installation.environment),
                  {"schema_version": 2, "job_id": plan.id, "version": "0.3.5"})

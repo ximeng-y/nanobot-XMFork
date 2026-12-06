@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import random
 import re
 import secrets
 from collections.abc import Mapping
@@ -35,14 +34,27 @@ _SVG_GEOMETRY: dict[str, set[str]] = {
     "path": set(),
 }
 
-_PALETTES: tuple[tuple[str, str, str, str], ...] = (
-    ("#F7E8D5", "#E9A178", "#263238", "#FFF9F2"),
-    ("#DFF3E4", "#78C6A3", "#1E293B", "#F8FFF9"),
-    ("#E5EDF9", "#92B4E8", "#1F2937", "#F8FBFF"),
-    ("#F6E4EF", "#D6A0C8", "#2F2433", "#FFF8FC"),
-    ("#FFF2C7", "#E8BE55", "#27231A", "#FFFDF5"),
-    ("#E9E4F7", "#B7A3E4", "#27233A", "#FBF9FF"),
+_PALETTES: tuple[str, ...] = (
+    "#8B5CF6",
+    "#7C3AED",
+    "#2563EB",
+    "#0891B2",
+    "#059669",
+    "#65A30D",
+    "#CA8A04",
+    "#EA580C",
+    "#DC2626",
+    "#DB2777",
+    "#A21CAF",
+    "#475569",
 )
+
+_IDENTICON_BACKGROUND = "#F0F0F0"
+_IDENTICON_MARGIN = 7
+_IDENTICON_CELL_SIZE = 10
+_IDENTICON_GRID_ROWS = 5
+_IDENTICON_GRID_COLUMNS = 5
+_IDENTICON_MIRROR_COLUMNS = 3
 
 
 @dataclass(frozen=True)
@@ -137,73 +149,42 @@ def _prepare_svg(seed: str) -> PreparedAvatar:
     )
 
 
+def _fnv1a_32(text: str) -> int:
+    """计算 UTF-8 字节序列的 32 位 FNV-1a 哈希。"""
+    value = 2166136261
+    for byte in text.encode("utf-8"):
+        value ^= byte
+        value = (value * 16777619) & 0xFFFFFFFF
+    return value
+
+
 def _render_svg(seed: str) -> bytes:
-    rng = random.Random(
-        int.from_bytes(hashlib.sha256(seed.encode("utf-8")).digest(), "big")
-    )
-    background, accent, ink, detail = _PALETTES[rng.randrange(len(_PALETTES))]
+    """按 seed 生成浅灰背景、单色方块的 5×5 镜像 Identicon。"""
+    hash_value = _fnv1a_32(seed)
+    foreground = _PALETTES[(hash_value >> 15) % len(_PALETTES)]
 
-    corner_size = rng.randint(9, 15)
-    face_width = rng.randint(34, 44)
-    face_height = rng.randint(30, 36)
-    face_x = (64 - face_width) // 2
-    face_y = rng.randint(18, 22)
-    face_radius = rng.randint(7, 12)
-    ear_height = rng.randint(8, 12)
-    eye_radius = rng.randint(4, 6)
-    eye_offset = rng.randint(7, 10)
-    eye_y = face_y + rng.randint(10, 14)
-    mouth_width = rng.randint(10, 16)
-    mouth_height = rng.randint(3, 4)
-    mouth_y = face_y + face_height - rng.randint(8, 11)
-    antenna_length = rng.randint(5, 8)
-
-    antenna_y = face_y - antenna_length
-    right_face_x = face_x + face_width
-    ear_y = face_y + (face_height - ear_height) // 2
-    eye_left = 32 - eye_offset
-    eye_right = 32 + eye_offset
-    mouth_x = (64 - mouth_width) // 2
+    squares: list[str] = []
+    for row in range(_IDENTICON_GRID_ROWS):
+        for column in range(_IDENTICON_MIRROR_COLUMNS):
+            if not (hash_value >> (row * _IDENTICON_MIRROR_COLUMNS + column)) & 1:
+                continue
+            y = _IDENTICON_MARGIN + row * _IDENTICON_CELL_SIZE
+            sides = [column]
+            if column < _IDENTICON_MIRROR_COLUMNS - 1:
+                sides.append(_IDENTICON_GRID_COLUMNS - 1 - column)
+            for side in sides:
+                x = _IDENTICON_MARGIN + side * _IDENTICON_CELL_SIZE
+                squares.append(
+                    f'<rect x="{x}" y="{y}" width="{_IDENTICON_CELL_SIZE}" '
+                    f'height="{_IDENTICON_CELL_SIZE}" fill="{foreground}"/>'
+                )
 
     return "".join(
         (
             '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" '
             'viewBox="0 0 64 64">',
-            f'<rect width="64" height="64" fill="{background}"/>',
-            f'<path d="M 0 0 H {corner_size} L 0 {corner_size} Z" fill="{accent}"/>',
-            (
-                f'<path d="M 64 64 H {64 - corner_size} '
-                f'L 64 {64 - corner_size} Z" fill="{accent}"/>'
-            ),
-            (
-                f'<rect x="{face_x - 5}" y="{ear_y}" width="6" '
-                f'height="{ear_height}" rx="2" fill="{accent}"/>'
-            ),
-            (
-                f'<rect x="{right_face_x - 1}" y="{ear_y}" width="6" '
-                f'height="{ear_height}" rx="2" fill="{accent}"/>'
-            ),
-            (
-                f'<path d="M 32 {antenna_y} V {face_y}" stroke="{ink}" '
-                'stroke-width="3" fill="none"/>'
-            ),
-            f'<circle cx="32" cy="{antenna_y}" r="3" fill="{accent}"/>',
-            (
-                f'<rect x="{face_x}" y="{face_y}" width="{face_width}" '
-                f'height="{face_height}" rx="{face_radius}" fill="{ink}"/>'
-            ),
-            (
-                f'<circle cx="{eye_left}" cy="{eye_y}" r="{eye_radius}" '
-                f'fill="{detail}"/>'
-            ),
-            (
-                f'<circle cx="{eye_right}" cy="{eye_y}" r="{eye_radius}" '
-                f'fill="{detail}"/>'
-            ),
-            (
-                f'<rect x="{mouth_x}" y="{mouth_y}" width="{mouth_width}" '
-                f'height="{mouth_height}" rx="2" fill="{accent}"/>'
-            ),
+            f'<rect width="64" height="64" fill="{_IDENTICON_BACKGROUND}"/>',
+            *squares,
             "</svg>",
         )
     ).encode("utf-8")

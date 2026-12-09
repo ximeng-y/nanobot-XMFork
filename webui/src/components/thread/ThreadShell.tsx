@@ -698,6 +698,7 @@ export function ThreadShell({
     messagesKey,
     messagesReady,
     isStreaming,
+    pendingAttachmentSend,
     runStartedAt,
     retryStatus,
     goalState,
@@ -1545,6 +1546,7 @@ export function ThreadShell({
           sendDisabled={selectedBotUnavailable}
           inputAriaLabel={composerInputAriaLabel}
           isStreaming={turnActive}
+          pendingAttachmentSend={pendingAttachmentSend}
           activeTurnId={turnActive && chatId ? client.getRunTurnId(chatId) ?? historyActiveTurnId : null}
           completedTurnIds={messagesReady && !recoveryNeedsDecision
             && chatId && !client.hasUnsettledRun(chatId) ? queueCompletedTurnIds : undefined}

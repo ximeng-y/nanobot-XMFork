@@ -153,6 +153,8 @@ interface ThreadComposerProps {
   expandable?: boolean;
   compactWhenIdle?: boolean;
   isStreaming?: boolean;
+  /** Whether this chat has an attachment upload a stop can still cancel. */
+  pendingAttachmentSend?: boolean;
   activeTurnId?: string | null;
   completedTurnIds?: readonly string[];
   modelLabel?: string | null;
@@ -461,6 +463,7 @@ export function ThreadComposer({
   expandable = true,
   compactWhenIdle = false,
   isStreaming = false,
+  pendingAttachmentSend = false,
   activeTurnId = null,
   completedTurnIds,
   modelLabel = null,
@@ -1850,7 +1853,9 @@ export function ThreadComposer({
         ? t("thread.composer.voice.transcribing")
         : t("thread.composer.voice.hint");
   // Touch users need an explicit send action; keep Stop while sending is unavailable.
-  const showStopButton = isStreaming && !!onStop && !canSend;
+  // A pending upload stays stoppable after its run ended (mid-turn guidance), and
+  // takes precedence so a remounted draft cannot start a second upload.
+  const showStopButton = !!onStop && (pendingAttachmentSend || (isStreaming && !canSend));
   const actionState: ComposerActionState = showVoiceButton
     ? voiceRecorder.state === "transcribing" ? "busy" : voiceRecorder.isRecording ? "recording" : "voice"
     : showStopButton ? "stop" : requiresModelSetup ? "setup" : canSend || !isStreaming ? "send" : "busy";
@@ -2290,7 +2295,18 @@ export function ThreadComposer({
                       event.preventDefault();
                       event.stopPropagation();
                     }}
-                    onClick={showVoiceButton ? voiceRecorder.handleClick : showStopButton ? handleStop : requiresModelSetup ? onModelBadgeClick : undefined}
+                    onClick={
+                      showVoiceButton
+                        ? voiceRecorder.handleClick
+                        : showStopButton
+                          // Interrupting unlocks the draft, which can flip this button
+                          // back to "submit" before the click's default action runs.
+                          ? (event) => {
+                              event.preventDefault();
+                              handleStop();
+                            }
+                          : requiresModelSetup ? onModelBadgeClick : undefined
+                    }
                     className={cn(
                       "composer-primary-action thread-composer-action thread-composer-round-action touch-target rounded-full bg-clip-padding",
                       actionState === "stop"

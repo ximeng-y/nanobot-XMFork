@@ -109,6 +109,8 @@ function makeClient(observeAutoAttach = false) {
     isRunCompleted: lifecycle.isRunCompleted.bind(lifecycle),
     finishRunLocally: vi.fn(lifecycle.finishRunLocally.bind(lifecycle)),
     cancelPendingAttachmentSends: vi.fn(() => [] as string[]),
+    hasPendingAttachmentSend: vi.fn(() => false),
+    onAttachmentSendChange: vi.fn(() => () => {}),
     hasUnsettledRun: lifecycle.hasUnsettledRun.bind(lifecycle),
     getRunGeneration: lifecycle.getRunGeneration.bind(lifecycle),
     canReconcileCanonicalCompletion,

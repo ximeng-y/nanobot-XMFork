@@ -115,6 +115,7 @@ type SidebarStateUpdateHandler = (state: SidebarStatePayload) => void;
 type PairingChangeHandler = () => void;
 type BotsUpdatedHandler = () => void;
 type RunStatusHandler = (chatId: string, state: RunState) => void;
+type AttachmentSendHandler = (chatId: string) => void;
 
 /** Structured errors surfaced to the UI.
  *
@@ -276,6 +277,7 @@ export class NanobotClient {
   private sidebarStateUpdateHandlers = new Set<SidebarStateUpdateHandler>();
   private runStatusHandlers = new Set<RunStatusHandler>();
   private runCompletionHandlers = new Set<RunCompletionHandler>();
+  private attachmentSendHandlers = new Set<AttachmentSendHandler>();
   private errorHandlers = new Set<ErrorHandler>();
   private taskNoticeHandlers = new Set<(notice: TaskNotice) => void>();
   private pairingChangeHandlers = new Set<PairingChangeHandler>();
@@ -452,13 +454,32 @@ export class NanobotClient {
     this.pendingAttachmentSends.delete(chatId);
     const turnIds = Array.from(pending.keys());
     for (const controller of pending.values()) controller.abort();
+    this.notifyAttachmentSendChange(chatId);
     return turnIds;
+  }
+
+  /** Whether this chat still has an upload that a user stop can cancel. */
+  hasPendingAttachmentSend(chatId: string): boolean {
+    return (this.pendingAttachmentSends.get(chatId)?.size ?? 0) > 0;
+  }
+
+  /** Notify when a chat's cancelable uploads start or finish. */
+  onAttachmentSendChange(handler: AttachmentSendHandler): Unsubscribe {
+    this.attachmentSendHandlers.add(handler);
+    return () => {
+      this.attachmentSendHandlers.delete(handler);
+    };
+  }
+
+  private notifyAttachmentSendChange(chatId: string): void {
+    for (const handler of this.attachmentSendHandlers) handler(chatId);
   }
 
   private trackAttachmentSend(chatId: string, turnId: string, controller: AbortController): void {
     const pending = this.pendingAttachmentSends.get(chatId) ?? new Map<string, AbortController>();
     pending.set(turnId, controller);
     this.pendingAttachmentSends.set(chatId, pending);
+    this.notifyAttachmentSendChange(chatId);
   }
 
   /** Submission or failure ends cancelability; a receipt wait is not an upload. */
@@ -467,6 +488,7 @@ export class NanobotClient {
     if (pending?.get(turnId) !== controller) return;
     pending.delete(turnId);
     if (pending.size === 0) this.pendingAttachmentSends.delete(chatId);
+    this.notifyAttachmentSendChange(chatId);
   }
 
   updateMaxFrameBytes(maxFrameBytes?: number): void {

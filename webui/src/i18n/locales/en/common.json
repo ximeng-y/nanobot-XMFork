@@ -601,6 +601,26 @@
           "label": "Message rate",
           "help": "Maximum tool messages to one session per minute.\n\nMaximum number of messages tools can send to the same session each minute."
         },
+        "gateway_session_maintenance_auto_archive": {
+          "label": "Auto-archive short sessions",
+          "help": "Archive ordinary, persisted WebUI chats that stay idle past the threshold and have only a few completed turns. Off by default."
+        },
+        "gateway_session_maintenance_idle_minutes": {
+          "label": "Idle threshold",
+          "help": "A session must be idle longer than this to be archived; exactly at the threshold is not archived."
+        },
+        "gateway_session_maintenance_max_turns": {
+          "label": "Maximum completed turns",
+          "help": "Only sessions with at most this many completed user turns are archived. Tool calls and failed replies do not count."
+        },
+        "gateway_session_maintenance_cleanup_notice": {
+          "label": "Expiry cleanup notice",
+          "help": "Show a reminder for auto-archived short sessions past the waiting period. Nothing is deleted without your confirmation."
+        },
+        "gateway_session_maintenance_cleanup_after_days": {
+          "label": "Cleanup waiting period",
+          "help": "Days since archiving or last activity before an archived session appears in the cleanup list. Deletion always requires confirmation."
+        },
         "tools_exec_enable": {
           "label": "Shell tool",
           "help": "Allow the agent to run Shell commands.\n\nAllow the agent to run shell commands."
@@ -799,6 +819,14 @@
         "wait": "Idle timeout",
         "minutes": "minutes",
         "numberError": "Enter a non-negative whole number of minutes."
+      },
+      "sessionIdle": {
+        "label": "Idle duration",
+        "unit": "Time unit",
+        "days": "days",
+        "hours": "hours",
+        "minutes": "minutes",
+        "numberError": "Enter a positive whole number of minutes."
       },
       "numberError": "Enter a valid number within the allowed range.",
       "activeModel": "Use active model",
@@ -3005,5 +3033,47 @@
       "onlyMarkdown": "Only .md files can be imported.",
       "tooLarge": "This file is larger than {{size}}."
     }
+  },
+  "sessionCleanup": {
+    "title": "Sessions to clean up",
+    "description": "These auto-archived short sessions have reached the waiting period. Only sessions you confirm will be permanently deleted.",
+    "notification": "{{count}} archived session(s) can be cleaned up",
+    "view": "View",
+    "paused": "The expiry reminder is off, or auto-archive is not enabled. This page is paused and will not delete anything.",
+    "empty": "No archived sessions are due for cleanup.",
+    "loading": "Loading sessions to clean up…",
+    "loadError": "Could not load sessions to clean up.",
+    "retry": "Retry",
+    "refresh": "Refresh",
+    "turns": "{{count}} turn(s)",
+    "lastActivity": "Last activity {{date}}",
+    "archivedAt": "Archived {{date}}",
+    "preview": "Preview",
+    "hidePreview": "Hide preview",
+    "previewLoading": "Loading preview…",
+    "previewError": "Could not load the preview.",
+    "previewEmpty": "No question and answer pair to preview.",
+    "attachments": "Has attachments",
+    "truncated": "Truncated",
+    "question": "You",
+    "answer": "Assistant",
+    "skip": "Not this time",
+    "skipping": "Removing from this batch…",
+    "skipFailed": "Could not remove this session from the batch.",
+    "selectRow": "Select {{title}}",
+    "selectionHint": "Checked sessions are permanently deleted; unchecked sessions stay.",
+    "deleteSelected": "Permanently delete {{count}}",
+    "deleting": "Deleting…",
+    "confirmTitle": "Permanently delete {{count}} session(s)?",
+    "confirmDescription": "The sessions and all their history versions, messages, and attachments will be permanently deleted. This cannot be undone.",
+    "confirmAction": "Permanently delete",
+    "cancel": "Cancel",
+    "resultDeleted": "Permanently deleted {{count}} session(s).",
+    "resultSkipped": "{{count}} session(s) changed and were kept.",
+    "resultFailed": "{{count}} session(s) could not be deleted.",
+    "resultAttachments": "{{count}} attachment cleanup(s) failed.",
+    "batchChanged": "The cleanup batch changed. The list was refreshed; review your selection again.",
+    "deleteFailed": "Could not delete the selected sessions.",
+    "backToChat": "Back to chat"
   }
 }

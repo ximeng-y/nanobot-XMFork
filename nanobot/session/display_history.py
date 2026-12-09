@@ -165,6 +165,33 @@ class HistoryReader:
                GROUP BY turn_id ORDER BY min(position)""", (self.key, ordinal),
         ) if turn_id}
 
+    def completion_states(self) -> dict[str | None, bool]:
+        """Report whether each turn's explicit completion is decisive.
+
+        A turn with any failed, cancelled, interrupted or truncated completion
+        and no successful one stays false. Turns absent from the map have no
+        completion fact at all.
+        """
+        invalid_outcomes = ("failed", "error", "cancelled", "canceled", "interrupted")
+        placeholders = ",".join("?" for _ in invalid_outcomes)
+        return {
+            turn_id: bool(valid)
+            for turn_id, valid in self._db.execute(
+                f"""SELECT json_extract(record, '$.turn_id'),
+                           max(CASE WHEN
+                               coalesce(json_type(record, '$.content.transcript_incomplete'), 'false')='true'
+                               OR coalesce(json_extract(record, '$.content.outcome'), '')
+                                  IN ({placeholders})
+                               OR json_type(record, '$.content.failure_kind')='text'
+                               OR json_type(record, '$.content.failure_error_kind')='text'
+                             THEN 0 ELSE 1 END)
+                    FROM history_entries
+                    WHERE session_key=? AND kind='completion'
+                    GROUP BY 1""",
+                (*invalid_outcomes, self.key),
+            )
+        }
+
     def read_entry_page(
         self, ordinal: int, *, start: int, end: int, reverse: bool,
         max_records: int, max_bytes: int, allow_oversized: bool = False,

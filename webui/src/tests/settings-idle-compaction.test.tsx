@@ -71,8 +71,11 @@ describe("Idle compaction settings", () => {
     await user.click(input());
     await user.clear(input());
     await user.type(input(), "37");
-    await user.tab();
-    expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    for (let step = 0; step < 10 && document.activeElement !== cancel; step += 1) {
+      await user.tab();
+    }
+    expect(cancel).toHaveFocus();
     expect(requestMutationMock).not.toHaveBeenCalled();
     await user.click(screen.getByRole("heading", { name: "Sessions" }));
     await waitFor(() => expectSaved(37));

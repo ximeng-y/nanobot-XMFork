@@ -1,7 +1,7 @@
 export interface RuntimeConfigField {
   group: string;
   path: string;
-  kind: "toggle" | "text" | "nullable" | "number" | "duration" | "boolean" | "select" | "list" | "preset" | "idle-compaction";
+  kind: "toggle" | "text" | "nullable" | "number" | "duration" | "boolean" | "select" | "list" | "preset" | "idle-compaction" | "session-idle";
   options?: string[];
   when?: { path: string; value: string | boolean | string[] };
   manual?: boolean;
@@ -39,6 +39,11 @@ export const RUNTIME_CONFIG_FIELDS: RuntimeConfigField[] = [
   { group: "execution", path: "agents.defaults.tool_hint_max_length", kind: "number", min: 20, max: 500 },
   { group: "execution", path: "tools.max_session_messages_per_minute", kind: "number", min: 1 },
   { group: "sessions", path: "agents.defaults.session_ttl_minutes", kind: "idle-compaction", manual: true },
+  { group: "sessions", path: "gateway.session_maintenance.auto_archive", kind: "boolean" },
+  { group: "sessions", path: "gateway.session_maintenance.idle_minutes", kind: "session-idle", min: 1, when: { path: "gateway.session_maintenance.auto_archive", value: true } },
+  { group: "sessions", path: "gateway.session_maintenance.max_turns", kind: "number", min: 1, when: { path: "gateway.session_maintenance.auto_archive", value: true } },
+  { group: "sessions", path: "gateway.session_maintenance.cleanup_notice", kind: "boolean", when: { path: "gateway.session_maintenance.auto_archive", value: true } },
+  { group: "sessions", path: "gateway.session_maintenance.cleanup_after_days", kind: "number", min: 1, when: { path: "gateway.session_maintenance.cleanup_notice", value: true } },
   { group: "tools", path: "tools.exec.enable", kind: "boolean" },
   { group: "tools", path: "tools.file.enable", kind: "boolean" },
   { group: "web", path: "tools.web.enable", kind: "boolean" },

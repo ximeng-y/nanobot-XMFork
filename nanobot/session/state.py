@@ -981,6 +981,76 @@ class SessionState:
             None, lambda: self._store.set_archived_keys(values), operation_name="set_archived_keys",
         )
 
+    async def apply_archive_changes(
+        self, add: Sequence[str], remove: Sequence[str], *, source: str,
+    ) -> list[str]:
+        """Commit explicit archive memberships with their provenance."""
+        added = list(dict.fromkeys(add))
+        removed = list(dict.fromkeys(remove))
+        return await self._execute(
+            None,
+            lambda: self._store.apply_archive_changes(added, removed, source=source),
+            operation_name="apply_archive_changes",
+        )
+
+    async def archive_records(self) -> dict[str, tuple[str, str]]:
+        return await self._execute(
+            None, self._store.archive_records, operation_name="archive_records",
+            write=False,
+        )
+
+    async def maintenance_snapshot(self) -> dict[str, Any]:
+        """Read the session index, archive provenance, and cleanup batch together."""
+        return await self._execute(
+            None, self._store.maintenance_snapshot,
+            operation_name="maintenance_snapshot", write=False,
+        )
+
+    async def project_maintenance_turns(
+        self,
+        key: str,
+        project: Callable[[HistoryReader, ConversationTree], _T],
+    ) -> _T | None:
+        return await self._execute(
+            key,
+            lambda: self._store.project_maintenance_turns(key, project),
+            operation_name="project_maintenance_turns",
+            write=False,
+        )
+
+    async def mutate_cleanup_batch(
+        self,
+        mutate: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+        *,
+        storage_key: str,
+    ) -> dict[str, Any] | None:
+        """Read-modify-write one cleanup batch record under the owner's write lock."""
+        import json
+
+        def commit() -> dict[str, Any] | None:
+            def write() -> dict[str, Any] | None:
+                raw = self._store.read_storage_value(storage_key)
+                current: dict[str, Any] | None = None
+                if raw is not None:
+                    try:
+                        parsed: object = json.loads(raw)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        current = cast(dict[str, Any], parsed)
+                updated = mutate(current)
+                self._store.write_storage_value(
+                    storage_key,
+                    None if updated is None else json.dumps(
+                        updated, ensure_ascii=False, separators=(",", ":"),
+                    ),
+                )
+                return deepcopy(updated)
+
+            return self._store.run_write(write)
+
+        return await self._execute(None, commit, operation_name="mutate_cleanup_batch")
+
     async def typed_session_headers(self, session_type: str) -> list[tuple[str, dict[str, Any]]]:
         return await self._execute(
             None, lambda: self._store.typed_session_headers(session_type),
@@ -1202,6 +1272,9 @@ class SessionState:
         key: str,
         *,
         expected_generation: str | None = None,
+        expected_revision: int | None = None,
+        expected_history_revision: int | None = None,
+        expected_archive: tuple[str, str] | None = None,
     ) -> tuple[bool, set[str]]:
         def delete() -> tuple[bool, set[str]]:
             def write() -> tuple[bool, set[str]]:
@@ -1210,6 +1283,20 @@ class SessionState:
                     session is None or session.generation != expected_generation
                 ):
                     raise SessionConflictError("delete belongs to a replaced session")
+                if expected_revision is not None or expected_history_revision is not None:
+                    versions = self._store.read_versions(key)
+                    if versions is None or (
+                        expected_revision is not None and versions[1] != expected_revision
+                    ) or (
+                        expected_history_revision is not None
+                        and versions[2] != expected_history_revision
+                    ):
+                        raise SessionConflictError("session changed before deletion")
+                if (
+                    expected_archive is not None
+                    and self._store.archive_record(key) != expected_archive
+                ):
+                    raise SessionConflictError("archive status changed before deletion")
                 rows = self._store.list_metadata()
                 with self._cache_lock:
                     rows.extend({"key": child.key, "metadata": child.metadata}

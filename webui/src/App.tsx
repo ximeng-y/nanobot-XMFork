@@ -93,6 +93,7 @@ import type {
   ChatSummary,
   RuntimeSurface,
   SessionAutomationJob,
+  SessionCleanupPayload,
   SettingsPayload,
   SidebarStatePayload,
   WorkspaceScopePayload,
@@ -104,7 +105,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { HoverHint } from "@/components/ui/hover-hint";
-import { fetchSettings, fetchWorkspaces } from "@/lib/api";
+import { claimSessionCleanupNotice, fetchSessionCleanup, fetchSettings, fetchWorkspaces } from "@/lib/api";
 import { isNativeRuntime } from "@/lib/runtime";
 import { projectNameFromPath, scopeWithAccessMode } from "@/lib/workspace";
 import {
@@ -135,6 +136,10 @@ const SessionSearchDialog = lazy(async () => {
 const MemoryPage = lazy(async () => {
   const module = await import("@/components/memory/MemoryPage");
   return { default: module.MemoryPage };
+});
+const SessionCleanupPage = lazy(async () => {
+  const module = await import("@/components/session-cleanup/SessionCleanupPage");
+  return { default: module.SessionCleanupPage };
 });
 const RenameDialog = lazy(async () => {
   const module = await import("@/components/RenameDialog");
@@ -507,10 +512,12 @@ function Shell({
     state: sidebarState,
     loading: sidebarStateLoading,
     update: updateSidebarState,
-    save: saveSidebarState,
+    saveArchive: saveSidebarArchive,
     rename: onRequestRename,
   } =
     useSidebarState(sessions, sessionsLoaded);
+  const [cleanupSummary, setCleanupSummary] = useState<SessionCleanupPayload | null>(null);
+  const cleanupClaimRef = useRef(false);
   const initialRouteRef = useRef<ShellRoute | null>(null);
   if (!initialRouteRef.current) initialRouteRef.current = readShellRoute();
   const [activeKey, setActiveKey] = useState<string | null>(
@@ -1391,7 +1398,7 @@ function Shell({
           : current.archived_keys.filter((key) => !affected.has(key)),
       });
       setMobileSidebarOpen(false);
-      void saveSidebarState((current) => {
+      void saveSidebarArchive((current) => {
         for (const key of keys) {
           if (persistedSessions.has(key) && current.archived_keys.includes(key) !== archive) selected.add(key);
         }
@@ -1407,7 +1414,11 @@ function Shell({
           pinned_keys: state.pinned_keys.filter((key) => !selected.has(key)),
         });
         archivedAfterSave = apply(current).archived_keys;
-        return apply;
+        return {
+          apply,
+          add: archive ? [...selected] : [],
+          remove: archive ? [] : [...selected],
+        };
       }).then(() => {
         if (!selected.size) return;
         for (const key of selected) {
@@ -1422,16 +1433,20 @@ function Shell({
             : t(selected.size === 1 ? "toast.unarchivedSingle" : "toast.unarchived", { count: selected.size }),
           onExpire: release,
           action: { label: t("toast.undo"), run: () => {
-            void saveSidebarState((current) => {
+            void saveSidebarArchive((current) => {
               const restoring = new Set([...selected].filter((key) => (
                 owned(key) && current.archived_keys.includes(key) === archive
               )));
               if (!restoring.size) return null;
               const restoringPins = new Set([...restoring].filter((key) => removedPins.has(key)));
-              return (state) => ({
-                ...changeArchive(state, restoring, !archive),
-                pinned_keys: restorePinOrder(state.pinned_keys, pinOrder, restoringPins),
-              });
+              return {
+                apply: (state) => ({
+                  ...changeArchive(state, restoring, !archive),
+                  pinned_keys: restorePinOrder(state.pinned_keys, pinOrder, restoringPins),
+                }),
+                add: archive ? [] : [...restoring],
+                remove: archive ? [...restoring] : [],
+              };
             }).then(release, () => { release(); reportFailure(); });
           } },
         });
@@ -1442,7 +1457,7 @@ function Shell({
         }
       }, reportFailure);
     },
-    [navigate, saveSidebarState, showToast, sidebarStateLoading, t, titleForSession, topicSessions],
+    [navigate, saveSidebarArchive, showToast, sidebarStateLoading, t, titleForSession, topicSessions],
   );
 
   const onToggleArchive = useCallback((key: string) => {
@@ -1644,6 +1659,65 @@ function Shell({
       settingsSection: "overview",
     });
   }, [activeKey, navigate, topicSessions]);
+
+  const onOpenSessionCleanup = useCallback(() => {
+    setSessionSearchOpen(false);
+    navigate({ view: "session-cleanup", activeKey, settingsSection: "overview" });
+    setMobileSidebarOpen(false);
+  }, [activeKey, navigate]);
+
+  const onCleanupDeleted = useCallback(() => {
+    void refreshSessions();
+  }, [refreshSessions]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = async () => {
+      if (!authenticatedToken) return;
+      try {
+        const payload = await fetchSessionCleanup(authenticatedToken);
+        if (cancelled) return;
+        setCleanupSummary(payload);
+        if (!payload.enabled || payload.candidate_count < 1 || payload.notice_claimed) return;
+        if (cleanupClaimRef.current) return;
+        cleanupClaimRef.current = true;
+        try {
+          const claimed = await claimSessionCleanupNotice(client, payload.batch_id);
+          // Already on the review page: it shows the same batch, so claim silently.
+          if (!cancelled && claimed.claimed && currentShellRouteRef.current.view !== "session-cleanup") {
+            showToast({
+              message: t("sessionCleanup.notification", { count: claimed.candidate_count }),
+              tone: "pending",
+              dedupeKey: `session-cleanup-${payload.batch_id}`,
+              action: {
+                label: t("sessionCleanup.view"),
+                run: () => navigate({
+                  view: "session-cleanup",
+                  activeKey: currentShellRouteRef.current.activeKey,
+                  settingsSection: "overview",
+                }),
+              },
+            });
+          }
+        } finally {
+          cleanupClaimRef.current = false;
+        }
+      } catch {
+        // Keep the last summary; the next ready or cleanup broadcast retries.
+      }
+    };
+    void refresh();
+    const offReady = client.onReady(() => void refresh());
+    const offCleanup = client.onSessionCleanupUpdate((update) => {
+      if (update.deleted?.length) void refreshSessions();
+      void refresh();
+    });
+    return () => {
+      cancelled = true;
+      offReady();
+      offCleanup();
+    };
+  }, [authenticatedToken, client, navigate, refreshSessions, showToast, t]);
 
   const onRestart = useCallback(() => {
     const chatId = activeSession?.chatId ?? client.defaultChatId;
@@ -2094,6 +2168,17 @@ function Shell({
   const renderedWorkbenchSplitRatios = paneChromeEnabled && activeTabState
     ? activeTabState.splitRatios
     : [];
+  // Protect only sessions actually rendered in the chat view. Settings, cleanup,
+  // remote management and hidden threads release the claim.
+  const sessionViewChatIds = useMemo(() => {
+    if (view !== "chat" || temporaryChatActive || managingConnections) return [];
+    return [...new Set(renderedWorkbenchPanes
+      .map((pane) => pane.key)
+      .filter((key) => key !== "new-topic"))];
+  }, [managingConnections, renderedWorkbenchPanes, temporaryChatActive, view]);
+  useEffect(() => {
+    client.setSessionView(sessionViewChatIds);
+  }, [client, sessionViewChatIds]);
   const sidebarPaneGroups = useMemo(() => {
     const sessionsByKey = new Map(sessions.map((session) => [session.key, session]));
     return Object.fromEntries(sidebarTabPresentations.map((presentation) => {
@@ -2211,6 +2296,12 @@ function Shell({
       });
       return;
     }
+    if (view === "session-cleanup") {
+      document.title = t("app.documentTitle.chat", {
+        title: t("sessionCleanup.title"),
+      });
+      return;
+    }
     if (view === "remote") {
       document.title = t("app.documentTitle.chat", { title: t("remote.title") });
       return;
@@ -2288,6 +2379,8 @@ function Shell({
       ? view
       : null,
     onToggleArchived,
+    onOpenSessionCleanup,
+    cleanupCandidateCount: cleanupSummary?.candidate_count ?? 0,
     pinnedKeys: sidebarPinnedTabKeys,
     archivedKeys: sidebarArchivedTabKeys,
     pinnedPaneKeys: sidebarState.pinned_keys,
@@ -2646,7 +2739,15 @@ function Shell({
                   mainNavigationExpanded={showMainSidebar && hostSidebarOpen}
                   hostChromeInset={showHostChrome}
                   onBackToChat={onBackToChat}
-                /> : view === "memory" ? <Suspense fallback={<StartupShell embedded surface="memory" sidebarExpanded={hostSidebarOpen} />}>
+                /> : view === "session-cleanup" ? <Suspense fallback={<StartupShell embedded surface="memory" sidebarExpanded={hostSidebarOpen} />}>
+                  <SessionCleanupPage
+                    mainNavigationExpanded={showMainSidebar && hostSidebarOpen}
+                    hostChromeInset={showHostChrome}
+                    titleOverrides={sidebarState.title_overrides}
+                    onBackToChat={onBackToChat}
+                    onDeleted={onCleanupDeleted}
+                  />
+                </Suspense> : view === "memory" ? <Suspense fallback={<StartupShell embedded surface="memory" sidebarExpanded={hostSidebarOpen} />}>
                   <MemoryPage
                     mainNavigationExpanded={showMainSidebar && hostSidebarOpen}
                     hostChromeInset={showHostChrome}

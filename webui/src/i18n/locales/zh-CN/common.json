@@ -601,6 +601,26 @@
           "label": "消息频率",
           "help": "工具每分钟向同一会话发消息的上限"
         },
+        "gateway_session_maintenance_auto_archive": {
+          "label": "自动归档短会话",
+          "help": "闲置超过阈值、完成轮次很少的普通 WebUI 持久会话会自动归档。默认关闭。"
+        },
+        "gateway_session_maintenance_idle_minutes": {
+          "label": "闲置阈值",
+          "help": "闲置时间必须超过该值才会归档；恰好等于阈值不会归档。"
+        },
+        "gateway_session_maintenance_max_turns": {
+          "label": "完成轮次上限",
+          "help": "只归档完成轮次不超过该值的会话。工具调用和失败回复不计入轮次。"
+        },
+        "gateway_session_maintenance_cleanup_notice": {
+          "label": "到期清理提醒",
+          "help": "对超过等待时长、仍符合短会话条件的自动归档会话显示提醒；不会自动删除。"
+        },
+        "gateway_session_maintenance_cleanup_after_days": {
+          "label": "清理等待时长",
+          "help": "归档或最后活动之后经过该天数，会话才会进入待清理列表。删除前必须由你确认。"
+        },
         "tools_exec_enable": {
           "label": "执行命令",
           "help": "允许智能体执行 Shell 命令"
@@ -799,6 +819,14 @@
         "wait": "空闲时限",
         "minutes": "分钟",
         "numberError": "请输入非负整数分钟数。"
+      },
+      "sessionIdle": {
+        "label": "闲置时长",
+        "unit": "时间单位",
+        "days": "天",
+        "hours": "小时",
+        "minutes": "分钟",
+        "numberError": "请输入正整数分钟数。"
       },
       "numberError": "请输入允许范围内的有效数字。",
       "activeModel": "使用当前模型",
@@ -3005,5 +3033,47 @@
       "onlyMarkdown": "只能导入 .md 文件。",
       "tooLarge": "文件超过 {{size}}。"
     }
+  },
+  "sessionCleanup": {
+    "title": "待清理会话",
+    "description": "这些自动归档的短会话已达到等待时长。只有你确认的会话会被永久删除。",
+    "notification": "有 {{count}} 个归档会话可以清理",
+    "view": "查看",
+    "paused": "到期清理提醒已关闭，或自动归档未开启。本页当前暂停，不会删除任何会话。",
+    "empty": "当前没有到期可清理的归档会话。",
+    "loading": "正在读取待清理会话…",
+    "loadError": "无法读取待清理会话。",
+    "retry": "重试",
+    "refresh": "刷新",
+    "turns": "{{count}} 轮",
+    "lastActivity": "最后活动 {{date}}",
+    "archivedAt": "归档于 {{date}}",
+    "preview": "预览",
+    "hidePreview": "收起预览",
+    "previewLoading": "正在读取预览…",
+    "previewError": "预览读取失败。",
+    "previewEmpty": "没有可预览的问答。",
+    "attachments": "含附件",
+    "truncated": "内容已截断",
+    "question": "你",
+    "answer": "助手",
+    "skip": "本次不删",
+    "skipping": "正在移出本批…",
+    "skipFailed": "未能移出本批。",
+    "selectRow": "选择 {{title}}",
+    "selectionHint": "勾选的会话会被永久删除；未勾选的会话保持不动。",
+    "deleteSelected": "永久删除 {{count}} 条",
+    "deleting": "正在删除…",
+    "confirmTitle": "永久删除 {{count}} 个会话？",
+    "confirmDescription": "会话及其全部历史版本、消息和附件将被永久删除，无法恢复。",
+    "confirmAction": "永久删除",
+    "cancel": "取消",
+    "resultDeleted": "已永久删除 {{count}} 个会话。",
+    "resultSkipped": "{{count}} 个会话状态已变化，已保留。",
+    "resultFailed": "{{count}} 个会话删除失败。",
+    "resultAttachments": "{{count}} 个附件回收失败。",
+    "batchChanged": "清理批次已更新，列表已刷新，请重新确认。",
+    "deleteFailed": "删除所选会话失败。",
+    "backToChat": "返回聊天"
   }
 }

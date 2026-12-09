@@ -10,6 +10,7 @@ import { SharedProxyEditor } from "@/components/settings/shared/SharedProxyEdito
 import { SettingsHint } from "@/components/settings/shared/SettingsHint";
 import { ShellRuntimeControl } from "@/components/settings/system/ShellRuntimeControl";
 import { IdleCompactionControl } from "@/components/settings/system/IdleCompactionControl";
+import { SessionIdleControl } from "@/components/settings/system/SessionIdleControl";
 import { SandboxSettings } from "@/components/settings/system/SandboxSettings";
 import { Input } from "@/components/ui/input";
 import { RUNTIME_CONFIG_FIELDS, RUNTIME_CONFIG_GROUPS, type RuntimeConfigField, type RuntimeConfigPage } from "@/components/settings/system/runtime-config-fields";
@@ -89,14 +90,16 @@ export function useRuntimeConfigSettings(
           return;
         }
         values[field.path] = Number(raw);
-      } else if (field.kind === "number" || field.kind === "duration") {
+      } else if (field.kind === "number" || field.kind === "duration" || field.kind === "session-idle") {
         const maximum = field.kind === "duration" ? settings.advanced.exec_max_runtime_limit : field.max;
         const parsed = Number(raw);
         if (String(raw).trim() === "" || !Number.isFinite(parsed)
           || !Number.isInteger(parsed)
           || (field.min !== undefined && parsed < field.min)
           || (maximum !== undefined && parsed > maximum)) {
-          setErrors((prev) => ({ ...prev, [group]: t("settings.runtimeConfig.numberError") }));
+          setErrors((prev) => ({ ...prev, [group]: t(field.kind === "session-idle"
+            ? "settings.runtimeConfig.sessionIdle.numberError"
+            : "settings.runtimeConfig.numberError") }));
           setInvalidField(field.path);
           return;
         }
@@ -207,7 +210,7 @@ export function RuntimeConfigSettings({
         const dirty = fields.filter(state.visible).some(state.dirty);
         const title = tr(`groups.${group.id}.title`);
         const errorId = `runtime-error-${group.id}`;
-        const inlineError = fields.some((field) => field.kind === "duration" && state.invalidField === field.path);
+        const inlineError = fields.some((field) => (field.kind === "duration" || field.kind === "session-idle") && state.invalidField === field.path);
         const section = (
           <section key={group.id} aria-label={title}>
             {!sandbox ? <SettingsSectionTitle>{group.id === "proxy"
@@ -216,7 +219,7 @@ export function RuntimeConfigSettings({
             <form noValidate onSubmit={(event) => { event.preventDefault(); void state.save(group.id); }}
               onBlur={(event) => {
                 if (event.relatedTarget && event.currentTarget.contains(event.relatedTarget)) return;
-                if (fields.some((field) => field.kind === "idle-compaction" && state.dirty(field))) {
+                if (fields.some((field) => (field.kind === "idle-compaction" || field.kind === "session-idle") && state.dirty(field))) {
                   void state.save(group.id);
                 }
               }}>
@@ -267,6 +270,11 @@ export function RuntimeConfigSettings({
                           <div className="w-full">
                             {field.path === "agents.defaults.timezone" ? (
                               <TimezonePicker {...common} value={String(current)} onChange={(next) => state.change(field, next)} />
+                            ) : field.kind === "session-idle" ? (
+                              <SessionIdleControl id={id} value={String(current)}
+                                disabled={disabled || state.saving === group.id || isRestarting}
+                                errorId={state.invalidField === field.path ? errorId : undefined}
+                                onChange={(next) => state.change(field, next)} />
                             ) : field.kind === "duration" ? (
                               <ShellRuntimeControl value={String(current)} maximum={settings.advanced.exec_max_runtime_limit}
                                 controlProps={{ ...common, disabled: disabled || state.saving === group.id || isRestarting }}

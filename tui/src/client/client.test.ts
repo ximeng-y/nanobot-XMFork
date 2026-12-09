@@ -102,7 +102,9 @@ describe("Desktop attach-only protocol", () => {
       socket.emit("close")
       await Bun.sleep(20)
       expect(attempts()).toBe(1)
-      expect(socket.sent.map((frame) => JSON.parse(frame).type)).toEqual(["new_chat", "message"])
+      expect(socket.sent.map((frame) => JSON.parse(frame).type)).toEqual([
+        "new_chat", "session_view", "message",
+      ])
       expect(() => client.send("another task")).toThrow()
       expect(statuses.at(-1)).toBe("error")
     })
@@ -586,24 +588,25 @@ describe("gateway protocol", () => {
 
       const outbound = socket.sent.map((value) => JSON.parse(value) as Record<string, unknown>)
       expect(outbound[0]).toEqual({ type: "attach", chat_id: "terminal" })
-      expect(outbound[1]?.type).toBe("message")
-      expect(outbound[1]?.chat_id).toBe("terminal")
-      expect(outbound[1]?.content).toBe("hello")
-      expect(outbound[1]?.user_shell).toBe(true)
-      expect(outbound[1]?.media).toBeUndefined()
-      expect(outbound[1]?.cli_apps).toEqual([{ name: "github" }])
-      expect(outbound[1]?.session_mentions).toEqual([
+      expect(outbound[1]).toEqual({ type: "session_view", chat_ids: ["terminal"] })
+      expect(outbound[2]?.type).toBe("message")
+      expect(outbound[2]?.chat_id).toBe("terminal")
+      expect(outbound[2]?.content).toBe("hello")
+      expect(outbound[2]?.user_shell).toBe(true)
+      expect(outbound[2]?.media).toBeUndefined()
+      expect(outbound[2]?.cli_apps).toEqual([{ name: "github" }])
+      expect(outbound[2]?.session_mentions).toEqual([
         { name: "plan", session_key: "websocket:plan" },
       ])
-      expect(outbound[2]).toEqual({ type: "attach", chat_id: "other-chat" })
-      expect(outbound[3]).toEqual({ type: "new_chat" })
-      expect(outbound[4]).toEqual({
+      expect(outbound[3]).toEqual({ type: "attach", chat_id: "other-chat" })
+      expect(outbound[4]).toEqual({ type: "new_chat" })
+      expect(outbound[5]).toEqual({
         type: "fork_chat",
         source_chat_id: "terminal",
         before_user_index: 3,
         title: "Alternative",
       })
-      expect(outbound[5]).toEqual({
+      expect(outbound[6]).toEqual({
         type: "set_workspace_scope",
         chat_id: "terminal",
         workspace_scope: {
@@ -667,6 +670,7 @@ describe("gateway protocol", () => {
             access_mode: "restricted",
           },
         },
+        { type: "session_view", chat_ids: ["draft-chat"] },
         { type: "attach", chat_id: "draft-chat" },
         expect.objectContaining({
           type: "message",

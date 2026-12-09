@@ -209,8 +209,7 @@ async def test_sidebar_archive_migration_preserves_wire_shape_and_restored_state
         assert loaded["pinned_keys"] == ["websocket:pinned"]
         assert loaded["collapsed_groups"] == {"archived:workspace:chats": False}
         assert "archived_keys" not in json.loads(path.read_text(encoding="utf-8"))
-        loaded["archived_keys"].remove("websocket:old")
-        saved = await sidebar.write(loaded)
+        saved = await sidebar.write(loaded, archive_changes=([], ["websocket:old"]))
         assert saved["archived_keys"] == ["websocket:empty"]
         assert await manager.state.archived_keys() == ["websocket:empty"]
         assert {session["key"] for session in manager.list_sessions()} == {"websocket:old", "websocket:empty"}
@@ -265,7 +264,7 @@ async def test_sidebar_reads_and_preferences_do_not_wait_for_unrelated_session_w
     sidebar = WebUISidebarState(manager.state)
     await manager.state.import_messages("websocket:busy", [{"role": "user", "content": "hello"}])
     await manager.state.import_messages("websocket:archived", [{"role": "user", "content": "saved"}])
-    saved = await sidebar.write({"archived_keys": ["websocket:archived"]})
+    saved = await sidebar.write({}, archive_changes=(["websocket:archived"], []))
     held, release, entered = threading.Event(), threading.Event(), threading.Event()
 
     def hold_writer():
@@ -307,16 +306,20 @@ async def test_archive_only_update_keeps_preferences_unchanged(tmp_path, monkeyp
     manager.save(Session(key="websocket:empty"))
     sidebar = WebUISidebarState(manager.state)
     try:
-        saved = await sidebar.write({"view": {"density": "compact"}, "archived_keys": []})
+        saved = await sidebar.write({"view": {"density": "compact"}})
         path = webui_sidebar_state_path()
         before = path.read_bytes()
         before_mtime = path.stat().st_mtime_ns
-        archived = await sidebar.write({**saved, "archived_keys": ["websocket:empty"]})
+        archived = await sidebar.write(
+            {**saved}, archive_changes=(["websocket:empty"], []),
+        )
         assert archived["archived_keys"] == ["websocket:empty"]
         assert await manager.state.archived_keys() == ["websocket:empty"]
         assert path.read_bytes() == before
         assert path.stat().st_mtime_ns == before_mtime
-        restored = await sidebar.write({**saved, "archived_keys": []})
+        restored = await sidebar.write(
+            {**saved}, archive_changes=([], ["websocket:empty"]),
+        )
         assert restored["archived_keys"] == []
         assert path.stat().st_mtime_ns == before_mtime
         # A comparison failure must not prevent the existing repair-on-write path.
@@ -333,7 +336,7 @@ async def test_sidebar_readers_overlap_without_overtaking_queued_write(tmp_path,
     manager = SessionManager(tmp_path)
     manager.save(Session(key="websocket:new"))
     sidebar = WebUISidebarState(manager.state)
-    saved = await sidebar.write({"view": {"density": "compact"}, "archived_keys": []})
+    saved = await sidebar.write({"view": {"density": "compact"}})
     entered, release = threading.Event(), threading.Event()
     counter_lock = threading.Lock()
     count = 0
@@ -355,7 +358,10 @@ async def test_sidebar_readers_overlap_without_overtaking_queued_write(tmp_path,
     pending = []
     try:
         assert await asyncio.to_thread(entered.wait, 2)
-        writer = asyncio.create_task(sidebar.write({**saved, "view": {"density": "comfortable"}, "archived_keys": ["websocket:new"]}))
+        writer = asyncio.create_task(sidebar.write(
+            {**saved, "view": {"density": "comfortable"}},
+            archive_changes=(["websocket:new"], []),
+        ))
         later_read = asyncio.create_task(sidebar.read())
         pending.extend([writer, later_read])
         release.set()

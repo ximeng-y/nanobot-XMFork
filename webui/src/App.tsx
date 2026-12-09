@@ -2168,14 +2168,24 @@ function Shell({
   const renderedWorkbenchSplitRatios = paneChromeEnabled && activeTabState
     ? activeTabState.splitRatios
     : [];
-  // Protect only sessions actually rendered in the chat view. Settings, cleanup,
-  // remote management and hidden threads release the claim.
+  // Protect only sessions actually rendered in the chat view. The gateway keys
+  // views by chat ID, not by the full `websocket:` session key. Settings,
+  // cleanup, remote management and hidden threads release the claim.
   const sessionViewChatIds = useMemo(() => {
     if (view !== "chat" || temporaryChatActive || managingConnections) return [];
-    return [...new Set(renderedWorkbenchPanes
-      .map((pane) => pane.key)
-      .filter((key) => key !== "new-topic"))];
-  }, [managingConnections, renderedWorkbenchPanes, temporaryChatActive, view]);
+    const chatIds = paneChromeEnabled
+      ? workbenchPaneSessions.map((session) => session.chatId)
+      : activeKey && activeSession ? [activeSession.chatId] : [];
+    return [...new Set(chatIds)];
+  }, [
+    activeKey,
+    activeSession,
+    managingConnections,
+    paneChromeEnabled,
+    temporaryChatActive,
+    view,
+    workbenchPaneSessions,
+  ]);
   useEffect(() => {
     client.setSessionView(sessionViewChatIds);
   }, [client, sessionViewChatIds]);

@@ -21,13 +21,19 @@ from loguru import logger
 
 from nanobot.session.automation_turns import is_automation_history_message
 from nanobot.session.conversation import ConversationTree, MessageNode
-from nanobot.session.display_history import HistoryKind, HistoryReader
+from nanobot.session.display_history import HistoryReader
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.manager import message_preview_text
 from nanobot.session.sqlite_store import ARCHIVE_SOURCE_AUTO, SessionConflictError
 from nanobot.session.summary import is_summary_checkpoint
 from nanobot.session.webui_turns import latest_live_websocket_turn
-from nanobot.webui.session_identity import is_valid_webui_chat_id, is_webui_session_key, webui_chat_id
+from nanobot.webui.session_identity import (
+    WEBUI_SESSION_STORAGE_PREFIX,
+    is_valid_webui_chat_id,
+    is_webui_session_key,
+    webui_chat_id,
+    webui_session_key,
+)
 from nanobot.webui.sidebar_state import (
     WebUISidebarState,
     ensure_webui_archives_imported,
@@ -96,7 +102,7 @@ class WebUISessionViews:
             return frozenset(chat_id for view in self._views.values() for chat_id in view)
 
     def open_session_keys(self) -> frozenset[str]:
-        return frozenset(f"websocket:{chat_id}" for chat_id in self.open_chat_ids())
+        return frozenset(webui_session_key(chat_id) for chat_id in self.open_chat_ids())
 
 
 @dataclass(frozen=True)
@@ -161,7 +167,12 @@ def _is_real_user_input(record: Mapping[str, Any]) -> bool:
 
 def _final_answer(
     tree: ConversationTree, nodes: Sequence[MessageNode],
-) -> tuple[str, bool] | None:
+) -> tuple[str, bool, str | None] | None:
+    """Return the visible selected answer, its media flag, and its turn ID.
+
+    A retried reply is a new version node with its own ``turn_id``; completion
+    facts belong to that selected version, not to the original user turn.
+    """
     for node in reversed(nodes):
         if not node.visible or node.role not in {"assistant", "delivery"}:
             continue
@@ -173,8 +184,9 @@ def _final_answer(
                 continue
             text = message_preview_text(record).strip()
             media = record.get("media")
-            if text or (isinstance(media, list) and media):
-                return text, bool(isinstance(media, list) and media)
+            has_media = isinstance(media, list) and len(cast(list[object], media)) > 0
+            if text or has_media:
+                return text, has_media, node.turn_id
     return None
 
 
@@ -193,7 +205,6 @@ def _project_completed_turns(
 ) -> tuple[int, list[ProjectedTurn]]:
     """Count real user turns with a finished answer on the selected path."""
     completions = reader.completion_states()
-    has_completion_facts = bool(completions)
     tail_open = bool(reader.open_tail_sequences())
 
     groups: list[tuple[MessageNode, list[MessageNode]]] = []
@@ -214,9 +225,7 @@ def _project_completed_turns(
         answer = _final_answer(tree, answer_nodes)
         if answer is None:
             continue
-        turn_id = user_node.turn_id or next(
-            (node.turn_id for node in answer_nodes if node.turn_id), None,
-        )
+        answer_text, answer_media, turn_id = answer
         if turn_id is not None and turn_id in completions:
             if not completions[turn_id]:
                 continue
@@ -225,7 +234,6 @@ def _project_completed_turns(
             continue
         count += 1
         if preview_turns:
-            answer_text, answer_media = answer
             question_text, question_cut = _preview_text(message_preview_text(record).strip())
             answer_preview, answer_cut = _preview_text(answer_text)
             recent.append(ProjectedTurn(
@@ -260,7 +268,7 @@ class SessionMaintenanceService:
         self._attachments = attachments
         self._subagents = subagent_manager
         self._log = log
-        self._signal: tuple[str, int] | None = None
+        self._signal: tuple[str, tuple[str, ...]] | None = None
 
     @property
     def _state(self) -> Any:
@@ -295,7 +303,9 @@ class SessionMaintenanceService:
         snapshot = await self._state.maintenance_snapshot()
         preferences = await asyncio.to_thread(read_webui_sidebar_state)
         titles = preferences.get("title_overrides")
-        title_overrides = titles if isinstance(titles, dict) else {}
+        title_overrides: Mapping[str, object] = (
+            cast(Mapping[str, object], titles) if isinstance(titles, dict) else {}
+        )
         manager = self._manager
         assert manager is not None
         rows: list[_SessionRow] = []
@@ -309,11 +319,14 @@ class SessionMaintenanceService:
                 continue
             if not manager.types.public_history(cast(dict[str, Any], metadata)):
                 continue
-            title = title_overrides.get(key) or row.get("title") or ""
+            title = title_overrides.get(key)
+            if not isinstance(title, str):
+                raw_title = row.get("title")
+                title = raw_title if isinstance(raw_title, str) else ""
             rows.append(_SessionRow(
                 key=key,
                 chat_id=chat_id,
-                title=str(title),
+                title=title,
                 metadata=cast(dict[str, Any], metadata),
                 activity_at=_activity_at(row),
                 unarchived_at=_timestamp(row.get("unarchived_at")),
@@ -323,13 +336,15 @@ class SessionMaintenanceService:
     async def _protected_keys(self) -> set[str]:
         if self._manager is None:
             return set()
-        journaled = await self._state.recovery_candidates("websocket:")
+        journaled = await self._state.recovery_candidates(WEBUI_SESSION_STORAGE_PREFIX)
         protected = {key for key, _ in journaled}
         protected.update(self._views.open_session_keys())
         preferences = await asyncio.to_thread(read_webui_sidebar_state)
         pinned = preferences.get("pinned_keys")
         if isinstance(pinned, list):
-            protected.update(item for item in pinned if isinstance(item, str))
+            protected.update(
+                item for item in cast(list[object], pinned) if isinstance(item, str)
+            )
         return protected
 
     def _is_active(self, row: _SessionRow) -> bool:
@@ -341,6 +356,18 @@ class SessionMaintenanceService:
 
     def _has_automations(self, key: str) -> bool:
         return bool(self._automations is not None and self._automations.session_jobs(key))
+
+    async def _delete_blocked(self, key: str) -> bool:
+        """Recheck protections that may change after the batch was rendered.
+
+        Generation, history, and archive checks inside the delete transaction do
+        not cover opening a pane, pinning, resuming, or binding an automation, so
+        each target is rechecked immediately before its own delete commit.
+        """
+        if key in await self._protected_keys() or self._has_automations(key):
+            return True
+        row = next((item for item in (await self._rows())[0] if item.key == key), None)
+        return row is None or self._is_active(row)
 
     async def _evaluate_turns(
         self, key: str, *, max_count: int | None, preview_turns: int = 0,
@@ -365,7 +392,7 @@ class SessionMaintenanceService:
         now = time.time()
         threshold = settings.idle_minutes * 60
         protected = await self._protected_keys()
-        targets: list[str] = []
+        scanned: list[tuple[str, str, int]] = []
         for row in rows:
             if row.key in archives or row.key in protected or self._is_active(row):
                 continue
@@ -375,20 +402,39 @@ class SessionMaintenanceService:
             evaluated = await self._evaluate_turns(row.key, max_count=settings.max_turns + 1)
             if evaluated is None:
                 continue
-            turns = evaluated[0]
+            turns, _, generation, revision = evaluated
             if not 1 <= turns <= settings.max_turns:
                 continue
-            targets.append(row.key)
-        if not targets:
+            scanned.append((row.key, generation, revision))
+        if not scanned:
             return []
-        # Recheck protections immediately before the sidebar write commits.
+        # Recheck every scan result against the freshest snapshot right before
+        # writing: another session may have gained activity while this pass ran.
         protected = await self._protected_keys()
-        latest = {row.key: row for row in (await self._rows())[0]}
-        targets = [
-            key for key in targets
-            if key not in protected and key not in archives
-            and key in latest and not self._is_active(latest[key])
-        ]
+        latest_rows, latest_archives, _ = await self._rows()
+        latest = {row.key: row for row in latest_rows}
+        now = time.time()
+        targets: list[str] = []
+        for key, generation, revision in scanned:
+            row = latest.get(key)
+            if (
+                row is None or key in protected or key in latest_archives
+                or self._is_active(row)
+            ):
+                continue
+            started = max(row.activity_at, row.unarchived_at)
+            if not started or now - started <= threshold:
+                continue
+            evaluated = await self._evaluate_turns(key, max_count=settings.max_turns + 1)
+            if evaluated is None:
+                continue
+            turns, _, current_generation, current_revision = evaluated
+            if (
+                current_generation != generation or current_revision != revision
+                or not 1 <= turns <= settings.max_turns
+            ):
+                continue
+            targets.append(key)
         if not targets:
             return []
         archived = await self._sidebar.archive_automatically(targets)
@@ -587,6 +633,9 @@ class SessionMaintenanceService:
             if candidate is None:
                 skipped.append(key)
                 continue
+            if await self._delete_blocked(key):
+                skipped.append(key)
+                continue
             try:
                 ok, removed_keys = await self._state.delete_with_removed(
                     key,
@@ -634,13 +683,20 @@ class SessionMaintenanceService:
             raise ValueError("missing batch_id")
         if action == "session_cleanup.claim_notice":
             return await self.claim_notice(batch_id)
-        keys = payload.get("keys")
-        if not isinstance(keys, list) or any(not isinstance(key, str) or not key.strip() for key in keys):
+        raw_keys = payload.get("keys")
+        if not isinstance(raw_keys, list):
+            raise ValueError("invalid cleanup keys")
+        raw_list = cast(list[object], raw_keys)
+        keys = [
+            item.strip() for item in raw_list
+            if isinstance(item, str) and item.strip()
+        ]
+        if len(keys) != len(raw_list):
             raise ValueError("invalid cleanup keys")
         if action == "session_cleanup.skip":
-            return await self.skip(batch_id, [key.strip() for key in keys])
+            return await self.skip(batch_id, keys)
         if action == "session_cleanup.delete":
-            return await self.delete(batch_id, [key.strip() for key in keys])
+            return await self.delete(batch_id, keys)
         raise ValueError("unknown cleanup action")
 
     async def run_periodic(
@@ -677,16 +733,16 @@ class SessionMaintenanceService:
         if settings.auto_archive and settings.cleanup_notice:
             batch_id = maintenance_batch_id()
             candidates, _ = await self._cleanup_candidates(settings, batch_id)
-            signal = (batch_id, len(candidates))
-            if candidates and signal != self._signal:
+            # Compare the key set, not just the count: one candidate leaving and
+            # another joining keeps the count but still needs a page refresh.
+            signal = (batch_id, tuple(sorted(item.key for item in candidates)))
+            if signal != self._signal:
                 self._signal = signal
                 await broadcast(
                     "session_cleanup_updated",
                     batch_id=batch_id,
                     candidate_count=len(candidates),
                 )
-            elif not candidates:
-                self._signal = None
 
 
 def _decode_batch(raw: str | None) -> dict[str, Any] | None:

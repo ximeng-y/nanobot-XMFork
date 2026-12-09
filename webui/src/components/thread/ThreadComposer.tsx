@@ -1832,7 +1832,9 @@ export function ThreadComposer({
   );
 
   const attachButtonDisabled = interactionDisabled || !attachmentLimits || full;
-  const showVoiceButton = Boolean(onTranscribeAudio) && (
+  // A cancelable upload outranks the voice branch: Stop must stay reachable
+  // while transcription or a remounted draft would otherwise own the button.
+  const showVoiceButton = Boolean(onTranscribeAudio) && !pendingAttachmentSend && (
     voiceRecorder.state !== "idle"
     || (!hasComposerContent && images.length === 0 && !isStreaming && !modelNeedsSetup)
   );

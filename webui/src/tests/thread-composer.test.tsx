@@ -3280,6 +3280,44 @@ describe("ThreadComposer", () => {
     expect(onStop).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps stop available while a pending upload overlaps voice transcription", async () => {
+    mockVoiceRecorder();
+    let resolveTranscription: (text: string) => void = () => {};
+    const onTranscribeAudio = vi.fn(() => new Promise<string>((resolve) => {
+      resolveTranscription = resolve;
+    }));
+    const onStop = vi.fn();
+    const { rerender } = render(
+      <ThreadComposer
+        onSend={vi.fn()}
+        onStop={onStop}
+        onTranscribeAudio={onTranscribeAudio}
+        placeholder="Type your message..."
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    await waitForVoiceCapture();
+    fireEvent.click(screen.getByRole("button", { name: "Stop recording" }));
+
+    // Sending the existing draft starts an upload while transcription is still
+    // running; the upload must remain interruptible through the primary button.
+    rerender(
+      <ThreadComposer
+        onSend={vi.fn()}
+        onStop={onStop}
+        onTranscribeAudio={onTranscribeAudio}
+        pendingAttachmentSend
+        placeholder="Type your message..."
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Transcribing..." })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Stop response" }));
+
+    expect(onStop).toHaveBeenCalledTimes(1);
+    await act(async () => resolveTranscription("voice"));
+  });
+
   it("switches the primary action from Stop to Send while streaming once the user types", () => {
     const onSend = vi.fn();
     const onStop = vi.fn();

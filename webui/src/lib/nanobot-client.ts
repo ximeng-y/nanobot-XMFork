@@ -267,6 +267,8 @@ export class NanobotClient {
   private socket: WebSocket | null = null;
   private upload: UploadCapability | null = null;
   private receipts = new DeliveryReceipts();
+  /** Attachment uploads still cancelable by a user stop, keyed by chat then turn. */
+  private readonly pendingAttachmentSends = new Map<string, Map<string, AbortController>>();
   private statusHandlers = new Set<StatusHandler>();
   private runtimeModelHandlers = new Set<RuntimeModelHandler>();
   private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
@@ -438,6 +440,33 @@ export class NanobotClient {
   /** End the local optimistic run without confirming gateway cancellation. */
   finishRunLocally(chatId: string): void {
     this.applyRunEffects(this.runs.transition({ kind: "local-stop", chatId }));
+  }
+
+  /**
+   * Cancel this chat's attachment uploads that have not reached submission.
+   * Returns the turns actually interrupted, so callers can drop their local rows.
+   */
+  cancelPendingAttachmentSends(chatId: string): string[] {
+    const pending = this.pendingAttachmentSends.get(chatId);
+    if (!pending || pending.size === 0) return [];
+    this.pendingAttachmentSends.delete(chatId);
+    const turnIds = Array.from(pending.keys());
+    for (const controller of pending.values()) controller.abort();
+    return turnIds;
+  }
+
+  private trackAttachmentSend(chatId: string, turnId: string, controller: AbortController): void {
+    const pending = this.pendingAttachmentSends.get(chatId) ?? new Map<string, AbortController>();
+    pending.set(turnId, controller);
+    this.pendingAttachmentSends.set(chatId, pending);
+  }
+
+  /** Submission or failure ends cancelability; a receipt wait is not an upload. */
+  private releaseAttachmentSend(chatId: string, turnId: string, controller: AbortController): void {
+    const pending = this.pendingAttachmentSends.get(chatId);
+    if (pending?.get(turnId) !== controller) return;
+    pending.delete(turnId);
+    if (pending.size === 0) this.pendingAttachmentSends.delete(chatId);
   }
 
   updateMaxFrameBytes(maxFrameBytes?: number): void {
@@ -953,10 +982,11 @@ export class NanobotClient {
     await this.requestMutation("background.update", { reference: attachment.reference });
   }
 
+  /** ``false`` means the user interrupted the upload before the message was submitted. */
   async sendAttachments(
     chatId: string, content: string, media: OutboundMedia[],
     options?: Parameters<NanobotClient["sendMessage"]>[3],
-  ): Promise<void> {
+  ): Promise<void | false> {
     const socket = this.socket;
     const capability = this.upload;
     const turnId = options?.turnId ?? crypto.randomUUID();
@@ -966,10 +996,20 @@ export class NanobotClient {
       kind: "submit", chatId, turnId,
       role: options?.startsNewRun === false ? "supplement" : "candidate-owner",
     }));
+    // Registered only for the upload phase so a stop cannot cancel an accepted message.
+    const upload = new AbortController();
+    this.trackAttachmentSend(chatId, turnId, upload);
     try {
-      const references = await uploadAttachments(media, capability,
-        typeof window !== "undefined" ? window.location.href : this.currentUrl,
-        stillConnected);
+      let references: AttachmentReference[];
+      try {
+        references = await uploadAttachments(media, capability,
+          typeof window !== "undefined" ? window.location.href : this.currentUrl,
+          stillConnected, upload.signal);
+      } finally {
+        this.releaseAttachmentSend(chatId, turnId, upload);
+      }
+      // The upload finished, but the user interrupted before submission.
+      if (upload.signal.aborted) throw new Error("Attachment send cancelled");
       if (!stillConnected()) throw new Error("Connection changed during attachment send");
       await this.receipts.wait(turnId, () => {
         if (!this.sendMessage(chatId, content, references, { ...options, turnId })) {
@@ -978,6 +1018,8 @@ export class NanobotClient {
       });
     } catch (error) {
       this.applyRunEffects(this.runs.transition({ kind: "reject", chatId, turnId }));
+      // A user stop is a local withdrawal, not an upload failure.
+      if (upload.signal.aborted) return false;
       this.emitError({ kind: "turn_rejected", chatId, turnId, detail: "attachment_rejected",
         reason: error instanceof Error ? error.message : "Attachment send failed" });
       throw error;

@@ -2269,7 +2269,9 @@ export function ThreadComposer({
                   <Button
                     type={showVoiceButton || showStopButton || requiresModelSetup ? "button" : "submit"}
                     size="icon"
-                    disabled={showVoiceButton ? voiceRecorder.buttonDisabled : showStopButton ? interactionDisabled : !canSend && !canOpenModelSettings}
+                    // Stop stays clickable while a send is pending: a large attachment
+                    // upload must remain interruptible through the same entry point.
+                    disabled={showVoiceButton ? voiceRecorder.buttonDisabled : showStopButton ? !!disabled : !canSend && !canOpenModelSettings}
                     aria-label={
                       showVoiceButton
                         ? voiceButtonLabel

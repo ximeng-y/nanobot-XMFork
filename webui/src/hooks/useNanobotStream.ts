@@ -94,7 +94,8 @@ export interface SendOptions {
 }
 
 export interface SubmittedTurn {
-  delivery?: Promise<void>;
+  /** Resolves ``false`` only when a user stop cancelled a pending attachment upload. */
+  delivery?: Promise<void | false>;
   turnId: string;
   userMessageId: string;
   sideChannel: boolean;
@@ -1229,17 +1230,30 @@ export function useNanobotStream(
     flushPendingStreamEvents();
     setLiveInputs(null);
     setRetryStatus(null);
+    // Attachments still uploading never reached the gateway; drop their local rows
+    // so the composer keeps the draft instead of showing a stuck "sending" bubble.
+    const cancelled = new Set(client.cancelPendingAttachmentSends(chatId));
     setMessages((prev) => {
-      const settled = prev.map((m) => ({ ...m, isStreaming: false }));
+      const base = cancelled.size
+        ? prev.filter((m) => !(m.role === "user" && m.turnId !== undefined && cancelled.has(m.turnId)))
+        : prev;
+      const settled = base.map((m) => ({ ...m, isStreaming: false }));
       const projection = resetThreadProjectionCursor(transcriptRef.current.projection, settled);
       const modelRequests = new Map(projection.modelRequests);
       for (const [turn, snapshot] of modelRequests) modelRequests.set(turn, { ...snapshot, ended: true });
       transcriptRef.current.projection = { ...projection, modelRequests };
+      if (cancelled.size > 0) {
+        for (const turnId of cancelled) {
+          transcriptRef.current.sideChannelTurnIds.delete(turnId);
+          transcriptRef.current.rejectTurn(turnId);
+        }
+        setExecSourceMessages(settled);
+      }
       return settled;
     });
     client.finishRunLocally(chatId);
     client.sendMessage(chatId, "/stop");
-  }, [chatId, clearActivitySegment, client, flushPendingStreamEvents, setMessages]);
+  }, [chatId, clearActivitySegment, client, flushPendingStreamEvents, setExecSourceMessages, setMessages]);
 
   const transcribeAudio = useCallback(
     (dataUrl: string, options?: { durationMs?: number }) =>

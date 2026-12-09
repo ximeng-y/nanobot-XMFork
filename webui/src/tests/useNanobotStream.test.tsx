@@ -109,6 +109,7 @@ function fakeClient() {
       }),
       requestMutation,
       finishRunLocally: vi.fn(lifecycle.finishRunLocally.bind(lifecycle)),
+      cancelPendingAttachmentSends: vi.fn(() => [] as string[]),
       newChat: vi.fn(), forkChat: vi.fn(), attach: vi.fn(),
       connect: vi.fn(), close: vi.fn(), updateUrl: vi.fn(),
     },

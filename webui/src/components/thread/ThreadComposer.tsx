@@ -1832,9 +1832,11 @@ export function ThreadComposer({
   );
 
   const attachButtonDisabled = interactionDisabled || !attachmentLimits || full;
+  // An upload can still be cancelled after the composer was cleared (queued
+  // guidance sent immediately), so voice must not take over the primary button.
   const showVoiceButton = Boolean(onTranscribeAudio) && (
     voiceRecorder.state !== "idle"
-    || (!hasComposerContent && images.length === 0 && !isStreaming && !modelNeedsSetup)
+    || (!hasComposerContent && images.length === 0 && !isStreaming && !pendingAttachmentSend && !modelNeedsSetup)
   );
   const voiceRecordingStatusLabel = t("thread.composer.voice.recordingStatus", {
     time: voiceRecorder.elapsedLabel,

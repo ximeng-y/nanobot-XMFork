@@ -4,9 +4,10 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -39,6 +40,24 @@ ARCHIVE_SOURCE_MANUAL = "manual"
 ARCHIVE_SOURCE_AUTO = "auto"
 _ARCHIVE_SOURCES = frozenset({ARCHIVE_SOURCE_MANUAL, ARCHIVE_SOURCE_AUTO})
 
+
+@dataclass(frozen=True, slots=True)
+class ArchiveExpectation:
+    """Session facts a caller validated before asking for an automatic archive.
+
+    Automatic archiving scans many sessions, so the snapshot that justified one
+    target may be stale by the time the write runs. Comparing the reviewed
+    activity and history versions inside the write transaction keeps a session
+    that just became active out of the archive.
+    """
+    generation: str
+    history_revision: int
+    visible_updated_at: str | None
+    updated_at: str | None
+    history_updated_at_ms: int
+    unarchived_at: str | None
+
+
 # The expression below defines the v6 partial index and must stay stable for upgrades.
 _SUBAGENT_ORIGIN = "origin_turn_id"
 _SUBAGENT_PARENT = f"json_extract(metadata, '$.{PARENT_SESSION_KEY}')"
@@ -64,6 +83,10 @@ def _object(value: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("stored session record must be an object")
     return cast(dict[str, Any], parsed)
+
+
+def _text_or_none(value: object) -> str | None:
+    return None if value is None else str(value)
 
 
 def _create_schema_v1(db: sqlite3.Connection) -> None:
@@ -840,9 +863,20 @@ class SqliteSessionStore:
             return sorted(target)
 
     def apply_archive_changes(
-        self, add: Sequence[str], remove: Sequence[str], *, source: str,
+        self,
+        add: Sequence[str],
+        remove: Sequence[str],
+        *,
+        source: str,
+        expected: Mapping[str, ArchiveExpectation] | None = None,
     ) -> list[str]:
-        """Apply explicit memberships without rewriting existing archive provenance."""
+        """Apply explicit memberships without rewriting existing archive provenance.
+
+        ``expected`` re-validates automatic targets inside this transaction: a
+        session whose activity, unarchive time, generation, or durable history
+        revision moved since the caller reviewed it is skipped instead of
+        archived from stale facts.
+        """
         if source not in _ARCHIVE_SOURCES:
             raise ValueError("unsupported archive source")
         with self.transaction() as db:
@@ -853,13 +887,18 @@ class SqliteSessionStore:
             requested_add = [
                 key for key in dict.fromkeys(add) if key not in current
             ]
-            valid = {
-                row[0]
-                for row in db.execute(
-                    "SELECT key FROM sessions WHERE key IN (SELECT value FROM json_each(?))",
-                    (_encode(requested_add),),
-                )
-            } if requested_add else set()
+            if expected is not None:
+                valid = set(self._unchanged_archive_targets(db, requested_add, expected))
+            elif requested_add:
+                valid = {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT key FROM sessions WHERE key IN (SELECT value FROM json_each(?))",
+                        (_encode(requested_add),),
+                    )
+                }
+            else:
+                valid = set()
             now = datetime.now().isoformat()
             db.executemany(
                 "INSERT INTO session_archives (key, archived_at, source) VALUES (?, ?, ?)",
@@ -869,6 +908,40 @@ class SqliteSessionStore:
             db.executemany("DELETE FROM session_archives WHERE key=?", ((key,) for key in removed))
             self._stamp_unarchived(db, removed, now)
             return sorted((current - set(removed)) | (set(requested_add) & valid))
+
+    @staticmethod
+    def _unchanged_archive_targets(
+        db: sqlite3.Connection,
+        keys: Sequence[str],
+        expected: Mapping[str, ArchiveExpectation],
+    ) -> list[str]:
+        if not keys:
+            return []
+        rows = db.execute(
+            """SELECT sessions.key, sessions.generation, sessions.visible_updated_at,
+                      sessions.updated_at, coalesce(history_heads.updated_at_ms, 0),
+                      sessions.unarchived_at, coalesce(history_heads.revision, -1)
+               FROM sessions
+               LEFT JOIN history_heads ON history_heads.session_key = sessions.key
+               WHERE sessions.key IN (SELECT value FROM json_each(?))""",
+            (_encode(list(keys)),),
+        )
+        matched: list[str] = []
+        for key, generation, visible, updated, millis, unarchived, revision in rows:
+            want = expected.get(str(key))
+            if want is None:
+                continue
+            if (
+                str(generation) != want.generation
+                or int(revision) != want.history_revision
+                or _text_or_none(visible) != want.visible_updated_at
+                or _text_or_none(updated) != want.updated_at
+                or int(millis) != want.history_updated_at_ms
+                or _text_or_none(unarchived) != want.unarchived_at
+            ):
+                continue
+            matched.append(str(key))
+        return matched
 
     @staticmethod
     def _stamp_unarchived(

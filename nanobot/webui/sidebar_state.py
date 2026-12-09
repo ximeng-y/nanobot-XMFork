@@ -12,7 +12,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -20,7 +20,11 @@ from typing import TYPE_CHECKING, Any, cast
 from loguru import logger
 
 from nanobot.config.paths import get_webui_dir
-from nanobot.session.sqlite_store import ARCHIVE_SOURCE_AUTO, ARCHIVE_SOURCE_MANUAL
+from nanobot.session.sqlite_store import (
+    ARCHIVE_SOURCE_AUTO,
+    ARCHIVE_SOURCE_MANUAL,
+    ArchiveExpectation,
+)
 from nanobot.utils.cancellation import shield_and_drain
 
 if TYPE_CHECKING:
@@ -416,15 +420,24 @@ class WebUISidebarState:
                 self._write_snapshot(raw, archive_changes=archive_changes),
             )
 
-    async def archive_automatically(self, keys: list[str]) -> list[str]:
+    async def archive_automatically(
+        self,
+        keys: list[str],
+        *,
+        expected: Mapping[str, ArchiveExpectation] | None = None,
+    ) -> list[str]:
         """Add automatic archive memberships, rechecking pins in the sidebar owner."""
         if self._sessions is None:
             return []
         async with self._lock:
             await self._readers_drained.wait()
-            return await shield_and_drain(self._archive_automatically(keys))
+            return await shield_and_drain(self._archive_automatically(keys, expected))
 
-    async def _archive_automatically(self, keys: list[str]) -> list[str]:
+    async def _archive_automatically(
+        self,
+        keys: list[str],
+        expected: Mapping[str, ArchiveExpectation] | None,
+    ) -> list[str]:
         assert self._sessions is not None
         await ensure_webui_archives_imported(self._sessions)
         preferences = await asyncio.to_thread(read_webui_sidebar_state)
@@ -433,7 +446,7 @@ class WebUISidebarState:
         if not targets:
             return await self._sessions.archived_keys()
         return await self._sessions.apply_archive_changes(
-            targets, [], source=ARCHIVE_SOURCE_AUTO,
+            targets, [], source=ARCHIVE_SOURCE_AUTO, expected=expected,
         )
 
     async def _write_snapshot(

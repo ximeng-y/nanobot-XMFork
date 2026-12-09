@@ -25,7 +25,11 @@ from nanobot.session.manager import (
     fork_session_at_node,
 )
 from nanobot.session.memory_settings import SESSION_MEMORY_METADATA_KEY
-from nanobot.session.sqlite_store import SessionConflictError, SqliteSessionStore
+from nanobot.session.sqlite_store import (
+    ArchiveExpectation,
+    SessionConflictError,
+    SqliteSessionStore,
+)
 from nanobot.session.types import PARENT_SESSION_KEY, SessionTypes
 from nanobot.utils.cancellation import shield_and_drain
 
@@ -982,14 +986,21 @@ class SessionState:
         )
 
     async def apply_archive_changes(
-        self, add: Sequence[str], remove: Sequence[str], *, source: str,
+        self,
+        add: Sequence[str],
+        remove: Sequence[str],
+        *,
+        source: str,
+        expected: Mapping[str, ArchiveExpectation] | None = None,
     ) -> list[str]:
         """Commit explicit archive memberships with their provenance."""
         added = list(dict.fromkeys(add))
         removed = list(dict.fromkeys(remove))
         return await self._execute(
             None,
-            lambda: self._store.apply_archive_changes(added, removed, source=source),
+            lambda: self._store.apply_archive_changes(
+                added, removed, source=source, expected=expected,
+            ),
             operation_name="apply_archive_changes",
         )
 
@@ -1275,6 +1286,7 @@ class SessionState:
         expected_revision: int | None = None,
         expected_history_revision: int | None = None,
         expected_archive: tuple[str, str] | None = None,
+        protected: Callable[[str], bool] | None = None,
     ) -> tuple[bool, set[str]]:
         def delete() -> tuple[bool, set[str]]:
             def write() -> tuple[bool, set[str]]:
@@ -1283,6 +1295,11 @@ class SessionState:
                     session is None or session.generation != expected_generation
                 ):
                     raise SessionConflictError("delete belongs to a replaced session")
+                # Callers own protections the store cannot see, such as an open
+                # pane. Evaluate them here, while the write is committing, so a
+                # pane opened after the batch was rendered still wins.
+                if protected is not None and protected(key):
+                    raise SessionConflictError("session is protected from deletion")
                 if expected_revision is not None or expected_history_revision is not None:
                     versions = self._store.read_versions(key)
                     if versions is None or (

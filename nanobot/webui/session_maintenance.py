@@ -24,7 +24,11 @@ from nanobot.session.conversation import ConversationTree, MessageNode
 from nanobot.session.display_history import HistoryReader
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.manager import message_preview_text
-from nanobot.session.sqlite_store import ARCHIVE_SOURCE_AUTO, SessionConflictError
+from nanobot.session.sqlite_store import (
+    ARCHIVE_SOURCE_AUTO,
+    ArchiveExpectation,
+    SessionConflictError,
+)
 from nanobot.session.summary import is_summary_checkpoint
 from nanobot.session.webui_turns import latest_live_websocket_turn
 from nanobot.webui.session_identity import (
@@ -113,6 +117,12 @@ class _SessionRow:
     metadata: Mapping[str, Any]
     activity_at: float
     unarchived_at: float
+    # Raw activity and unarchive inputs, compared again when an automatic
+    # archive writes so a session that just became active is skipped.
+    visible_updated_at: str | None
+    updated_at: str | None
+    history_updated_at_ms: int
+    unarchived_raw: str | None
 
 
 @dataclass(frozen=True)
@@ -268,7 +278,7 @@ class SessionMaintenanceService:
         self._attachments = attachments
         self._subagents = subagent_manager
         self._log = log
-        self._signal: tuple[str, tuple[str, ...]] | None = None
+        self._signal: tuple[str, bool, tuple[str, ...]] | None = None
 
     @property
     def _state(self) -> Any:
@@ -323,13 +333,23 @@ class SessionMaintenanceService:
             if not isinstance(title, str):
                 raw_title = row.get("title")
                 title = raw_title if isinstance(raw_title, str) else ""
+            visible = row.get("visible_updated_at")
+            updated = row.get("updated_at")
+            millis = row.get("history_updated_at_ms")
+            unarchived = row.get("unarchived_at")
             rows.append(_SessionRow(
                 key=key,
                 chat_id=chat_id,
                 title=title,
                 metadata=cast(dict[str, Any], metadata),
                 activity_at=_activity_at(row),
-                unarchived_at=_timestamp(row.get("unarchived_at")),
+                unarchived_at=_timestamp(unarchived),
+                visible_updated_at=visible if isinstance(visible, str) else None,
+                updated_at=updated if isinstance(updated, str) else None,
+                history_updated_at_ms=(
+                    millis if isinstance(millis, int) and not isinstance(millis, bool) else 0
+                ),
+                unarchived_raw=unarchived if isinstance(unarchived, str) else None,
             ))
         return rows, cast(dict[str, tuple[str, str]], snapshot["archives"]), cast(str | None, snapshot["cleanup"])
 
@@ -358,16 +378,36 @@ class SessionMaintenanceService:
         return bool(self._automations is not None and self._automations.session_jobs(key))
 
     async def _delete_blocked(self, key: str) -> bool:
-        """Recheck protections that may change after the batch was rendered.
+        """Recheck protections the synchronous delete predicate cannot read.
 
-        Generation, history, and archive checks inside the delete transaction do
-        not cover opening a pane, pinning, resuming, or binding an automation, so
-        each target is rechecked immediately before its own delete commit.
+        Journals live in the session store and subagent tasks belong to the
+        event loop, so both are re-checked here before the loop queues each
+        delete. Pane, pin, and automation protections are re-read inside the
+        delete transaction itself.
         """
-        if key in await self._protected_keys() or self._has_automations(key):
+        if (
+            self._subagents is not None
+            and self._subagents.get_running_count_by_session(key) > 0
+        ):
             return True
-        row = next((item for item in (await self._rows())[0] if item.key == key), None)
-        return row is None or self._is_active(row)
+        journaled = await self._state.recovery_candidates(WEBUI_SESSION_STORAGE_PREFIX)
+        return any(candidate == key for candidate, _ in journaled)
+
+    def _delete_protected(self, key: str) -> bool:
+        """Protection predicate the delete transaction evaluates while committing.
+
+        Reading this before queueing the delete left a window in which another
+        client could open or pin the session, or bind an automation to it, and
+        the delete still committed. The store calls this inside its write
+        transaction, so any such change that already reached the gateway wins.
+        """
+        if key in self._views.open_session_keys() or self._has_automations(key):
+            return True
+        pinned = read_webui_sidebar_state().get("pinned_keys")
+        if isinstance(pinned, list) and key in cast(list[object], pinned):
+            return True
+        chat_id = webui_chat_id(key)
+        return chat_id is not None and latest_live_websocket_turn(chat_id) is not None
 
     async def _evaluate_turns(
         self, key: str, *, max_count: int | None, preview_turns: int = 0,
@@ -414,7 +454,7 @@ class SessionMaintenanceService:
         latest_rows, latest_archives, _ = await self._rows()
         latest = {row.key: row for row in latest_rows}
         now = time.time()
-        targets: list[str] = []
+        targets: dict[str, ArchiveExpectation] = {}
         for key, generation, revision in scanned:
             row = latest.get(key)
             if (
@@ -434,10 +474,22 @@ class SessionMaintenanceService:
                 or not 1 <= turns <= settings.max_turns
             ):
                 continue
-            targets.append(key)
+            # The write runs after this loop, so carry the reviewed activity and
+            # history versions into it: another session's scan or a new reply can
+            # still land in between.
+            targets[key] = ArchiveExpectation(
+                generation=current_generation,
+                history_revision=current_revision,
+                visible_updated_at=row.visible_updated_at,
+                updated_at=row.updated_at,
+                history_updated_at_ms=row.history_updated_at_ms,
+                unarchived_at=row.unarchived_raw,
+            )
         if not targets:
             return []
-        archived = await self._sidebar.archive_automatically(targets)
+        archived = await self._sidebar.archive_automatically(
+            list(targets), expected=targets,
+        )
         added = [key for key in targets if key in set(archived)]
         return added
 
@@ -642,6 +694,7 @@ class SessionMaintenanceService:
                     expected_generation=candidate.generation,
                     expected_history_revision=candidate.history_revision,
                     expected_archive=candidate.archive,
+                    protected=self._delete_protected,
                 )
             except SessionConflictError:
                 skipped.append(key)
@@ -730,19 +783,21 @@ class SessionMaintenanceService:
                     await broadcast("sidebar_state_updated", state=state)
                 except Exception:
                     self._log.exception("Failed to broadcast automatic archives")
-        if settings.auto_archive and settings.cleanup_notice:
-            batch_id = maintenance_batch_id()
-            candidates, _ = await self._cleanup_candidates(settings, batch_id)
-            # Compare the key set, not just the count: one candidate leaving and
-            # another joining keeps the count but still needs a page refresh.
-            signal = (batch_id, tuple(sorted(item.key for item in candidates)))
-            if signal != self._signal:
-                self._signal = signal
-                await broadcast(
-                    "session_cleanup_updated",
-                    batch_id=batch_id,
-                    candidate_count=len(candidates),
-                )
+        # The signal carries the enabled switches as well: pausing cleanup must
+        # reach an open page so it clears its candidates and disables deletion.
+        enabled = settings.auto_archive and settings.cleanup_notice
+        batch_id = maintenance_batch_id()
+        candidates, _ = await self._cleanup_candidates(settings, batch_id)
+        # Compare the key set, not just the count: one candidate leaving and
+        # another joining keeps the count but still needs a page refresh.
+        signal = (batch_id, enabled, tuple(sorted(item.key for item in candidates)))
+        if signal != self._signal:
+            self._signal = signal
+            await broadcast(
+                "session_cleanup_updated",
+                batch_id=batch_id,
+                candidate_count=len(candidates),
+            )
 
 
 def _decode_batch(raw: str | None) -> dict[str, Any] | None:

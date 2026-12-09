@@ -2170,9 +2170,10 @@ function Shell({
     : [];
   // Protect only sessions actually rendered in the chat view. The gateway keys
   // views by chat ID, not by the full `websocket:` session key. Settings,
-  // cleanup, remote management and hidden threads release the claim.
+  // cleanup, remote management, hidden threads and a remote host release the
+  // claim: the local panels stay mounted but no longer show those sessions.
   const sessionViewChatIds = useMemo(() => {
-    if (view !== "chat" || temporaryChatActive || managingConnections) return [];
+    if (view !== "chat" || temporaryChatActive || managingConnections || !localActive) return [];
     const chatIds = paneChromeEnabled
       ? workbenchPaneSessions.map((session) => session.chatId)
       : activeKey && activeSession ? [activeSession.chatId] : [];
@@ -2180,6 +2181,7 @@ function Shell({
   }, [
     activeKey,
     activeSession,
+    localActive,
     managingConnections,
     paneChromeEnabled,
     temporaryChatActive,

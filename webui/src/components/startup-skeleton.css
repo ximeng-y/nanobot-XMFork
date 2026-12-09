@@ -115,7 +115,7 @@ html.dark .startup-composer-surface { background: hsl(0 0% 22%); box-shadow: ins
 .startup-workspace { width: 112px; }
 .startup-access { width: 88px; }
 .startup-model { width: 88px; }
-.startup-workspace-row { display: flex; align-items: center; height: 28px; margin-top: 4px; padding: 0 8px; padding-inline-start: calc(var(--composer-footer-inset) + var(--composer-action-margin) + (var(--composer-action-size) - 0.875rem) / 2 - 0.5rem); }
+.startup-workspace-row { display: flex; align-items: center; height: 32px; margin-top: 4px; padding: 0 8px; padding-inline-start: calc(var(--composer-footer-inset) + var(--composer-action-margin) + (var(--composer-action-size) - 0.875rem) / 2 - 0.5rem); }
 @media (pointer: coarse) {
   .startup-composer { --composer-action-size: 2.75rem; }
   .startup-workspace-row { height: 44px; }

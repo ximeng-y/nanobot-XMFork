@@ -84,7 +84,7 @@ export function BotSelector({
           data-testid="bot-selector"
           aria-label={t("thread.composer.bot.selectorAria", { name: selectedName })}
           className={cn(
-            "thread-composer-bot inline-flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted-foreground outline-none transition-colors",
+            "thread-composer-bot touch-target inline-flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted-foreground outline-none transition-colors",
             "hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-55",
           )}
         >

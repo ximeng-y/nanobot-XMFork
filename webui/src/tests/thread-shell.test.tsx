@@ -720,9 +720,13 @@ describe("ThreadShell", () => {
       settingsSnapshot={settings}
     />);
     const { rerender } = render(view(null, false));
-    fireEvent.click(await screen.findByRole("button", { name: "Default" }));
-    fireEvent.click(await screen.findByRole("option", { name: /^fast\b/i }));
-    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "Pending first draft" } });
+    const input = screen.getByLabelText("Message input");
+    // 等 composer 首帧自动聚焦完成，否则它会在模型菜单打开后抢走焦点并关闭菜单。
+    await waitFor(() => expect(input).toHaveFocus());
+    await user.click(screen.getByRole("button", { name: "Default" }));
+    await user.click(await screen.findByRole("option", { name: /^fast\b/i }));
+    expect(await screen.findByText("Model: fast")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "Pending first draft" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     expect(onCreateChat).toHaveBeenCalledWith(
       null, "Pending first draft", "fast", { botId: "research", accessMode: "restricted" },

@@ -44,22 +44,28 @@ for (const width of [1280, 390]) for (const variant of ["hero", "thread", "locke
 }
 
 
-test("a visible permission hint stays above the composer as a locked-thread draft grows", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 600 });
+test("a visible permission hint flips above a locked-thread draft that fills the space below", async ({ page }) => {
+  // At this width the composer docks to the viewport bottom, so the hint no
+  // longer fits under the permission button.
+  await page.setViewportSize({ width: 600, height: 600 });
   await page.goto("/browser/fixture.html?case=mobile-chat-layout&no-context");
   const input = page.getByRole("textbox", { name: "Message input" });
   const hint = page.locator("[data-radix-popper-content-wrapper] > [data-state]");
-  await input.fill("Keep this draft visible.");
+  const longDraft = "Keep this draft visible." + "\nKeep this draft visible.".repeat(12);
+  await input.fill(longDraft);
+  await expect(input).toHaveValue(longDraft);
+  // The grown composer leaves no room below the permission button, so the hint
+  // has to open above the whole composer instead of over the draft.
   await page.locator(".thread-composer-access").hover();
   await expect(hint).toBeVisible();
   await expect(hint).toHaveAttribute("data-side", "top");
-  await page.keyboard.insertText("\nKeep this draft visible.".repeat(12));
-  await expect(input).toHaveValue("Keep this draft visible." + "\nKeep this draft visible.".repeat(12));
   await expect.poll(async () => {
     const bounds = (await hint.boundingBox())!;
     const composer = (await page.locator(".thread-composer-form").boundingBox())!;
     return composer.y - bounds.y - bounds.height;
   }).toBeGreaterThanOrEqual(7);
   const bounds = (await hint.boundingBox())!;
+  const editor = (await input.boundingBox())!;
+  expect(bounds.y + bounds.height).toBeLessThanOrEqual(editor.y);
   expect(bounds.y).toBeGreaterThanOrEqual(0);
 });

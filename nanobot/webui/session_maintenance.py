@@ -380,7 +380,14 @@ class SessionMaintenanceService:
         return False
 
     def _has_automations(self, key: str) -> bool:
-        return bool(self._automations is not None and self._automations.session_jobs(key))
+        if self._automations is None:
+            return False
+        cron = self._automations.cron_service
+        if cron is not None and cron.list_bound_cron_jobs_for_session(key, include_disabled=True):
+            return True
+        # 候选扫描不等待触发器文件锁；锁忙时也按受保护处理。
+        with self._delete_protection_guard(key) as protected:
+            return protected
 
     async def _delete_blocked(self, key: str) -> bool:
         """Recheck protections the synchronous delete predicate cannot read.
@@ -398,7 +405,7 @@ class SessionMaintenanceService:
         journaled = await self._state.recovery_candidates(WEBUI_SESSION_STORAGE_PREFIX)
         if any(candidate == key for candidate, _ in journaled):
             return True
-        return self._automations is not None and self._automations.has_local_trigger(key)
+        return False
 
     def _delete_protected(self, key: str) -> bool:
         """Protection predicate the delete transaction evaluates while committing.

@@ -420,11 +420,6 @@ class SessionMaintenanceService:
             return True
         if key in self._views.open_session_keys():
             return True
-        if (
-            self._subagents is not None
-            and self._subagents.get_running_count_by_session(key) > 0
-        ):
-            return True
         chat_id = webui_chat_id(key)
         return chat_id is not None and latest_live_websocket_turn(chat_id) is not None
 

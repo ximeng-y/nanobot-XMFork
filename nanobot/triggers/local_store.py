@@ -5,7 +5,7 @@ import os
 import secrets
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, cast
@@ -118,7 +118,7 @@ class LocalTriggerStore:
             return self._find_unlocked(self._load_triggers_unlocked(), trigger_id)
 
     @contextmanager
-    def session_delete_protection(self, session_key: str) -> Iterator[bool]:
+    def session_delete_protection(self, session_key: str) -> Generator[bool, None, None]:
         """删除提交期间保持文件锁；锁忙或存在绑定时保留会话。"""
         self._ensure_dirs()
         try:

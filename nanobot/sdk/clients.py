@@ -94,23 +94,23 @@ class MemoryClient:
     """Long-term memory helpers exposed through ``bot.memory``."""
 
     def __init__(self, loop: AgentLoop) -> None:
-        self._loop = loop
+        self._store = loop.consolidator.store
 
     def read(self) -> str:
         """Read ``memory/MEMORY.md``."""
-        return self._loop.context.memory.read_memory()
+        return self._store.read_memory()
 
     def write(self, text: str) -> None:
         """Overwrite ``memory/MEMORY.md``."""
-        self._loop.context.memory.write_memory(text)
+        self._store.write_memory(text)
 
     def append_history(self, text: str, *, session_key: str | None = None) -> int:
         """Append one entry to ``memory/history.jsonl`` and return its cursor."""
-        return self._loop.context.memory.append_history(text, session_key=session_key)
+        return self._store.append_history(text, session_key=session_key)
 
     def read_history(self, *, session_key: str | None = None) -> list[dict[str, Any]]:
         """Read memory history entries, optionally filtered by session."""
-        entries = self._loop.context.memory.read_unprocessed_history(since_cursor=0)
+        entries = self._store.read_unprocessed_history(since_cursor=0)
         if session_key is not None:
             entries = [entry for entry in entries if entry.get("session_key") == session_key]
         return deepcopy(entries)

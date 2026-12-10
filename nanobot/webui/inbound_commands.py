@@ -781,8 +781,9 @@ class WebUICommandRouter:
             await self._outbound.hydrate(chat_id)
             return
         if command_type == "session_view":
-            chat_ids = envelope.get("chat_ids")
-            if not isinstance(chat_ids, list) or any(
+            raw_chat_ids = envelope.get("chat_ids")
+            chat_ids = cast(list[object], raw_chat_ids) if isinstance(raw_chat_ids, list) else None
+            if chat_ids is None or any(
                 not is_valid_webui_chat_id(chat_id) for chat_id in chat_ids
             ):
                 await self._transport.webui_send_event(

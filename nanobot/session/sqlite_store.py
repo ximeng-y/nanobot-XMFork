@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -951,7 +951,7 @@ class SqliteSessionStore:
 
     @staticmethod
     def _stamp_unarchived(
-        db: sqlite3.Connection, keys: Sequence[str], stamp: str,
+        db: sqlite3.Connection, keys: Iterable[str], stamp: str,
     ) -> None:
         db.executemany(
             """UPDATE sessions SET unarchived_at=?

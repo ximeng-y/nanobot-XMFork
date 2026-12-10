@@ -1832,8 +1832,10 @@ export function ThreadComposer({
   );
 
   const attachButtonDisabled = interactionDisabled || !attachmentLimits || full;
-  // A cancelable upload outranks the voice branch: Stop must stay reachable
-  // while transcription or a remounted draft would otherwise own the button.
+  // An upload can still be cancelled after the composer was cleared (queued
+  // guidance sent immediately), so voice must not take over the primary button.
+  // This covers every recorder state, including an active transcription that
+  // overlapped the send.
   const showVoiceButton = Boolean(onTranscribeAudio) && !pendingAttachmentSend && (
     voiceRecorder.state !== "idle"
     || (!hasComposerContent && images.length === 0 && !isStreaming && !modelNeedsSetup)

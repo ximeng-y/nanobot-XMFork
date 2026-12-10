@@ -471,6 +471,16 @@ class HeartbeatConfig(Base):
     interval_s: int = 30 * 60
 
 
+class SessionMaintenanceConfig(Base):
+    """Automatic WebUI session archiving and expiry cleanup notices."""
+
+    auto_archive: bool = False
+    idle_minutes: int = Field(default=14 * 24 * 60, ge=1)
+    max_turns: int = Field(default=3, ge=1)
+    cleanup_notice: bool = False
+    cleanup_after_days: int = Field(default=90, ge=1)
+
+
 class GatewayConfig(Base):
     """Gateway/server configuration."""
 
@@ -478,6 +488,9 @@ class GatewayConfig(Base):
     port: int = 18790
     restart_mode: Literal["auto", "exec", "spawn", "exit"] = "auto"
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    session_maintenance: SessionMaintenanceConfig = Field(
+        default_factory=SessionMaintenanceConfig,
+    )
 
 
 class MCPServerConfig(Base):

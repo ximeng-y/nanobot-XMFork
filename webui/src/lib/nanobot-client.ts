@@ -15,6 +15,7 @@ import type {
   SessionMention,
   SessionMemoryPatch,
   SessionModelOptions,
+  SidebarArchiveChanges,
   SidebarStatePayload,
   GoalStateWsPayload,
   WorkspaceScopePayload,
@@ -112,6 +113,8 @@ type SessionUpdateHandler = (
 ) => void;
 type ExternalSessionUpdateHandler = (sessionKey: string) => void;
 type SidebarStateUpdateHandler = (state: SidebarStatePayload) => void;
+export type SessionCleanupUpdate = Extract<InboundEvent, { event: "session_cleanup_updated" }>;
+type SessionCleanupUpdateHandler = (update: SessionCleanupUpdate) => void;
 type PairingChangeHandler = () => void;
 type BotsUpdatedHandler = () => void;
 type RunStatusHandler = (chatId: string, state: RunState) => void;
@@ -275,6 +278,7 @@ export class NanobotClient {
   private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
   private externalSessionUpdateHandlers = new Set<ExternalSessionUpdateHandler>();
   private sidebarStateUpdateHandlers = new Set<SidebarStateUpdateHandler>();
+  private sessionCleanupUpdateHandlers = new Set<SessionCleanupUpdateHandler>();
   private runStatusHandlers = new Set<RunStatusHandler>();
   private runCompletionHandlers = new Set<RunCompletionHandler>();
   private attachmentSendHandlers = new Set<AttachmentSendHandler>();
@@ -303,6 +307,8 @@ export class NanobotClient {
   private pendingSystemCommands = new Map<string, PendingRequest<void>>();
   private pendingWebUIRequests = new Map<string, PendingWebUIRequest>();
   private sendQueue: ClientOutbound[] = [];
+  /** Chat panes the client currently exposes; replayed after every reconnect. */
+  private sessionViewChatIds: string[] = [];
   private reconnectAttempts = 0;
   private reconnectController: AbortController | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -395,6 +401,13 @@ export class NanobotClient {
     this.sidebarStateUpdateHandlers.add(handler);
     return () => {
       this.sidebarStateUpdateHandlers.delete(handler);
+    };
+  }
+
+  onSessionCleanupUpdate(handler: SessionCleanupUpdateHandler): Unsubscribe {
+    this.sessionCleanupUpdateHandlers.add(handler);
+    return () => {
+      this.sessionCleanupUpdateHandlers.delete(handler);
     };
   }
 
@@ -1156,8 +1169,23 @@ export class NanobotClient {
     });
   }
 
-  setSidebarState(state: SidebarStatePayload): Promise<SidebarStatePayload> {
-    return this.requestMutation<SidebarStatePayload>("sidebar.update", { state });
+  setSidebarState(
+    state: SidebarStatePayload,
+    archiveChanges?: SidebarArchiveChanges,
+  ): Promise<SidebarStatePayload> {
+    return this.requestMutation<SidebarStatePayload>(
+      "sidebar.update",
+      archiveChanges ? { state, archive_changes: archiveChanges } : { state },
+    );
+  }
+
+  /** Report which chat panes this client currently exposes, protecting them
+   * from automatic archival. An empty list clears the claim. */
+  setSessionView(chatIds: string[]): void {
+    this.sessionViewChatIds = [...chatIds];
+    if (this.socket?.readyState === WS_OPEN) {
+      this.rawSend({ type: "session_view", chat_ids: this.sessionViewChatIds });
+    }
   }
 
 
@@ -1172,6 +1200,9 @@ export class NanobotClient {
     this.reconnectAttempts = 0;
     for (const chatId of this.knownChats) {
       this.rawSend({ type: "attach", chat_id: chatId });
+    }
+    if (this.sessionViewChatIds.length > 0) {
+      this.rawSend({ type: "session_view", chat_ids: this.sessionViewChatIds });
     }
     for (const pending of this.pendingWebUIRequests.values()) {
       this.rawSendSerialized(pending.serializedFrame);
@@ -1387,6 +1418,11 @@ export class NanobotClient {
       return;
     }
 
+    if (parsed.event === "session_cleanup_updated") {
+      this.emitSessionCleanupUpdate(parsed);
+      return;
+    }
+
     if (parsed.event === "error" && parsed.detail === "workspace_scope_rejected") {
       this.emitError({
         kind: "workspace_scope_rejected",
@@ -1440,6 +1476,12 @@ export class NanobotClient {
   private emitSidebarStateUpdate(state: SidebarStatePayload): void {
     for (const handler of this.sidebarStateUpdateHandlers) {
       handler(state);
+    }
+  }
+
+  private emitSessionCleanupUpdate(update: SessionCleanupUpdate): void {
+    for (const handler of this.sessionCleanupUpdateHandlers) {
+      handler(update);
     }
   }
 

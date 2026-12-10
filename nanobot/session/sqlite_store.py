@@ -4,9 +4,10 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -35,6 +36,28 @@ _CHECKPOINT = "runtime_checkpoint"
 _INPUTS = ("pending_user_followups",)
 _T = TypeVar("_T")
 
+ARCHIVE_SOURCE_MANUAL = "manual"
+ARCHIVE_SOURCE_AUTO = "auto"
+_ARCHIVE_SOURCES = frozenset({ARCHIVE_SOURCE_MANUAL, ARCHIVE_SOURCE_AUTO})
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveExpectation:
+    """Session facts a caller validated before asking for an automatic archive.
+
+    Automatic archiving scans many sessions, so the snapshot that justified one
+    target may be stale by the time the write runs. Comparing the reviewed
+    activity and history versions inside the write transaction keeps a session
+    that just became active out of the archive.
+    """
+    generation: str
+    history_revision: int
+    visible_updated_at: str | None
+    updated_at: str | None
+    history_updated_at_ms: int
+    unarchived_at: str | None
+
+
 # The expression below defines the v6 partial index and must stay stable for upgrades.
 _SUBAGENT_ORIGIN = "origin_turn_id"
 _SUBAGENT_PARENT = f"json_extract(metadata, '$.{PARENT_SESSION_KEY}')"
@@ -60,6 +83,10 @@ def _object(value: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("stored session record must be an object")
     return cast(dict[str, Any], parsed)
+
+
+def _text_or_none(value: object) -> str | None:
+    return None if value is None else str(value)
 
 
 def _create_schema_v1(db: sqlite3.Connection) -> None:
@@ -152,10 +179,17 @@ def _create_schema_v7(db: sqlite3.Connection) -> None:
     conversation_store.create_schema(db)
 
 
+def _create_schema_v8(db: sqlite3.Connection) -> None:
+    # Archive provenance drives expiry notices; only automatic archives qualify.
+    db.execute("ALTER TABLE session_archives ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
+    # A manual unarchive restarts the idle clock without touching chat timestamps.
+    db.execute("ALTER TABLE sessions ADD COLUMN unarchived_at TEXT")
+
+
 # Entries upgrade version N to N+1. Preserve released entries and append upgrades.
 _SCHEMA_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _create_schema_v1, _create_schema_v2, _create_schema_v3, _create_schema_v4, _create_schema_v5,
-    _create_schema_v6, _create_schema_v7,
+    _create_schema_v6, _create_schema_v7, _create_schema_v8,
 )
 
 
@@ -818,10 +852,197 @@ class SqliteSessionStore:
                     (_encode(list(added)),),
                 )}
             target = (requested & current) | added
-            db.executemany("DELETE FROM session_archives WHERE key=?", ((key,) for key in current - target))
+            removed = current - target
+            db.executemany("DELETE FROM session_archives WHERE key=?", ((key,) for key in removed))
             now = datetime.now().isoformat()
-            db.executemany("INSERT INTO session_archives (key, archived_at) VALUES (?, ?)", ((key, now) for key in target - current))
+            db.executemany(
+                "INSERT INTO session_archives (key, archived_at, source) VALUES (?, ?, ?)",
+                ((key, now, ARCHIVE_SOURCE_MANUAL) for key in target - current),
+            )
+            self._stamp_unarchived(db, removed, now)
             return sorted(target)
+
+    def apply_archive_changes(
+        self,
+        add: Sequence[str],
+        remove: Sequence[str],
+        *,
+        source: str,
+        expected: Mapping[str, ArchiveExpectation] | None = None,
+        protected: Callable[[str], bool] | None = None,
+    ) -> list[str]:
+        """Apply explicit memberships without rewriting existing archive provenance.
+
+        ``expected`` re-validates automatic targets inside this transaction: a
+        session whose activity, unarchive time, generation, or durable history
+        revision moved since the caller reviewed it is skipped instead of
+        archived from stale facts. ``protected`` covers facts the store cannot
+        see, such as a pane opened while the caller waited, and is evaluated in
+        this transaction for the same reason.
+        """
+        if source not in _ARCHIVE_SOURCES:
+            raise ValueError("unsupported archive source")
+        with self.transaction() as db:
+            archive_keys = [
+                str(row[0]) for row in db.execute("SELECT key FROM session_archives")
+            ]
+            current = set(archive_keys)
+            requested_add = [
+                key for key in dict.fromkeys(add) if key not in current
+            ]
+            valid: set[str]
+            if expected is not None:
+                valid = set(self._unchanged_archive_targets(db, requested_add, expected))
+            elif requested_add:
+                valid = {
+                    str(row[0])
+                    for row in db.execute(
+                        "SELECT key FROM sessions WHERE key IN (SELECT value FROM json_each(?))",
+                        (_encode(requested_add),),
+                    )
+                }
+            else:
+                valid = set()
+            if protected is not None:
+                valid = {key for key in valid if not protected(key)}
+            now = datetime.now().isoformat()
+            db.executemany(
+                "INSERT INTO session_archives (key, archived_at, source) VALUES (?, ?, ?)",
+                ((key, now, source) for key in requested_add if key in valid),
+            )
+            removed = [key for key in dict.fromkeys(remove) if key in current]
+            db.executemany("DELETE FROM session_archives WHERE key=?", ((key,) for key in removed))
+            self._stamp_unarchived(db, removed, now)
+            return sorted((current - set(removed)) | (set(requested_add) & valid))
+
+    @staticmethod
+    def _unchanged_archive_targets(
+        db: sqlite3.Connection,
+        keys: Sequence[str],
+        expected: Mapping[str, ArchiveExpectation],
+    ) -> list[str]:
+        if not keys:
+            return []
+        rows = db.execute(
+            """SELECT sessions.key, sessions.generation, sessions.visible_updated_at,
+                      sessions.updated_at, coalesce(history_heads.updated_at_ms, 0),
+                      sessions.unarchived_at, coalesce(history_heads.revision, -1)
+               FROM sessions
+               LEFT JOIN history_heads ON history_heads.session_key = sessions.key
+               WHERE sessions.key IN (SELECT value FROM json_each(?))""",
+            (_encode(list(keys)),),
+        )
+        matched: list[str] = []
+        for key, generation, visible, updated, millis, unarchived, revision in rows:
+            want = expected.get(str(key))
+            if want is None:
+                continue
+            if (
+                str(generation) != want.generation
+                or int(revision) != want.history_revision
+                or _text_or_none(visible) != want.visible_updated_at
+                or _text_or_none(updated) != want.updated_at
+                or int(millis) != want.history_updated_at_ms
+                or _text_or_none(unarchived) != want.unarchived_at
+            ):
+                continue
+            matched.append(str(key))
+        return matched
+
+    @staticmethod
+    def _stamp_unarchived(
+        db: sqlite3.Connection, keys: Iterable[str], stamp: str,
+    ) -> None:
+        db.executemany(
+            """UPDATE sessions SET unarchived_at=?
+               WHERE key=? AND (unarchived_at IS NULL OR unarchived_at<?)""",
+            ((stamp, key, stamp) for key in keys),
+        )
+
+    def archive_record(self, key: str) -> tuple[str, str] | None:
+        with self.transaction(write=False) as db:
+            row = db.execute(
+                "SELECT archived_at, source FROM session_archives WHERE key=?", (key,),
+            ).fetchone()
+            return (str(row[0]), str(row[1])) if row is not None else None
+
+    def archive_records(self) -> dict[str, tuple[str, str]]:
+        with self.transaction(write=False) as db:
+            return {
+                str(row[0]): (str(row[1]), str(row[2]))
+                for row in db.execute("SELECT key, archived_at, source FROM session_archives")
+            }
+
+    def read_versions(self, key: str) -> tuple[str, int, int] | None:
+        """Read session and durable history revisions in one snapshot."""
+        with self.transaction(write=False) as db:
+            row = db.execute(
+                """SELECT sessions.generation, sessions.revision,
+                          coalesce(history_heads.revision, -1)
+                   FROM sessions LEFT JOIN history_heads ON history_heads.session_key=sessions.key
+                   WHERE sessions.key=?""",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            return str(row[0]), int(row[1]), int(row[2])
+
+    def read_storage_value(self, key: str) -> str | None:
+        with self.transaction(write=False) as db:
+            row = db.execute("SELECT value FROM storage_meta WHERE key=?", (key,)).fetchone()
+            return str(row[0]) if row is not None else None
+
+    def write_storage_value(self, key: str, value: str | None) -> None:
+        with self.transaction() as db:
+            if value is None:
+                db.execute("DELETE FROM storage_meta WHERE key=?", (key,))
+            else:
+                db.execute(
+                    """INSERT INTO storage_meta (key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (key, value),
+                )
+
+    def maintenance_snapshot(self) -> dict[str, Any]:
+        """Read the session index, archives, and cleanup batch from one snapshot."""
+        with self.transaction(write=False) as db:
+            encoded = db.execute("SELECT value FROM storage_meta WHERE key='session_cleanup_batch'").fetchone()
+            return {
+                "sessions": self.list_metadata(),
+                "archives": self.archive_records(),
+                "cleanup": str(encoded[0]) if encoded is not None else None,
+            }
+
+    def project_maintenance_turns(
+        self,
+        key: str,
+        project: Callable[[HistoryReader, ConversationTree], _T],
+    ) -> _T | None:
+        """Project one session's display history with its selected conversation path."""
+        with self.transaction(write=False) as db:
+            row = db.execute(
+                "SELECT last_archived, metadata FROM sessions WHERE key=?", (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            tree = conversation_store.load_tree(db, key)
+            if tree is None:
+                messages = [
+                    _object(item[0])
+                    for item in db.execute(
+                        "SELECT record FROM messages WHERE session_key=? ORDER BY position", (key,),
+                    )
+                ]
+                summary = _object(row[1]).get("_last_summary")
+                summary_text = (
+                    str(cast(dict[str, Any], summary).get("text", ""))
+                    if isinstance(summary, dict)
+                    else ""
+                )
+                tree = ConversationTree.from_messages(
+                    messages, last_archived=int(row[0]), summary=summary_text,
+                )
+            return project(HistoryReader(db, key, self.path), tree)
 
     def delete(self, key: str, *, preserve_archive: bool = False) -> bool:
         with self.transaction() as db:
@@ -907,6 +1128,7 @@ class SqliteSessionStore:
                 SELECT json_group_array(json_object(
                     'key', key, 'created_at', created_at, 'updated_at', updated_at,
                     'title', title, 'preview', preview, 'visible_updated_at', visible_updated_at,
+                    'unarchived_at', unarchived_at,
                     'metadata', metadata, 'history_updated_at_ms', history_updated_at_ms,
                     'history_preview', history_preview
                 )) FROM (

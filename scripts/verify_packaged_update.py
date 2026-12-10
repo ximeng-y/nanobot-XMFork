@@ -414,11 +414,21 @@ def canonical_records(path: Path, tables: tuple[str, ...] = ("sessions", "messag
                 for table in tables}
 
 
+def _padded_rows(rows: list[list], width: int) -> list[list]:
+    return [row + [None] * (width - len(row)) for row in rows]
+
+
 def assert_canonical_preserved(before: dict, after: dict) -> None:
     """Schema v2 may add a display-only owner, never model context or lost rows."""
     key = "websocket:display-only"
-    existing = {row[0] for row in before["sessions"]}
-    added = [row for row in after["sessions"] if row[0] == key and key not in existing]
+    # Later schema versions may append nullable columns. Compare on the widest
+    # shape so a baseline from an older schema stays comparable; new columns must
+    # stay null for pre-existing sessions.
+    width = max((len(row) for row in before["sessions"] + after["sessions"]), default=0)
+    before_sessions = _padded_rows(before["sessions"], width)
+    after_sessions = _padded_rows(after["sessions"], width)
+    existing = {row[0] for row in before_sessions}
+    added = [row for row in after_sessions if row[0] == key and key not in existing]
     for row in added:
         # A newly imported display transcript owns an empty Session. Only its
         # identity/timestamps and the public handle allocated by /api/sessions
@@ -429,9 +439,10 @@ def assert_canonical_preserved(before: dict, after: dict) -> None:
             handle = metadata["session_handle"]
             assert isinstance(handle, str) and re.fullmatch("[a-z]{4,16}", handle), row
         revision = 2 if metadata else 1
-        assert row[4:7] == [None, 0, revision] and row[8:] == ["", "", None], row
-    comparable = {**after, "sessions": [row for row in after["sessions"] if row not in added]}
-    assert comparable == before, (comparable, before)
+        assert row[4:7] == [None, 0, revision], row
+        assert row[8:10] == ["", ""] and all(value is None for value in row[10:]), row
+    comparable = {**after, "sessions": [row for row in after_sessions if row not in added]}
+    assert comparable == {**before, "sessions": before_sessions}, (comparable, before_sessions)
 
 
 def canonical_context(root: Path) -> dict:

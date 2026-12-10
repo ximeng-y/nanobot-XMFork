@@ -5,7 +5,7 @@ export const RESTART_STARTED_KEY = "nanobot-webui.restartStartedAt";
 export const RESTART_ROUTE_KEY = "nanobot-webui.restartRoute";
 const RESTART_ROUTE_TTL_MS = 5 * 60 * 1000;
 
-export type ShellView = "chat" | "settings" | "apps" | "automations" | "memory" | "remote";
+export type ShellView = "chat" | "settings" | "apps" | "automations" | "memory" | "remote" | "session-cleanup";
 export type ShellRoute = {
   view: ShellView;
   activeKey: string | null;
@@ -50,6 +50,7 @@ export function shellViewForSettingsSection(section: SettingsSectionKey): ShellV
 
 export function changesSettingsSurface(current: ShellRoute, next: ShellRoute): boolean {
   return current.view !== "chat" && current.view !== "memory" && current.view !== "remote" &&
+    current.view !== "session-cleanup" &&
     (current.view !== next.view || current.settingsSection !== next.settingsSection);
 }
 
@@ -138,6 +139,9 @@ export function readShellRoute(): ShellRoute {
   }
   if (path === "/remote") {
     return { view: "remote", activeKey, temporary, settingsSection: "overview" };
+  }
+  if (path === "/session-cleanup") {
+    return { view: "session-cleanup", activeKey, temporary, settingsSection: "overview" };
   }
   if (path === "/skills") {
     return { view: "apps", activeKey, temporary, settingsSection: "skills" };

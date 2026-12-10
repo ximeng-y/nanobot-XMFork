@@ -388,6 +388,7 @@ class WebUICommandRouter:
             self._bots.clear_drafts(chat_ids)
         self._transport.webui_clear_connection_default(connection)
         self.gateway.endpoint.discard_connection(connection)
+        self._http_router.session_views.release(connection)
         self.discard_request_lock_if_idle(connection)
 
     async def broadcast_webui_event(self, event: str, **fields: Any) -> None:
@@ -779,6 +780,29 @@ class WebUICommandRouter:
             await self._transport.webui_send_event(connection, "attached", chat_id=chat_id, **fields)
             await self._outbound.hydrate(chat_id)
             return
+        if command_type == "session_view":
+            raw_chat_ids = envelope.get("chat_ids")
+            chat_ids = cast(list[object], raw_chat_ids) if isinstance(raw_chat_ids, list) else None
+            if chat_ids is None or any(
+                not is_valid_webui_chat_id(chat_id) for chat_id in chat_ids
+            ):
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="invalid_session_view",
+                )
+                return
+            try:
+                self._http_router.session_views.replace(
+                    connection, cast(list[str], chat_ids),
+                )
+            except ValueError:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="invalid_session_view",
+                )
+            return
         if command_type == "set_sidebar_state":
             if connection not in self._webui_connections:
                 await self._transport.webui_send_event(connection, "error", detail="access_denied")
@@ -792,7 +816,12 @@ class WebUICommandRouter:
                 )
                 return
             try:
-                saved_state = await self._http_router.sidebar_state.write(cast(dict[str, Any], state))
+                from nanobot.webui.sidebar_state import clean_archive_changes
+
+                changes = clean_archive_changes(envelope.get("archive_changes"))
+                saved_state = await self._http_router.sidebar_state.write(
+                    cast(dict[str, Any], state), archive_changes=changes,
+                )
             except (OSError, ValueError):
                 await self._transport.webui_send_event(
                     connection,
@@ -2648,6 +2677,14 @@ class WebUICommandRouter:
                 if 200 <= response.status_code < 300:
                     if action == "sidebar.update":
                         await self.broadcast_webui_event("sidebar_state_updated", state=response.result)
+                    if action.startswith("session_cleanup."):
+                        result = response.result if isinstance(response.result, Mapping) else {}
+                        await self.broadcast_webui_event(
+                            "session_cleanup_updated",
+                            batch_id=result.get("batch_id"),
+                            candidate_count=result.get("candidate_count", 0),
+                            deleted=list(result.get("deleted") or []),
+                        )
                     if (
                         action in {
                             "bots.create",

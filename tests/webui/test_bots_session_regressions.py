@@ -244,7 +244,8 @@ async def test_deleted_bot_webui_history_can_still_be_archived_and_deleted(gatew
     assert json.loads(thread.body)["bot_deleted"] is True
     if transport == "http":
         archived = await gateway.services.http.dispatch_webui_mutation(
-            gateway.connection, "sidebar.update", {"state": {"archived_keys": [key]}},
+            gateway.connection, "sidebar.update",
+            {"state": {}, "archive_changes": {"add": [key], "remove": []}},
         )
         assert archived.status_code == 200
         assert archived.result["archived_keys"] == [key]
@@ -256,7 +257,7 @@ async def test_deleted_bot_webui_history_can_still_be_archived_and_deleted(gatew
     else:
         await gateway.envelope(
             type="webui_request", request_id="archive", action="sidebar.update",
-            payload={"state": {"archived_keys": [key]}},
+            payload={"state": {}, "archive_changes": {"add": [key], "remove": []}},
         )
         assert gateway.events()[-1]["result"]["archived_keys"] == [key]
         await gateway.envelope(

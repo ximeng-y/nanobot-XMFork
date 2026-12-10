@@ -384,20 +384,20 @@ class SessionMaintenanceService:
     async def _delete_blocked(self, key: str) -> bool:
         """Recheck protections the synchronous delete predicate cannot read.
 
-        Journals live in the session store and subagent tasks and local triggers
-        belong to the gateway loop, so they are re-checked here before the loop
-        queues each delete. Pane, pin, and cron-binding protections are re-read
-        inside the delete transaction itself.
+        Journals live in the session store and subagent tasks belong to the
+        gateway loop, so they are re-checked here before the loop queues each
+        delete. Pane, pin, cron-binding, local-trigger, and live-turn
+        protections are re-read inside the delete transaction itself.
         """
         if (
             self._subagents is not None
             and self._subagents.get_running_count_by_session(key) > 0
         ):
             return True
-        if self._automations is not None and self._automations.has_local_trigger(key):
-            return True
         journaled = await self._state.recovery_candidates(WEBUI_SESSION_STORAGE_PREFIX)
-        return any(candidate == key for candidate, _ in journaled)
+        if any(candidate == key for candidate, _ in journaled):
+            return True
+        return self._automations is not None and self._automations.has_local_trigger(key)
 
     def _delete_protected(self, key: str) -> bool:
         """Protection predicate the delete transaction evaluates while committing.
@@ -408,13 +408,20 @@ class SessionMaintenanceService:
         transaction, so any such change that already reached the gateway wins.
         Cron bindings come from the scheduler's published snapshot: listing jobs
         here would reload and could replace the store job creation is using.
+        Local triggers are re-read from their file instead of reusing the
+        pre-queue check, because the binding may arrive while the delete waits
+        and leaves no trace in the session versions.
+        Pinned state needs the sidebar file, the only slow read here, so it runs
+        first and the in-memory protections below are sampled after it.
         """
-        if key in self._views.open_session_keys():
+        pinned = read_webui_sidebar_state().get("pinned_keys")
+        if isinstance(pinned, list) and key in cast(list[object], pinned):
             return True
         if self._automations is not None and self._automations.has_cron_binding(key):
             return True
-        pinned = read_webui_sidebar_state().get("pinned_keys")
-        if isinstance(pinned, list) and key in cast(list[object], pinned):
+        if self._automations is not None and self._automations.has_local_trigger(key):
+            return True
+        if key in self._views.open_session_keys():
             return True
         chat_id = webui_chat_id(key)
         return chat_id is not None and latest_live_websocket_turn(chat_id) is not None

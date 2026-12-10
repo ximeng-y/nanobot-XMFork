@@ -15,6 +15,7 @@ from websockets.http11 import Response
 from nanobot.cron.binding import CronBindingError, binding_revision
 from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob, CronSchedule
+from nanobot.triggers.local_store import LocalTriggerStore
 from nanobot.triggers.local_types import LocalTrigger
 from nanobot.webui.automation_chats import AutomationChat, automation_chats
 from nanobot.webui.automation_results import cron_run_response, trigger_run_response
@@ -34,7 +35,6 @@ from nanobot.webui.settings_contracts import query_first as _mutation_text
 if TYPE_CHECKING:
     from nanobot.cron.service import CronService
     from nanobot.session.manager import SessionManager
-    from nanobot.triggers.local_store import LocalTriggerStore
     from nanobot.webui.workspaces import WebUIWorkspaceController
 
 
@@ -96,9 +96,20 @@ class WebUIAutomationRoutes:
         return self.cron_service is not None and key in self.cron_service.bound_session_keys()
 
     def has_local_trigger(self, key: str) -> bool:
-        """Check a session-bound local trigger from its own file store."""
-        return self.local_trigger_store is not None and bool(
-            self.local_trigger_store.list_for_session(key, include_disabled=True)
+        """Check a session-bound local trigger from its own file store.
+
+        Session deletion also evaluates this from the session store's write
+        thread, so the check uses a store that shares no lock object with the
+        gateway's instance. A second instance still takes the same file lock,
+        which keeps it excluded from writers without racing on theirs.
+        """
+        store = self.local_trigger_store
+        if store is None:
+            return False
+        return bool(
+            LocalTriggerStore(store.workspace_path).list_for_session(
+                key, include_disabled=True,
+            )
         )
 
     async def remove_session_jobs(self, jobs: list[CronJob | LocalTrigger]) -> None:

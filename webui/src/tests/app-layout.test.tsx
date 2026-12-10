@@ -397,8 +397,6 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
     };
     onRunCompletion = () => () => {};
     getRunState = () => runState(null);
-    hasPendingAttachmentSend = () => false;
-    onAttachmentSendChange = () => () => {};
     restorePendingRun = vi.fn();
     getRunTurnId = () => null;
     getUnsettledRunChatIds = () => [];

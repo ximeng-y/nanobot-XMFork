@@ -290,6 +290,12 @@ interface PendingFirstMessage {
   options?: SendOptions;
 }
 
+interface PendingFirstSend extends PendingFirstMessage {
+  draft?: ComposerDraft;
+  draftKey: string;
+  configuringModel?: boolean;
+}
+
 interface InstalledSettingItemsOptions<Payload, Item> {
   requestCount: number;
   getToken: () => string;
@@ -665,11 +671,7 @@ export function ThreadShell({
     return () => observer.disconnect();
   }, [alignSidebar, contextSidebarHost, sidebarOpen, inlineComposer, composerDestination, composerMount, composerSurface]);
   const filePreviewCloseTimerRef = useRef<number | null>(null);
-  const pendingFirstRef = useRef<(PendingFirstMessage & {
-    draft?: ComposerDraft;
-    draftKey: string;
-    configuringModel?: boolean;
-  }) | null>(null);
+  const pendingFirstRef = useRef<PendingFirstSend | null>(null);
   const [restoredFirstDraft, setRestoredFirstDraft] = useState<{ chatId: string; revision: number; error: string } | null>(null);
   const [pendingFirstTarget, setPendingFirstTarget] = useState<{
     chatId: string;
@@ -696,6 +698,7 @@ export function ThreadShell({
     messagesKey,
     messagesReady,
     isStreaming,
+    pendingAttachmentSend,
     runStartedAt,
     retryStatus,
     goalState,
@@ -1145,6 +1148,30 @@ export function ThreadShell({
     });
   }, [client, refreshHistory]);
 
+  // The landing composer is gone once the topic exists; keep its memory choice for a retry.
+  const restoreFirstMemoryOption = useCallback((targetChatId: string, pending: PendingFirstSend) => {
+    const patch = pending.options?.sessionMemory;
+    if (!patch) return;
+    setMemoryOverride({
+      key: `websocket:${targetChatId}`,
+      state: applySessionMemoryPatch(DEFAULT_SESSION_MEMORY_STATE, patch),
+    });
+  }, []);
+
+  // Move a pending first-send draft to the new topic without replacing its own draft.
+  const restoreFirstDraft = useCallback((targetChatId: string, pending: PendingFirstSend, error: string) => {
+    if (!pending.draft) return;
+    const targetKey = `websocket:${targetChatId}`;
+    const current = draftStore?.get(targetKey, !temporary);
+    if (current?.text || (current && (current.attachments.length > 0
+      || current.sessionMentions.length > 0 || current.quotedContext))) return;
+    draftStore?.set(targetKey, pending.draft, !temporary);
+    if (draftStore?.get(pending.draftKey) === pending.draft) draftStore.delete(pending.draftKey);
+    setRestoredFirstDraft((previous) => ({
+      chatId: targetChatId, revision: (previous?.revision ?? 0) + 1, error,
+    }));
+  }, [draftStore, temporary]);
+
   // The landing composer queues the first message while `new_chat` is in flight.
   // Only the chat created for that send may consume it; selecting another chat
   // while creation is pending must not leak the message there.
@@ -1171,36 +1198,27 @@ export function ThreadShell({
       setSubmittedViewportTurn({ chatId, turnId: submitted.turnId });
     }
     if (submitted?.delivery) {
-      void submitted.delivery.then(() => pending.finish?.(true), (error: unknown) => {
-        if (pending.options?.sessionMemory) {
-          setMemoryOverride({
-            key: `websocket:${chatId}`,
-            state: applySessionMemoryPatch(
-              DEFAULT_SESSION_MEMORY_STATE,
-              pending.options.sessionMemory,
-            ),
-          });
+      void submitted.delivery.then((accepted) => {
+        if (accepted !== false) {
+          pending.finish?.(true);
+          return;
         }
+        // A user stop withdrew the upload; hand the whole draft to the new topic.
+        restoreFirstDraft(chatId, pending, "");
+        restoreFirstMemoryOption(chatId, pending);
+        pending.finish?.(false);
+      }, (error: unknown) => {
+        restoreFirstMemoryOption(chatId, pending);
         // Topic creation already unmounted the landing composer. A rejected
         // local reference must hand its draft to that topic, not strand it on /new.
         if (pending.draft && pending.images?.some((image) => image.media.path !== undefined)) {
-          const targetKey = `websocket:${chatId}`;
-          const current = draftStore?.get(targetKey, !temporary);
-          if (!current?.text && !current?.attachments.length
-            && !current?.sessionMentions.length && !current?.quotedContext) {
-            draftStore?.set(targetKey, pending.draft, !temporary);
-            if (draftStore?.get(pending.draftKey) === pending.draft) draftStore.delete(pending.draftKey);
-            setRestoredFirstDraft((previous) => ({
-              chatId, revision: (previous?.revision ?? 0) + 1,
-              error: error instanceof Error ? error.message : String(error),
-            }));
-          }
+          restoreFirstDraft(chatId, pending, error instanceof Error ? error.message : String(error));
         }
         pending.finish?.(false);
       });
     } else pending.finish?.(submitted !== null);
     setBooting(false);
-  }, [chatId, client, draftStore, pendingFirstTarget, readOnly, selectedBotUnavailable, send, temporary]);
+  }, [chatId, client, draftStore, pendingFirstTarget, readOnly, restoreFirstDraft, restoreFirstMemoryOption, selectedBotUnavailable, send, temporary]);
 
   useEffect(() => {
     if (
@@ -1303,7 +1321,7 @@ export function ThreadShell({
         activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
         setSubmittedViewportTurn({ chatId, turnId: submitted.turnId });
       }
-      return submitted?.delivery ? submitted.delivery.then(() => true) : submitted !== null;
+      return submitted?.delivery ? submitted.delivery.then((accepted) => accepted !== false) : submitted !== null;
     },
     [cancelGoal, chatId, readOnly, selectedBotUnavailable, send, withWorkspaceScope],
   );
@@ -1528,6 +1546,7 @@ export function ThreadShell({
           sendDisabled={selectedBotUnavailable}
           inputAriaLabel={composerInputAriaLabel}
           isStreaming={turnActive}
+          pendingAttachmentSend={pendingAttachmentSend}
           activeTurnId={turnActive && chatId ? client.getRunTurnId(chatId) ?? historyActiveTurnId : null}
           completedTurnIds={messagesReady && !recoveryNeedsDecision
             && chatId && !client.hasUnsettledRun(chatId) ? queueCompletedTurnIds : undefined}

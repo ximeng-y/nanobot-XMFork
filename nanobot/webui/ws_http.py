@@ -283,6 +283,15 @@ def _decode_api_key(raw_key: str) -> str | None:
     return key
 
 
+def _archive_changes(
+    payload: Mapping[str, Any],
+) -> tuple[list[str], list[str]] | None:
+    """Validate one explicit archive delta; preference writes carry no membership."""
+    from nanobot.webui.sidebar_state import clean_archive_changes
+
+    return clean_archive_changes(payload.get("archive_changes"))
+
+
 def _attachment_ids(payload: Mapping[str, Any]) -> list[str] | None:
     raw = payload.get("ids")
     if not isinstance(raw, list):
@@ -452,6 +461,23 @@ class GatewayHTTPHandler:
         self._log = log
         self._runtime_surface = runtime_surface
 
+        from nanobot.webui.session_maintenance import (
+            SessionMaintenanceService,
+            WebUISessionViews,
+        )
+
+        self.session_views = WebUISessionViews()
+        self.session_maintenance = SessionMaintenanceService(
+            settings=settings,
+            session_manager=session_manager,
+            sidebar_state=self.sidebar_state,
+            session_views=self.session_views,
+            automation_routes=automation_routes,
+            attachments=attachments,
+            subagent_manager=subagent_manager,
+            log=self._log,
+        )
+
         from nanobot.webui.settings_api import runtime_capabilities as _rc
         from nanobot.webui.settings_routes import WebUISettingsRouter
 
@@ -582,6 +608,8 @@ class GatewayHTTPHandler:
                     if not isinstance(key, str) or not key.strip():
                         return MutationResult.failure(400, "missing session key")
                     return await self._handle_session_delete(key, params)
+                if action.startswith("session_cleanup."):
+                    return await self._handle_session_cleanup_mutation(action, payload)
                 if action == "attachments.preview_delete":
                     ids = _attachment_ids(payload)
                     if ids is None:
@@ -1726,6 +1754,21 @@ class GatewayHTTPHandler:
             return decoded_key
         return _http_json_response(self.automation_routes.session_payload(decoded_key))
 
+    async def _handle_session_cleanup_mutation(
+        self, action: str, payload: Mapping[str, Any],
+    ) -> MutationResult:
+        if self.session_manager is None:
+            return MutationResult.failure(503, "session manager unavailable")
+        try:
+            result = await self.session_maintenance.dispatch_mutation(action, payload)
+        except SessionConflictError as exc:
+            return MutationResult.failure(409, str(exc), kind="cleanup_batch_changed")
+        except ValueError as exc:
+            return MutationResult.failure(400, str(exc))
+        except RuntimeError:
+            return MutationResult.failure(503, "session cleanup is unavailable")
+        return MutationResult.success(result)
+
     async def _handle_session_delete(self, key: str, params: MutationParams) -> MutationResult:
         if self.session_manager is None:
             return MutationResult.failure(503, "session manager unavailable")
@@ -1913,7 +1956,42 @@ class GatewayHTTPHandler:
             return await self._handle_webui_skill_detail(request, m.group(1))
         if got == "/api/webui/sidebar-state":
             return await self._handle_webui_sidebar_state(request)
+        if got == "/api/webui/session-cleanup":
+            return await self._handle_session_cleanup(request)
+        if got == "/api/webui/session-cleanup/preview":
+            return await self._handle_session_cleanup_preview(request)
         return None
+
+    async def _handle_session_cleanup(self, request: WsRequest) -> Response:
+        if not self.check_api_token(request):
+            return _http_error(401, "Unauthorized")
+        try:
+            payload = await self.session_maintenance.cleanup_payload()
+        except Exception:
+            self._log.exception("failed to read session cleanup state")
+            return _http_error(503, "session cleanup is unavailable")
+        return _http_json_response(payload, extra_headers=_NO_STORE_HEADERS)
+
+    async def _handle_session_cleanup_preview(self, request: WsRequest) -> Response:
+        if not self.check_api_token(request):
+            return _http_error(401, "Unauthorized")
+        query = _parse_query(request.path)
+        batch_id = _query_first(query, "batch_id") or ""
+        key = _query_first(query, "key") or ""
+        if not batch_id or not _API_KEY_RE.fullmatch(key):
+            return _http_error(400, "invalid cleanup preview request")
+        try:
+            payload = await self.session_maintenance.cleanup_preview(batch_id, key)
+        except SessionConflictError as exc:
+            return _http_error(409, str(exc))
+        except ValueError as exc:
+            return _http_error(400, str(exc))
+        except Exception:
+            self._log.exception("failed to build session cleanup preview")
+            return _http_error(503, "session cleanup is unavailable")
+        if payload is None:
+            return _http_error(404, "session is not a cleanup candidate")
+        return _http_json_response(payload, extra_headers=_NO_STORE_HEADERS)
 
     def _handle_commands(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
@@ -2170,7 +2248,10 @@ class GatewayHTTPHandler:
         if not isinstance(state_value, dict):
             return MutationResult.failure(400, "state must be an object")
         try:
-            state = await self.sidebar_state.write(cast(dict[str, Any], state_value))
+            changes = _archive_changes(payload)
+            state = await self.sidebar_state.write(
+                cast(dict[str, Any], state_value), archive_changes=changes,
+            )
         except ValueError as e:
             return MutationResult.failure(400, str(e))
         except OSError:

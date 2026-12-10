@@ -260,7 +260,7 @@ def test_v4_archive_upgrade_removes_orphans_and_preserves_existing_membership(tm
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
         with store.transaction() as db:
-            db.execute("INSERT INTO session_archives VALUES ('chat:draft', 'now')")
+            db.execute("INSERT INTO session_archives (key, archived_at) VALUES ('chat:draft', 'now')")
     assert store.archived_keys() == ["chat:empty-fork", "chat:extensions"]
 
 

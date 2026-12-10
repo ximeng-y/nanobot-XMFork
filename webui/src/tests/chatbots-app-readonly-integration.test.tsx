@@ -155,6 +155,11 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
     onSessionUpdate = () => () => {};
     onExternalSessionUpdate = () => () => {};
     onSidebarStateUpdate = () => () => {};
+    onSessionCleanupUpdate = () => () => {};
+    setSessionView = vi.fn();
+    hasPendingAttachmentSend = () => false;
+    onAttachmentSendChange = () => () => {};
+    cancelPendingAttachmentSends = vi.fn();
     onRunStatus = () => () => {};
     onRunCompletion = () => () => {};
     getRunState = inactiveRun;

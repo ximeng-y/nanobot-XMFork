@@ -1789,9 +1789,11 @@ async def test_webui_sidebar_state_update_broadcasts_workbench_to_other_devices(
             },
         },
     }
-    envelope = {"type": command_type, "state": state} if command_type == "set_sidebar_state" else {
+    archive_changes = {"add": ["websocket:b", "websocket:draft"], "remove": []}
+    envelope = {"type": command_type, "state": state, "archive_changes": archive_changes} if command_type == "set_sidebar_state" else {
         "type": command_type, "request_id": "sidebar-workbench-state",
-        "action": "sidebar.update", "payload": {"state": state},
+        "action": "sidebar.update",
+        "payload": {"state": state, "archive_changes": archive_changes},
     }
     try:
         await channel._dispatch_envelope(source, "webui-client", envelope)

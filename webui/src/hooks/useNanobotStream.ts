@@ -94,7 +94,8 @@ export interface SendOptions {
 }
 
 export interface SubmittedTurn {
-  delivery?: Promise<void>;
+  /** Resolves ``false`` only when a user stop cancelled a pending attachment upload. */
+  delivery?: Promise<void | false>;
   turnId: string;
   userMessageId: string;
   sideChannel: boolean;
@@ -159,6 +160,8 @@ export function useNanobotStream(
   /** Whether ``messages`` belongs to the current ``chatId`` after a session switch. */
   messagesReady: boolean;
   isStreaming: boolean;
+  /** Whether this chat has an attachment upload a stop can still cancel. */
+  pendingAttachmentSend: boolean;
   /** Unix epoch seconds when the current user turn started (WebSocket ``goal_status``). */
   runStartedAt: number | null;
   retryStatus: RetryStatus | null;
@@ -219,6 +222,11 @@ export function useNanobotStream(
   }, [client, historyKey, readOnly]);
   const [runState, setRunState] = useState(() => chatId ? client.getRunState(chatId) : null);
   const isStreaming = runState?.active ?? false;
+  // An upload can outlive the run that started it (guidance sent mid-turn), so
+  // stop availability cannot be derived from the run state alone.
+  const [pendingAttachmentSend, setPendingAttachmentSend] = useState(
+    () => chatId ? client.hasPendingAttachmentSend(chatId) : false,
+  );
   const runStartedAt = runState?.startedAt ?? null;
   const historyRunGenerationRef = useRef({ chatId, generation: chatId ? client.getRunGeneration(chatId) : 0 });
   if (historyRunGenerationRef.current.chatId !== chatId) {
@@ -475,6 +483,18 @@ export function useNanobotStream(
       });
     });
   }, [chatId, client, clearActivitySegment, flushPendingStreamEvents, setMessages]);
+
+  useEffect(() => {
+    if (!chatId) {
+      setPendingAttachmentSend(false);
+      return;
+    }
+    const sync = (changedChatId: string) => {
+      if (changedChatId === chatId) setPendingAttachmentSend(client.hasPendingAttachmentSend(chatId));
+    };
+    setPendingAttachmentSend(client.hasPendingAttachmentSend(chatId));
+    return client.onAttachmentSendChange(sync);
+  }, [chatId, client]);
 
   // Reset local state when switching chats. Do not reset on every
   // ``initialMessages`` update: a brand-new chat can receive an empty/404
@@ -1229,17 +1249,30 @@ export function useNanobotStream(
     flushPendingStreamEvents();
     setLiveInputs(null);
     setRetryStatus(null);
+    // Attachments still uploading never reached the gateway; drop their local rows
+    // so the composer keeps the draft instead of showing a stuck "sending" bubble.
+    const cancelled = new Set(client.cancelPendingAttachmentSends(chatId));
     setMessages((prev) => {
-      const settled = prev.map((m) => ({ ...m, isStreaming: false }));
+      const base = cancelled.size
+        ? prev.filter((m) => !(m.role === "user" && m.turnId !== undefined && cancelled.has(m.turnId)))
+        : prev;
+      const settled = base.map((m) => ({ ...m, isStreaming: false }));
       const projection = resetThreadProjectionCursor(transcriptRef.current.projection, settled);
       const modelRequests = new Map(projection.modelRequests);
       for (const [turn, snapshot] of modelRequests) modelRequests.set(turn, { ...snapshot, ended: true });
       transcriptRef.current.projection = { ...projection, modelRequests };
+      if (cancelled.size > 0) {
+        for (const turnId of cancelled) {
+          transcriptRef.current.sideChannelTurnIds.delete(turnId);
+          transcriptRef.current.rejectTurn(turnId);
+        }
+        setExecSourceMessages(settled);
+      }
       return settled;
     });
     client.finishRunLocally(chatId);
     client.sendMessage(chatId, "/stop");
-  }, [chatId, clearActivitySegment, client, flushPendingStreamEvents, setMessages]);
+  }, [chatId, clearActivitySegment, client, flushPendingStreamEvents, setExecSourceMessages, setMessages]);
 
   const transcribeAudio = useCallback(
     (dataUrl: string, options?: { durationMs?: number }) =>
@@ -1284,6 +1317,7 @@ export function useNanobotStream(
     messagesKey: messageScope.historyKey ?? messageScope.chatId,
     messagesReady: messageScope.chatId === chatId && messageScope.historyKey === historyKey && messageScope.client === client,
     isStreaming,
+    pendingAttachmentSend,
     runStartedAt,
     retryStatus,
     goalState,

@@ -359,6 +359,7 @@ export class NanobotClient {
       }
     } else if (event.event === "attached") {
       this.chatId = event.chat_id
+      this.write({ type: "session_view", chat_ids: [event.chat_id] })
     } else if (event.event === "session_updated" && event.workspace_scope) {
       this.workspaceScope = event.workspace_scope
     }

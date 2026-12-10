@@ -8,7 +8,7 @@ import {
   AppsIcon,
 } from "@/components/icons/product-icons";
 import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Bot, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { Bot, PanelLeftClose, PanelLeftOpen, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -76,6 +76,8 @@ interface SidebarProps {
   onOpenSearch: () => void;
   activeUtility?: "apps" | "automations" | "memory" | null;
   onToggleArchived: () => void;
+  onOpenSessionCleanup?: () => void;
+  cleanupCandidateCount?: number;
   onCollapse?: () => void;
   onExpand?: () => void;
   containActionMenus?: boolean;
@@ -161,6 +163,17 @@ export function Sidebar(props: SidebarProps) {
           icon={<ArchiveIcon className="h-4 w-4" />}
         />
       ) : null}
+      {archivedCount && props.onOpenSessionCleanup ? (
+        <SidebarActionButton
+          collapsed={collapsed}
+          dockLabel={desktopDock}
+          label={props.cleanupCandidateCount
+            ? `${t("sessionCleanup.title")} (${props.cleanupCandidateCount})`
+            : t("sessionCleanup.title")}
+          onClick={props.onOpenSessionCleanup}
+          icon={<Trash2 className="h-4 w-4" />}
+        />
+      ) : null}
     </div>
   ), [
     actionInset,
@@ -171,6 +184,8 @@ export function Sidebar(props: SidebarProps) {
     onOpenBots,
     onOpenSearch,
     onToggleArchived,
+    props.onOpenSessionCleanup,
+    props.cleanupCandidateCount,
     showArchived,
     t,
   ]);

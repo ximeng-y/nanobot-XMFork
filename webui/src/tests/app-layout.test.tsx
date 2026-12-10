@@ -386,6 +386,11 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
       sidebarStateUpdateHandlers.add(handler);
       return () => sidebarStateUpdateHandlers.delete(handler);
     };
+    onSessionCleanupUpdate = () => () => {};
+    setSessionView = vi.fn();
+    hasPendingAttachmentSend = () => false;
+    onAttachmentSendChange = () => () => {};
+    cancelPendingAttachmentSends = vi.fn();
     onRunStatus = (handler: (chatId: string, state: RunState) => void) => {
       runStatusHandlers.add(handler);
       return () => runStatusHandlers.delete(handler);
@@ -2667,7 +2672,10 @@ describe("App layout", () => {
     expect(setSidebarStateSpy).toHaveBeenCalledWith(expect.objectContaining({
       archived_keys: includeDraft ? ["websocket:chat-b"] : ["websocket:chat-a", "websocket:chat-b"],
       pinned_keys: includeDraft ? ["websocket:chat-a"] : [],
-    }));
+    }), {
+      add: includeDraft ? ["websocket:chat-b"] : ["websocket:chat-a", "websocket:chat-b"],
+      remove: [],
+    });
     expect(window.location.hash).toBe(includeDraft ? "#/chat/websocket%3Achat-a" : "#/chat/websocket%3Achat-c");
     expect(within(sidebar).getByRole("button", { name: "Topic c" })).toBeInTheDocument();
     if (includeDraft) expect(within(sidebar).getByRole("button", { name: "Topic a" })).toBeInTheDocument();
@@ -2680,7 +2688,10 @@ describe("App layout", () => {
     await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledTimes(2));
     expect(setSidebarStateSpy).toHaveBeenLastCalledWith(expect.objectContaining({
       archived_keys: [], pinned_keys: ["websocket:chat-a", "websocket:chat-b"],
-    }));
+    }), {
+      add: [],
+      remove: includeDraft ? ["websocket:chat-b"] : ["websocket:chat-a", "websocket:chat-b"],
+    });
     expect(within(sidebar).getByRole("button", { name: "Topic b" })).toBeInTheDocument();
     expect(window.location.hash).toBe(fallback);
     expect(deleteChatSpy).not.toHaveBeenCalled();
@@ -2732,7 +2743,10 @@ describe("App layout", () => {
       await within(sidebar).findByRole("button", { name: `Topic ${id}` });
     }
     expect(setSidebarStateSpy).toHaveBeenCalledTimes(4);
-    expect(setSidebarStateSpy).toHaveBeenLastCalledWith(expect.objectContaining({ pinned_keys: keys, archived_keys: [] }));
+    expect(setSidebarStateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ pinned_keys: keys, archived_keys: [] }),
+      { add: [], remove: [`websocket:chat-${second}`] },
+    );
   });
 
   it("offers one Undo for a bulk topic deletion", async () => {

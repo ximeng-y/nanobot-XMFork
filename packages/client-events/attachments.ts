@@ -86,12 +86,20 @@ export function uploadCapability(value: unknown): UploadCapability | null {
     ? { path: row.path, token: row.token } : null;
 }
 
+/** Cancellation from a user stop, never the per-request timeout. */
+function uploadCancelled(): Error {
+  const error = new Error("Attachment upload cancelled");
+  error.name = "AbortError";
+  return error;
+}
+
 export async function uploadAttachments(
   drafts: readonly DraftAttachment[], capability: UploadCapability | null,
-  baseUrl: string, stillConnected: () => boolean,
+  baseUrl: string, stillConnected: () => boolean, signal?: AbortSignal,
 ): Promise<AttachmentReference[]> {
   const references: AttachmentReference[] = [];
   for (const draft of drafts) {
+    if (signal?.aborted) throw uploadCancelled();
     if (!stillConnected()) throw new Error("Connection changed during attachment upload");
     if (draft.path !== undefined) {
       references.push({ path: draft.path, ...(draft.name ? { name: draft.name } : {}) });
@@ -108,6 +116,7 @@ export async function uploadAttachments(
     if (!match?.[1] || !match[2]) throw new Error("Invalid attachment preview");
     const raw = atob(match[2]);
     const bytes = Uint8Array.from(raw, (character) => character.charCodeAt(0));
+    const timeout = AbortSignal.timeout(UPLOAD_REQUEST_TIMEOUT_MS);
     const response = await fetch(url, {
       method: "POST", redirect: "error", credentials: "same-origin",
       headers: {
@@ -116,7 +125,7 @@ export async function uploadAttachments(
         ...(draft.name ? { "X-Attachment-Name": encodeURIComponent(draft.name) } : {}),
       },
       body: new Blob([bytes], { type: match[1] }),
-      signal: AbortSignal.timeout(UPLOAD_REQUEST_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
     if (!response.ok) {
       let reason: string | null = null;
@@ -136,6 +145,7 @@ export async function uploadAttachments(
       || typeof result.reference !== "string") throw new Error("Invalid upload response");
     references.push({ reference: result.reference, ...(draft.name ? { name: draft.name } : {}) });
   }
+  if (signal?.aborted) throw uploadCancelled();
   if (!stillConnected()) throw new Error("Connection changed during attachment upload");
   return references;
 }

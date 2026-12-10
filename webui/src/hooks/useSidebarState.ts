@@ -3,7 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useClient } from "@/providers/ClientProvider";
 import { normalizeWorkbenchState } from "@/components/workbench/workbench-model";
 import { fetchSidebarState } from "@/lib/api";
-import type { ChatSummary, SidebarStatePayload } from "@/lib/types";
+import type {
+  ChatSummary,
+  SidebarArchiveChanges,
+  SidebarStatePayload,
+} from "@/lib/types";
 
 const DEFAULT_SIDEBAR_STATE: SidebarStatePayload = {
   schema_version: 1,
@@ -147,8 +151,16 @@ type PrepareSidebarSave = (state: SidebarStatePayload) => (
   (state: SidebarStatePayload, saved?: SidebarStatePayload) => SidebarStatePayload
 ) | null;
 
+/** An explicit archive membership change against the pending baseline. */
+export type PrepareArchiveSave = (state: SidebarStatePayload) => {
+  apply: (state: SidebarStatePayload, saved?: SidebarStatePayload) => SidebarStatePayload;
+  add: string[];
+  remove: string[];
+} | null;
+
 type PendingSidebarSave = {
-  prepare: PrepareSidebarSave;
+  prepare?: PrepareSidebarSave;
+  archive?: PrepareArchiveSave;
   resolve: () => void;
   reject: (error: unknown) => void;
 };
@@ -163,6 +175,7 @@ export function useSidebarState(
     updater: (state: SidebarStatePayload) => SidebarStatePayload,
   ) => Promise<void>;
   save: (prepare: PrepareSidebarSave) => Promise<void>;
+  saveArchive: (prepare: PrepareArchiveSave) => Promise<void>;
   rename: (key: string, title: string) => Promise<void>;
 } {
   const { client, token } = useClient();
@@ -173,6 +186,8 @@ export function useSidebarState(
   const pendingPersistenceRef = useRef<SidebarStatePayload | null>(null);
   const pendingSavesRef = useRef<PendingSidebarSave[]>([]);
   const persistenceInFlightRef = useRef(false);
+  const archiveReadInFlightRef = useRef(false);
+  const archiveReadQueuedRef = useRef(false);
   const flushPersistenceRef = useRef<() => void>(() => {});
   const [state, setState] = useState<SidebarStatePayload>(DEFAULT_SIDEBAR_STATE);
   const [loading, setLoading] = useState(true);
@@ -220,7 +235,17 @@ export function useSidebarState(
     const pending = pendingPersistenceRef.current;
     // Optimistic snapshots must drain before a confirmed edit takes its own snapshot.
     const request = pending === null ? pendingSavesRef.current.shift() : undefined;
-    const apply = request?.prepare(stateRef.current);
+    let apply: ((state: SidebarStatePayload, saved?: SidebarStatePayload) => SidebarStatePayload) | null = null;
+    let archiveChanges: SidebarArchiveChanges | undefined;
+    if (request?.archive) {
+      const plan = request.archive(stateRef.current);
+      if (plan) {
+        apply = plan.apply;
+        archiveChanges = { add: plan.add, remove: plan.remove };
+      }
+    } else if (request?.prepare) {
+      apply = request.prepare(stateRef.current);
+    }
     const next = apply ? normalizeSidebarState(apply(stateRef.current)) : pending;
     if (next === null) {
       if (request) {
@@ -231,10 +256,21 @@ export function useSidebarState(
     }
     pendingPersistenceRef.current = null;
     persistenceInFlightRef.current = true;
-    void client.setSidebarState(next)
+    const saveRequest = archiveChanges
+      ? client.setSidebarState(next, archiveChanges)
+      : client.setSidebarState(next);
+    void saveRequest
       .then((saved) => {
         const canonical = normalizeSidebarState(saved);
-        if (apply && pendingPersistenceRef.current !== null) {
+        if (archiveChanges) {
+          // The server owns archive membership: adopt its post-commit keys while
+          // preserving preferences that changed locally during this write.
+          const base = pendingPersistenceRef.current ?? canonical;
+          const merged = { ...base, archived_keys: canonical.archived_keys };
+          stateRef.current = merged;
+          if (pendingPersistenceRef.current !== null) pendingPersistenceRef.current = merged;
+          setState(merged);
+        } else if (apply && pendingPersistenceRef.current !== null) {
           const reconciled = apply(stateRef.current, canonical);
           pendingPersistenceRef.current = reconciled;
           stateRef.current = reconciled;
@@ -273,17 +309,51 @@ export function useSidebarState(
     else rejectPendingSaves(new Error("WebUI connection is not open"));
   }), [client, flushPersistence, rejectPendingSaves]);
 
+  // While a local preference write is queued or in flight, the broadcast may
+  // predate it. Read once through the existing endpoint and adopt only the
+  // authoritative archive membership, keeping unsent local preferences.
+  const reconcileArchives = useCallback(() => {
+    if (archiveReadInFlightRef.current) {
+      archiveReadQueuedRef.current = true;
+      return;
+    }
+    archiveReadInFlightRef.current = true;
+    void fetchSidebarState(tokenRef.current)
+      .then((raw) => {
+        const authoritative = normalizeSidebarState(raw);
+        const base = pendingPersistenceRef.current ?? stateRef.current;
+        const merged = { ...base, archived_keys: authoritative.archived_keys };
+        stateRef.current = merged;
+        if (pendingPersistenceRef.current !== null) pendingPersistenceRef.current = merged;
+        if (loadedRef.current) setState(merged);
+      })
+      .catch(() => {
+        // The next broadcast or reconnect retries; the read never writes back.
+      })
+      .finally(() => {
+        archiveReadInFlightRef.current = false;
+        if (archiveReadQueuedRef.current) {
+          archiveReadQueuedRef.current = false;
+          reconcileArchives();
+        }
+      });
+  }, []);
+
   useEffect(() => client.onSidebarStateUpdate((incoming) => {
     if (
       persistenceInFlightRef.current
       || pendingPersistenceRef.current !== null
-    ) return;
+      || pendingSavesRef.current.length > 0
+    ) {
+      reconcileArchives();
+      return;
+    }
     const loaded = normalizeSidebarState(incoming);
     stateRef.current = loaded;
     loadedRef.current = true;
     setState(loaded);
     setLoading(false);
-  }), [client]);
+  }), [client, reconcileArchives]);
 
   const update = useCallback(
     async (updater: (current: SidebarStatePayload) => SidebarStatePayload) => {
@@ -308,6 +378,17 @@ export function useSidebarState(
     });
   }, [flushPersistence]);
 
+  const saveArchive = useCallback((prepare: PrepareArchiveSave): Promise<void> => {
+    if (!loadedRef.current) return Promise.reject(new Error("Sidebar state is not loaded"));
+    if (!connectionOpenRef.current) {
+      return Promise.reject(new Error("WebUI connection is not open"));
+    }
+    return new Promise<void>((resolve, reject) => {
+      pendingSavesRef.current.push({ archive: prepare, resolve, reject });
+      flushPersistence();
+    });
+  }, [flushPersistence]);
+
   const rename = useCallback((rawKey: string, title: string) => {
     const key = rawKey.trim();
     return save(() => (current, saved) => withTitleOverride(current, key, saved ? saved.title_overrides[key] : title));
@@ -323,5 +404,5 @@ export function useSidebarState(
     void update(() => pruned);
   }, [loading, pruned, sessionsLoaded, state, update]);
 
-  return { state, loading, update, save, rename };
+  return { state, loading, update, save, saveArchive, rename };
 }

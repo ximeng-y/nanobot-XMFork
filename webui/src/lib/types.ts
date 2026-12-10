@@ -816,6 +816,69 @@ export interface SidebarStatePayload {
   updated_at?: string | null;
 }
 
+/** Explicit archive memberships for one manual archive or undo. */
+export interface SidebarArchiveChanges {
+  add: string[];
+  remove: string[];
+}
+
+export interface SessionCleanupSummary {
+  key: string;
+  title: string;
+  turns: number;
+  activity_at: string;
+  archived_at: string;
+}
+
+export interface SessionCleanupPayload {
+  enabled: boolean;
+  batch_id: string;
+  notice_claimed: boolean;
+  candidate_count: number;
+  candidates: SessionCleanupSummary[];
+}
+
+export interface SessionCleanupPreviewTurn {
+  question: string;
+  answer: string;
+  attachments: boolean;
+  truncated: boolean;
+}
+
+export interface SessionCleanupPreview {
+  key: string;
+  title: string;
+  batch_id: string;
+  turns: SessionCleanupPreviewTurn[];
+}
+
+export interface SessionCleanupClaimResult {
+  claimed: boolean;
+  batch_id: string;
+  candidate_count: number;
+  notice_claimed?: boolean;
+}
+
+export interface SessionCleanupSkipResult {
+  batch_id: string;
+  skipped: string[];
+  candidate_count: number;
+  candidates: SessionCleanupSummary[];
+}
+
+export interface SessionCleanupDeleteResult {
+  batch_id: string;
+  deleted: string[];
+  skipped: string[];
+  failed: Array<{ key: string; message: string }>;
+  candidate_count: number;
+  attachments: {
+    deleted: string[];
+    failed: AttachmentDeleteFailure[];
+    freed_bytes: number;
+  } | null;
+}
+
 export interface BootstrapResponse {
   terminal?: {
     webui?: { capabilities?: string[] };
@@ -1987,6 +2050,12 @@ export type InboundEvent =
       event: "sidebar_state_updated";
       state: SidebarStatePayload;
     }
+  | {
+      event: "session_cleanup_updated";
+      batch_id?: string | null;
+      candidate_count: number;
+      deleted?: string[];
+    }
   | { event: "transcription_result"; request_id: string; text: string }
   | {
       event: "transcription_error";
@@ -2169,7 +2238,12 @@ export type Outbound =
       request_id?: string;
     }
   | { type: "attach"; chat_id: string }
-  | { type: "set_sidebar_state"; state: SidebarStatePayload }
+  | { type: "session_view"; chat_ids: string[] }
+  | {
+      type: "set_sidebar_state";
+      state: SidebarStatePayload;
+      archive_changes?: SidebarArchiveChanges;
+    }
   | { type: "discard_temporary_chat"; chat_id: string }
   | { type: "set_workspace_scope"; chat_id: string; workspace_scope: WorkspaceScopePayload }
   | { type: "transcribe_audio"; request_id: string; data_url: string; duration_ms?: number }

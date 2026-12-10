@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -15,6 +16,7 @@ from websockets.http11 import Response
 from nanobot.cron.binding import CronBindingError, binding_revision
 from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob, CronSchedule
+from nanobot.triggers.local_store import LocalTriggerStore
 from nanobot.triggers.local_types import LocalTrigger
 from nanobot.webui.automation_chats import AutomationChat, automation_chats
 from nanobot.webui.automation_results import cron_run_response, trigger_run_response
@@ -34,7 +36,6 @@ from nanobot.webui.settings_contracts import query_first as _mutation_text
 if TYPE_CHECKING:
     from nanobot.cron.service import CronService
     from nanobot.session.manager import SessionManager
-    from nanobot.triggers.local_store import LocalTriggerStore
     from nanobot.webui.workspaces import WebUIWorkspaceController
 
 
@@ -87,6 +88,14 @@ class WebUIAutomationRoutes:
     def session_jobs(self, key: str) -> list[CronJob | LocalTrigger]:
         return session_automation_jobs(self.cron_service, key, local_trigger_store=self.local_trigger_store)
 
+    def has_cron_binding(self, key: str) -> bool:
+        """Check a session-bound cron job without reloading the scheduler store.
+
+        Session deletion evaluates this from the session store's write thread,
+        where listing jobs could replace the store the scheduler is using.
+        """
+        return self.cron_service is not None and key in self.cron_service.bound_session_keys()
+
     async def remove_session_jobs(self, jobs: list[CronJob | LocalTrigger]) -> None:
         for job in jobs:
             if isinstance(job, LocalTrigger):
@@ -94,6 +103,13 @@ class WebUIAutomationRoutes:
                     await asyncio.to_thread(self.local_trigger_store.delete, job.id)
             elif self.cron_service is not None:
                 self.cron_service.remove_job(job.id)
+
+    def session_delete_protection(self, key: str) -> AbstractContextManager[bool]:
+        """使用独立锁实例，在删除提交前重新检查共享工作区的绑定。"""
+        store = self.local_trigger_store
+        if store is None:
+            return nullcontext(False)
+        return LocalTriggerStore(store.workspace_path).session_delete_protection(key)
 
     def _pending_cron_job_ids_for_all(self) -> set[str]:
         if self.cron_service is None or self.cron_pending_job_ids is None:

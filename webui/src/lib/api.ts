@@ -51,6 +51,11 @@ import type {
   SessionDeleteResult,
   SessionHandle,
   SessionAutomationsPayload,
+  SessionCleanupClaimResult,
+  SessionCleanupDeleteResult,
+  SessionCleanupPayload,
+  SessionCleanupPreview,
+  SessionCleanupSkipResult,
   SettingsPayload,
   SidebarStatePayload,
   SkillDetail,
@@ -1830,6 +1835,68 @@ export async function fetchSidebarState(
     token,
     undefined,
     API_READ_TIMEOUT_MS,
+  );
+}
+
+export async function fetchSessionCleanup(
+  token: string,
+  base: string = "",
+): Promise<SessionCleanupPayload> {
+  return request<SessionCleanupPayload>(
+    `${base}/api/webui/session-cleanup`,
+    token,
+    { cache: "no-store" },
+    API_READ_TIMEOUT_MS,
+  );
+}
+
+export async function fetchSessionCleanupPreview(
+  token: string,
+  batchId: string,
+  key: string,
+  base: string = "",
+): Promise<SessionCleanupPreview | null> {
+  const query = new URLSearchParams({ batch_id: batchId, key });
+  return request<SessionCleanupPreview | null>(
+    `${base}/api/webui/session-cleanup/preview?${query}`,
+    token,
+    { cache: "no-store" },
+    API_READ_TIMEOUT_MS,
+  );
+}
+
+export function claimSessionCleanupNotice(
+  transport: WebUIMutationTransport,
+  batchId: string,
+): Promise<SessionCleanupClaimResult> {
+  return mutation<SessionCleanupClaimResult>(
+    transport,
+    "session_cleanup.claim_notice",
+    { batch_id: batchId },
+  );
+}
+
+export function skipSessionCleanup(
+  transport: WebUIMutationTransport,
+  batchId: string,
+  keys: string[],
+): Promise<SessionCleanupSkipResult> {
+  return mutation<SessionCleanupSkipResult>(
+    transport,
+    "session_cleanup.skip",
+    { batch_id: batchId, keys },
+  );
+}
+
+export function deleteSessionCleanup(
+  transport: WebUIMutationTransport,
+  batchId: string,
+  keys: string[],
+): Promise<SessionCleanupDeleteResult> {
+  return mutation<SessionCleanupDeleteResult>(
+    transport,
+    "session_cleanup.delete",
+    { batch_id: batchId, keys },
   );
 }
 

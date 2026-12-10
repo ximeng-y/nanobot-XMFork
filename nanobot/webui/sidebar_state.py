@@ -12,7 +12,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -20,6 +20,11 @@ from typing import TYPE_CHECKING, Any, cast
 from loguru import logger
 
 from nanobot.config.paths import get_webui_dir
+from nanobot.session.sqlite_store import (
+    ARCHIVE_SOURCE_AUTO,
+    ARCHIVE_SOURCE_MANUAL,
+    ArchiveExpectation,
+)
 from nanobot.utils.cancellation import shield_and_drain
 
 if TYPE_CHECKING:
@@ -325,6 +330,39 @@ def _persist_webui_sidebar_state(state: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
+def clean_archive_changes(
+    value: object,
+) -> tuple[list[str], list[str]] | None:
+    """Validate one explicit archive delta from the wire."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("archive_changes must be an object")
+    changes = cast(dict[str, Any], value)
+    added = _archive_change_list(changes.get("add"))
+    removed = _archive_change_list(changes.get("remove"))
+    if set(added) & set(removed):
+        raise ValueError("archive_changes cannot add and remove the same session")
+    return added, removed
+
+
+def _archive_change_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("archive change keys must be a list")
+    raw = cast(list[Any], value)
+    if len(raw) > _MAX_LIST_ITEMS:
+        raise ValueError("too many archive changes")
+    keys: list[str] = []
+    for item in raw:
+        cleaned = _clean_string(item)
+        if cleaned is None:
+            raise ValueError("invalid archive change key")
+        keys.append(cleaned)
+    return list(dict.fromkeys(keys))
+
+
 async def ensure_webui_archives_imported(sessions: SessionState) -> None:
     if not await sessions.archives_imported():
         legacy = await asyncio.to_thread(read_legacy_archived_keys)
@@ -369,13 +407,58 @@ class WebUISidebarState:
             )
             return {**preferences, "archived_keys": archived}
 
-    async def write(self, raw: dict[str, Any]) -> dict[str, Any]:
+    async def write(
+        self,
+        raw: dict[str, Any],
+        *,
+        archive_changes: tuple[list[str], list[str]] | None = None,
+    ) -> dict[str, Any]:
         # Keep each successful wire snapshot ordered across the two stores.
         async with self._lock:
             await self._readers_drained.wait()
-            return await shield_and_drain(self._write_snapshot(raw))
+            return await shield_and_drain(
+                self._write_snapshot(raw, archive_changes=archive_changes),
+            )
 
-    async def _write_snapshot(self, raw: dict[str, Any]) -> dict[str, Any]:
+    async def archive_automatically(
+        self,
+        keys: list[str],
+        *,
+        expected: Mapping[str, ArchiveExpectation] | None = None,
+        protected: Callable[[str], bool] | None = None,
+    ) -> list[str]:
+        """Add automatic archive memberships, rechecking pins in the sidebar owner."""
+        if self._sessions is None:
+            return []
+        async with self._lock:
+            await self._readers_drained.wait()
+            return await shield_and_drain(
+                self._archive_automatically(keys, expected, protected)
+            )
+
+    async def _archive_automatically(
+        self,
+        keys: list[str],
+        expected: Mapping[str, ArchiveExpectation] | None,
+        protected: Callable[[str], bool] | None,
+    ) -> list[str]:
+        assert self._sessions is not None
+        await ensure_webui_archives_imported(self._sessions)
+        preferences = await asyncio.to_thread(read_webui_sidebar_state)
+        pinned = set(preferences["pinned_keys"])
+        targets = [key for key in dict.fromkeys(keys) if key not in pinned]
+        if not targets:
+            return await self._sessions.archived_keys()
+        return await self._sessions.apply_archive_changes(
+            targets, [], source=ARCHIVE_SOURCE_AUTO, expected=expected, protected=protected,
+        )
+
+    async def _write_snapshot(
+        self,
+        raw: dict[str, Any],
+        *,
+        archive_changes: tuple[list[str], list[str]] | None,
+    ) -> dict[str, Any]:
         if self._sessions is None:
             preferences = await asyncio.to_thread(write_webui_sidebar_preferences, raw)
             return {**preferences, "archived_keys": []}
@@ -389,9 +472,9 @@ class WebUISidebarState:
             raise preferences
         if isinstance(archived, BaseException):
             raise archived
-        if "archived_keys" in raw:
-            target = _clean_string_list(raw["archived_keys"])
-            # Unchanged flags complete at the committed read, without a writer.
-            if set(target) != set(archived):
-                archived = await self._sessions.set_archived_keys(target)
+        # Preference writes never infer archive removals from the full state.
+        if archive_changes is not None:
+            archived = await self._sessions.apply_archive_changes(
+                archive_changes[0], archive_changes[1], source=ARCHIVE_SOURCE_MANUAL,
+            )
         return {**preferences, "archived_keys": archived}

@@ -730,6 +730,12 @@ class WebSocketChannel(BaseChannel):
                     pass
 
         prune_task = asyncio.create_task(prune_uploads())
+        maintenance_task = asyncio.create_task(
+            self.gateway.http.session_maintenance.run_periodic(
+                stop_event,
+                self._commands.broadcast_webui_event,
+            ),
+        )
 
         async def runner() -> None:
             socket_path = self.config.unix_socket_path
@@ -837,7 +843,8 @@ class WebSocketChannel(BaseChannel):
             disconnect_memory()
             disconnect_pairing()
             prune_task.cancel()
-            await asyncio.gather(prune_task, return_exceptions=True)
+            maintenance_task.cancel()
+            await asyncio.gather(prune_task, maintenance_task, return_exceptions=True)
             self._uploads.store.clear()
             self._running = False
             if self._server_task is task:

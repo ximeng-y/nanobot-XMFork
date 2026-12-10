@@ -28,6 +28,11 @@ RUNTIME_CONFIG_PATHS = (
     "gateway.host",
     "gateway.port",
     "gateway.restart_mode",
+    "gateway.session_maintenance.auto_archive",
+    "gateway.session_maintenance.idle_minutes",
+    "gateway.session_maintenance.max_turns",
+    "gateway.session_maintenance.cleanup_notice",
+    "gateway.session_maintenance.cleanup_after_days",
     "tools.exec.enable",
     "tools.exec.timeout",
     "tools.exec.path_prepend",
@@ -56,6 +61,15 @@ RUNTIME_CONFIG_PATHS = (
     "tools.web.user_agent",
     "tools.image_generation.save_dir",
 )
+
+# Applied by the next maintenance check; they never require a gateway restart.
+HOT_RUNTIME_CONFIG_PATHS = frozenset({
+    "gateway.session_maintenance.auto_archive",
+    "gateway.session_maintenance.idle_minutes",
+    "gateway.session_maintenance.max_turns",
+    "gateway.session_maintenance.cleanup_notice",
+    "gateway.session_maintenance.cleanup_after_days",
+})
 
 
 def _parent(config: Config, path: str) -> tuple[BaseModel, str]:

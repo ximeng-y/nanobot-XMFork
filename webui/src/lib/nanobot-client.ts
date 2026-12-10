@@ -15,6 +15,7 @@ import type {
   SessionMention,
   SessionMemoryPatch,
   SessionModelOptions,
+  SidebarArchiveChanges,
   SidebarStatePayload,
   GoalStateWsPayload,
   WorkspaceScopePayload,
@@ -112,9 +113,12 @@ type SessionUpdateHandler = (
 ) => void;
 type ExternalSessionUpdateHandler = (sessionKey: string) => void;
 type SidebarStateUpdateHandler = (state: SidebarStatePayload) => void;
+export type SessionCleanupUpdate = Extract<InboundEvent, { event: "session_cleanup_updated" }>;
+type SessionCleanupUpdateHandler = (update: SessionCleanupUpdate) => void;
 type PairingChangeHandler = () => void;
 type BotsUpdatedHandler = () => void;
 type RunStatusHandler = (chatId: string, state: RunState) => void;
+type AttachmentSendHandler = (chatId: string) => void;
 
 /** Structured errors surfaced to the UI.
  *
@@ -267,13 +271,17 @@ export class NanobotClient {
   private socket: WebSocket | null = null;
   private upload: UploadCapability | null = null;
   private receipts = new DeliveryReceipts();
+  /** Attachment uploads still cancelable by a user stop, keyed by chat then turn. */
+  private readonly pendingAttachmentSends = new Map<string, Map<string, AbortController>>();
   private statusHandlers = new Set<StatusHandler>();
   private runtimeModelHandlers = new Set<RuntimeModelHandler>();
   private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
   private externalSessionUpdateHandlers = new Set<ExternalSessionUpdateHandler>();
   private sidebarStateUpdateHandlers = new Set<SidebarStateUpdateHandler>();
+  private sessionCleanupUpdateHandlers = new Set<SessionCleanupUpdateHandler>();
   private runStatusHandlers = new Set<RunStatusHandler>();
   private runCompletionHandlers = new Set<RunCompletionHandler>();
+  private attachmentSendHandlers = new Set<AttachmentSendHandler>();
   private errorHandlers = new Set<ErrorHandler>();
   private taskNoticeHandlers = new Set<(notice: TaskNotice) => void>();
   private pairingChangeHandlers = new Set<PairingChangeHandler>();
@@ -299,6 +307,8 @@ export class NanobotClient {
   private pendingSystemCommands = new Map<string, PendingRequest<void>>();
   private pendingWebUIRequests = new Map<string, PendingWebUIRequest>();
   private sendQueue: ClientOutbound[] = [];
+  /** Chat panes the client currently exposes; replayed after every reconnect. */
+  private sessionViewChatIds: string[] = [];
   private reconnectAttempts = 0;
   private reconnectController: AbortController | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -394,6 +404,13 @@ export class NanobotClient {
     };
   }
 
+  onSessionCleanupUpdate(handler: SessionCleanupUpdateHandler): Unsubscribe {
+    this.sessionCleanupUpdateHandlers.add(handler);
+    return () => {
+      this.sessionCleanupUpdateHandlers.delete(handler);
+    };
+  }
+
   onRunStatus(handler: RunStatusHandler): Unsubscribe {
     this.runStatusHandlers.add(handler);
     for (const { chatId, state } of this.runs.states()) {
@@ -438,6 +455,53 @@ export class NanobotClient {
   /** End the local optimistic run without confirming gateway cancellation. */
   finishRunLocally(chatId: string): void {
     this.applyRunEffects(this.runs.transition({ kind: "local-stop", chatId }));
+  }
+
+  /**
+   * Cancel this chat's attachment uploads that have not reached submission.
+   * Returns the turns actually interrupted, so callers can drop their local rows.
+   */
+  cancelPendingAttachmentSends(chatId: string): string[] {
+    const pending = this.pendingAttachmentSends.get(chatId);
+    if (!pending || pending.size === 0) return [];
+    this.pendingAttachmentSends.delete(chatId);
+    const turnIds = Array.from(pending.keys());
+    for (const controller of pending.values()) controller.abort();
+    this.notifyAttachmentSendChange(chatId);
+    return turnIds;
+  }
+
+  /** Whether this chat still has an upload that a user stop can cancel. */
+  hasPendingAttachmentSend(chatId: string): boolean {
+    return (this.pendingAttachmentSends.get(chatId)?.size ?? 0) > 0;
+  }
+
+  /** Notify when a chat's cancelable uploads start or finish. */
+  onAttachmentSendChange(handler: AttachmentSendHandler): Unsubscribe {
+    this.attachmentSendHandlers.add(handler);
+    return () => {
+      this.attachmentSendHandlers.delete(handler);
+    };
+  }
+
+  private notifyAttachmentSendChange(chatId: string): void {
+    for (const handler of this.attachmentSendHandlers) handler(chatId);
+  }
+
+  private trackAttachmentSend(chatId: string, turnId: string, controller: AbortController): void {
+    const pending = this.pendingAttachmentSends.get(chatId) ?? new Map<string, AbortController>();
+    pending.set(turnId, controller);
+    this.pendingAttachmentSends.set(chatId, pending);
+    this.notifyAttachmentSendChange(chatId);
+  }
+
+  /** Submission or failure ends cancelability; a receipt wait is not an upload. */
+  private releaseAttachmentSend(chatId: string, turnId: string, controller: AbortController): void {
+    const pending = this.pendingAttachmentSends.get(chatId);
+    if (pending?.get(turnId) !== controller) return;
+    pending.delete(turnId);
+    if (pending.size === 0) this.pendingAttachmentSends.delete(chatId);
+    this.notifyAttachmentSendChange(chatId);
   }
 
   updateMaxFrameBytes(maxFrameBytes?: number): void {
@@ -953,10 +1017,11 @@ export class NanobotClient {
     await this.requestMutation("background.update", { reference: attachment.reference });
   }
 
+  /** ``false`` means the user interrupted the upload before the message was submitted. */
   async sendAttachments(
     chatId: string, content: string, media: OutboundMedia[],
     options?: Parameters<NanobotClient["sendMessage"]>[3],
-  ): Promise<void> {
+  ): Promise<void | false> {
     const socket = this.socket;
     const capability = this.upload;
     const turnId = options?.turnId ?? crypto.randomUUID();
@@ -966,10 +1031,20 @@ export class NanobotClient {
       kind: "submit", chatId, turnId,
       role: options?.startsNewRun === false ? "supplement" : "candidate-owner",
     }));
+    // Registered only for the upload phase so a stop cannot cancel an accepted message.
+    const upload = new AbortController();
+    this.trackAttachmentSend(chatId, turnId, upload);
     try {
-      const references = await uploadAttachments(media, capability,
-        typeof window !== "undefined" ? window.location.href : this.currentUrl,
-        stillConnected);
+      let references: AttachmentReference[];
+      try {
+        references = await uploadAttachments(media, capability,
+          typeof window !== "undefined" ? window.location.href : this.currentUrl,
+          stillConnected, upload.signal);
+      } finally {
+        this.releaseAttachmentSend(chatId, turnId, upload);
+      }
+      // The upload finished, but the user interrupted before submission.
+      if (upload.signal.aborted) throw new Error("Attachment send cancelled");
       if (!stillConnected()) throw new Error("Connection changed during attachment send");
       await this.receipts.wait(turnId, () => {
         if (!this.sendMessage(chatId, content, references, { ...options, turnId })) {
@@ -978,6 +1053,8 @@ export class NanobotClient {
       });
     } catch (error) {
       this.applyRunEffects(this.runs.transition({ kind: "reject", chatId, turnId }));
+      // A user stop is a local withdrawal, not an upload failure.
+      if (upload.signal.aborted) return false;
       this.emitError({ kind: "turn_rejected", chatId, turnId, detail: "attachment_rejected",
         reason: error instanceof Error ? error.message : "Attachment send failed" });
       throw error;
@@ -1092,8 +1169,23 @@ export class NanobotClient {
     });
   }
 
-  setSidebarState(state: SidebarStatePayload): Promise<SidebarStatePayload> {
-    return this.requestMutation<SidebarStatePayload>("sidebar.update", { state });
+  setSidebarState(
+    state: SidebarStatePayload,
+    archiveChanges?: SidebarArchiveChanges,
+  ): Promise<SidebarStatePayload> {
+    return this.requestMutation<SidebarStatePayload>(
+      "sidebar.update",
+      archiveChanges ? { state, archive_changes: archiveChanges } : { state },
+    );
+  }
+
+  /** Report which chat panes this client currently exposes, protecting them
+   * from automatic archival. An empty list clears the claim. */
+  setSessionView(chatIds: string[]): void {
+    this.sessionViewChatIds = [...chatIds];
+    if (this.socket?.readyState === WS_OPEN) {
+      this.rawSend({ type: "session_view", chat_ids: this.sessionViewChatIds });
+    }
   }
 
 
@@ -1108,6 +1200,9 @@ export class NanobotClient {
     this.reconnectAttempts = 0;
     for (const chatId of this.knownChats) {
       this.rawSend({ type: "attach", chat_id: chatId });
+    }
+    if (this.sessionViewChatIds.length > 0) {
+      this.rawSend({ type: "session_view", chat_ids: this.sessionViewChatIds });
     }
     for (const pending of this.pendingWebUIRequests.values()) {
       this.rawSendSerialized(pending.serializedFrame);
@@ -1323,6 +1418,11 @@ export class NanobotClient {
       return;
     }
 
+    if (parsed.event === "session_cleanup_updated") {
+      this.emitSessionCleanupUpdate(parsed);
+      return;
+    }
+
     if (parsed.event === "error" && parsed.detail === "workspace_scope_rejected") {
       this.emitError({
         kind: "workspace_scope_rejected",
@@ -1376,6 +1476,12 @@ export class NanobotClient {
   private emitSidebarStateUpdate(state: SidebarStatePayload): void {
     for (const handler of this.sidebarStateUpdateHandlers) {
       handler(state);
+    }
+  }
+
+  private emitSessionCleanupUpdate(update: SessionCleanupUpdate): void {
+    for (const handler of this.sessionCleanupUpdateHandlers) {
+      handler(update);
     }
   }
 

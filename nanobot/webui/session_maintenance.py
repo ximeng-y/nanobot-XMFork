@@ -403,9 +403,7 @@ class SessionMaintenanceService:
         ):
             return True
         journaled = await self._state.recovery_candidates(WEBUI_SESSION_STORAGE_PREFIX)
-        if any(candidate == key for candidate, _ in journaled):
-            return True
-        return False
+        return any(candidate == key for candidate, _ in journaled)
 
     def _delete_protected(self, key: str) -> bool:
         """Protection predicate the delete transaction evaluates while committing.

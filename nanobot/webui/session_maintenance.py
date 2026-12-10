@@ -279,6 +279,10 @@ class SessionMaintenanceService:
         self._subagents = subagent_manager
         self._log = log
         self._signal: tuple[str, bool, tuple[str, ...]] | None = None
+        # Batch skips published for the delete transaction. It runs on the
+        # session write thread, after the batch snapshot used to build the
+        # request, so the current exclusions must be readable from there.
+        self._batch_skips: tuple[str, frozenset[str]] | None = None
 
     @property
     def _state(self) -> Any:
@@ -380,15 +384,17 @@ class SessionMaintenanceService:
     async def _delete_blocked(self, key: str) -> bool:
         """Recheck protections the synchronous delete predicate cannot read.
 
-        Journals live in the session store and subagent tasks belong to the
-        event loop, so both are re-checked here before the loop queues each
-        delete. Pane, pin, and automation protections are re-read inside the
-        delete transaction itself.
+        Journals live in the session store and subagent tasks and local triggers
+        belong to the gateway loop, so they are re-checked here before the loop
+        queues each delete. Pane, pin, and cron-binding protections are re-read
+        inside the delete transaction itself.
         """
         if (
             self._subagents is not None
             and self._subagents.get_running_count_by_session(key) > 0
         ):
+            return True
+        if self._automations is not None and self._automations.has_local_trigger(key):
             return True
         journaled = await self._state.recovery_candidates(WEBUI_SESSION_STORAGE_PREFIX)
         return any(candidate == key for candidate, _ in journaled)
@@ -400,11 +406,22 @@ class SessionMaintenanceService:
         client could open or pin the session, or bind an automation to it, and
         the delete still committed. The store calls this inside its write
         transaction, so any such change that already reached the gateway wins.
+        Cron bindings come from the scheduler's published snapshot: listing jobs
+        here would reload and could replace the store job creation is using.
         """
-        if key in self._views.open_session_keys() or self._has_automations(key):
+        if key in self._views.open_session_keys():
+            return True
+        if self._automations is not None and self._automations.has_cron_binding(key):
             return True
         pinned = read_webui_sidebar_state().get("pinned_keys")
         if isinstance(pinned, list) and key in cast(list[object], pinned):
+            return True
+        chat_id = webui_chat_id(key)
+        return chat_id is not None and latest_live_websocket_turn(chat_id) is not None
+
+    def _archive_protected(self, key: str) -> bool:
+        """Recheck pane and live-turn protections while an automatic archive commits."""
+        if key in self._views.open_session_keys():
             return True
         chat_id = webui_chat_id(key)
         return chat_id is not None and latest_live_websocket_turn(chat_id) is not None
@@ -487,8 +504,11 @@ class SessionMaintenanceService:
             )
         if not targets:
             return []
+        # The write still waits for other scans and the sidebar lock, and an
+        # opened pane changes nothing the snapshots carry, so re-exclude panes
+        # inside the archive transaction as well.
         archived = await self._sidebar.archive_automatically(
-            list(targets), expected=targets,
+            list(targets), expected=targets, protected=self._archive_protected,
         )
         added = [key for key in targets if key in set(archived)]
         return added
@@ -645,6 +665,9 @@ class SessionMaintenanceService:
         def mutate(current: dict[str, Any] | None) -> dict[str, Any]:
             skipped = self._batch_skipped(current, batch_id)
             skipped.update(requested)
+            # Publish with the write: a delete transaction queued behind this
+            # one must already see the exclusion when it evaluates protections.
+            self._batch_skips = (batch_id, frozenset(skipped))
             return {
                 "batch_id": batch_id,
                 "notified": bool(current and current.get("batch_id") == batch_id and current.get("notified") is True),
@@ -680,6 +703,13 @@ class SessionMaintenanceService:
         skipped: list[str] = []
         failed: list[dict[str, str]] = []
         removed: set[str] = set()
+
+        def protected(key: str) -> bool:
+            exclusions = self._batch_skips
+            if exclusions is not None and exclusions[0] == batch_id and key in exclusions[1]:
+                return True
+            return self._delete_protected(key)
+
         for key in requested:
             candidate = by_key.get(key)
             if candidate is None:
@@ -694,7 +724,7 @@ class SessionMaintenanceService:
                     expected_generation=candidate.generation,
                     expected_history_revision=candidate.history_revision,
                     expected_archive=candidate.archive,
-                    protected=self._delete_protected,
+                    protected=protected,
                 )
             except SessionConflictError:
                 skipped.append(key)

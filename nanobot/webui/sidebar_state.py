@@ -12,7 +12,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -425,18 +425,22 @@ class WebUISidebarState:
         keys: list[str],
         *,
         expected: Mapping[str, ArchiveExpectation] | None = None,
+        protected: Callable[[str], bool] | None = None,
     ) -> list[str]:
         """Add automatic archive memberships, rechecking pins in the sidebar owner."""
         if self._sessions is None:
             return []
         async with self._lock:
             await self._readers_drained.wait()
-            return await shield_and_drain(self._archive_automatically(keys, expected))
+            return await shield_and_drain(
+                self._archive_automatically(keys, expected, protected)
+            )
 
     async def _archive_automatically(
         self,
         keys: list[str],
         expected: Mapping[str, ArchiveExpectation] | None,
+        protected: Callable[[str], bool] | None,
     ) -> list[str]:
         assert self._sessions is not None
         await ensure_webui_archives_imported(self._sessions)
@@ -446,7 +450,7 @@ class WebUISidebarState:
         if not targets:
             return await self._sessions.archived_keys()
         return await self._sessions.apply_archive_changes(
-            targets, [], source=ARCHIVE_SOURCE_AUTO, expected=expected,
+            targets, [], source=ARCHIVE_SOURCE_AUTO, expected=expected, protected=protected,
         )
 
     async def _write_snapshot(

@@ -869,13 +869,16 @@ class SqliteSessionStore:
         *,
         source: str,
         expected: Mapping[str, ArchiveExpectation] | None = None,
+        protected: Callable[[str], bool] | None = None,
     ) -> list[str]:
         """Apply explicit memberships without rewriting existing archive provenance.
 
         ``expected`` re-validates automatic targets inside this transaction: a
         session whose activity, unarchive time, generation, or durable history
         revision moved since the caller reviewed it is skipped instead of
-        archived from stale facts.
+        archived from stale facts. ``protected`` covers facts the store cannot
+        see, such as a pane opened while the caller waited, and is evaluated in
+        this transaction for the same reason.
         """
         if source not in _ARCHIVE_SOURCES:
             raise ValueError("unsupported archive source")
@@ -887,11 +890,12 @@ class SqliteSessionStore:
             requested_add = [
                 key for key in dict.fromkeys(add) if key not in current
             ]
+            valid: set[str]
             if expected is not None:
                 valid = set(self._unchanged_archive_targets(db, requested_add, expected))
             elif requested_add:
                 valid = {
-                    row[0]
+                    str(row[0])
                     for row in db.execute(
                         "SELECT key FROM sessions WHERE key IN (SELECT value FROM json_each(?))",
                         (_encode(requested_add),),
@@ -899,6 +903,8 @@ class SqliteSessionStore:
                 }
             else:
                 valid = set()
+            if protected is not None:
+                valid = {key for key in valid if not protected(key)}
             now = datetime.now().isoformat()
             db.executemany(
                 "INSERT INTO session_archives (key, archived_at, source) VALUES (?, ?, ?)",

@@ -87,6 +87,20 @@ class WebUIAutomationRoutes:
     def session_jobs(self, key: str) -> list[CronJob | LocalTrigger]:
         return session_automation_jobs(self.cron_service, key, local_trigger_store=self.local_trigger_store)
 
+    def has_cron_binding(self, key: str) -> bool:
+        """Check a session-bound cron job without reloading the scheduler store.
+
+        Session deletion evaluates this from the session store's write thread,
+        where listing jobs could replace the store the scheduler is using.
+        """
+        return self.cron_service is not None and key in self.cron_service.bound_session_keys()
+
+    def has_local_trigger(self, key: str) -> bool:
+        """Check a session-bound local trigger from its own file store."""
+        return self.local_trigger_store is not None and bool(
+            self.local_trigger_store.list_for_session(key, include_disabled=True)
+        )
+
     async def remove_session_jobs(self, jobs: list[CronJob | LocalTrigger]) -> None:
         for job in jobs:
             if isinstance(job, LocalTrigger):

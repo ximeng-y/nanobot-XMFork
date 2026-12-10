@@ -207,6 +207,10 @@ class CronService:
         self._lock = FileLock(str(self._action_path.parent) + ".lock")
         self.on_job = on_job
         self._store: CronStore | None = None
+        # Published for readers outside the scheduler owner. Session deletion
+        # checks bindings on the session write thread, where reloading the store
+        # would race with job creation on the event loop.
+        self._bound_session_keys: frozenset[str] = frozenset()
         self._timer_task: asyncio.Task[None] | None = None
         self._running = False
         self._active_executions = 0
@@ -215,6 +219,24 @@ class CronService:
 
     def _should_persist_store(self) -> bool:
         return self._running or self._active_executions > 0
+
+    def _publish_bound_session_keys(self) -> None:
+        store = self._store
+        self._bound_session_keys = frozenset(
+            job.payload.session_key
+            for job in (store.jobs if store is not None else ())
+            if is_bound_cron_job(job) and isinstance(job.payload.session_key, str)
+        )
+
+    def bound_session_keys(self) -> frozenset[str]:
+        """Return session keys with a bound cron job without loading the store.
+
+        Session deletion runs its protection check on the session store's write
+        thread. ``list_jobs()`` cannot run there because it reloads and may
+        replace the shared store, so this reads the snapshot the scheduler
+        publishes after every load and save.
+        """
+        return self._bound_session_keys
 
     def _is_unbound_agent_job(self, job: CronJob) -> bool:
         return job.payload.kind == "agent_turn" and not is_bound_cron_job(job)
@@ -369,6 +391,7 @@ class CronService:
         self._merge_action(self._store)
         if self._enforce_store_agent_bindings() and self._should_persist_store():
             self._save_store()
+        self._publish_bound_session_keys()
 
         return self._store
 
@@ -391,6 +414,7 @@ class CronService:
         self._store_dirty = True
         self._write_store(self._store)
         self._store_dirty = False
+        self._publish_bound_session_keys()
 
     def _write_store(self, store: CronStore) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
@@ -701,6 +725,7 @@ class CronService:
                     raise
                 logger.warning("Cron: binding saved, but directory sync failed for {}", job_id)
             self._store = candidate
+            self._publish_bound_session_keys()
             self._arm_timer()
             return moved
 

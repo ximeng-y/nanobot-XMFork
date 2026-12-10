@@ -992,6 +992,7 @@ class SessionState:
         *,
         source: str,
         expected: Mapping[str, ArchiveExpectation] | None = None,
+        protected: Callable[[str], bool] | None = None,
     ) -> list[str]:
         """Commit explicit archive memberships with their provenance."""
         added = list(dict.fromkeys(add))
@@ -999,7 +1000,7 @@ class SessionState:
         return await self._execute(
             None,
             lambda: self._store.apply_archive_changes(
-                added, removed, source=source, expected=expected,
+                added, removed, source=source, expected=expected, protected=protected,
             ),
             operation_name="apply_archive_changes",
         )
@@ -1295,11 +1296,6 @@ class SessionState:
                     session is None or session.generation != expected_generation
                 ):
                     raise SessionConflictError("delete belongs to a replaced session")
-                # Callers own protections the store cannot see, such as an open
-                # pane. Evaluate them here, while the write is committing, so a
-                # pane opened after the batch was rendered still wins.
-                if protected is not None and protected(key):
-                    raise SessionConflictError("session is protected from deletion")
                 if expected_revision is not None or expected_history_revision is not None:
                     versions = self._store.read_versions(key)
                     if versions is None or (
@@ -1325,13 +1321,19 @@ class SessionState:
                         children.setdefault(parent, []).append(row["key"])
                 pending = [key]
                 removed: set[str] = set()
-                deleted = False
                 while pending:
                     current = pending.pop()
                     if current in removed:
                         continue
                     removed.add(current)
                     pending.extend(children.get(current, ()))
+                # Callers own protections the store cannot see, such as an open
+                # pane. Evaluate them last, after the index reads above, so a
+                # pane or automation that arrived while they ran still wins.
+                if protected is not None and protected(key):
+                    raise SessionConflictError("session is protected from deletion")
+                deleted = False
+                for current in removed:
                     deleted = self._store.delete(current) or deleted
                 return deleted, removed
 

@@ -439,3 +439,51 @@ async def test_history_peek_does_not_hold_the_metadata_control_lock(tmp_path, mo
         release.set()
         await history
         await state.aclose()
+
+
+@pytest.mark.parametrize("protection", ["busy", "bound", "clear"])
+async def test_delete_trigger_guard_skips_or_holds_lock_through_commit(tmp_path, monkeypatch, protection):
+    from filelock import FileLock, Timeout
+
+    from nanobot.session.sqlite_store import SessionConflictError
+    from nanobot.triggers.local_store import LocalTriggerStore
+
+    manager = SessionManager(tmp_path)
+    state = manager.state
+    key = "websocket:guarded"
+    await state.get(key)
+    triggers = LocalTriggerStore(tmp_path)
+    # 排队前无绑定，提交时必须重新读取其他 CLI 刚写入的绑定。
+    assert triggers.list_for_session(key) == []
+    if protection == "bound":
+        triggers.create(name="late", channel="websocket", chat_id="guarded", session_key=key)
+    competing_lock = FileLock(str(triggers.root / ".lock"))
+    if protection == "busy":
+        competing_lock.acquire(timeout=0)
+    original = manager._store.run_write
+
+    def write_and_check_commit(operation):
+        result = original(operation)
+        # run_write 返回时 SQLite 已提交，但触发器锁仍须阻止其他写入者。
+        with pytest.raises(Timeout):
+            competing_lock.acquire(timeout=0)
+        return result
+
+    monkeypatch.setattr(manager._store, "run_write", write_and_check_commit)
+    try:
+        deletion = state.delete_with_removed(
+            key, protection_guard=LocalTriggerStore(tmp_path).session_delete_protection,
+        )
+        if protection == "clear":
+            assert await deletion == (True, {key})
+            assert await state.read(key) is None
+        else:
+            with pytest.raises(SessionConflictError, match="protected"):
+                await asyncio.wait_for(deletion, 2)
+            assert await state.read(key) is not None
+    finally:
+        competing_lock.release()
+        await state.aclose()
+    # 提交和回滚均释放保护锁。
+    with competing_lock.acquire(timeout=0):
+        pass

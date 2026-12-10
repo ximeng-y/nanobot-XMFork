@@ -13,6 +13,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, cast
@@ -408,23 +409,29 @@ class SessionMaintenanceService:
         transaction, so any such change that already reached the gateway wins.
         Cron bindings come from the scheduler's published snapshot: listing jobs
         here would reload and could replace the store job creation is using.
-        Local triggers are re-read from their file instead of reusing the
-        pre-queue check, because the binding may arrive while the delete waits
-        and leaves no trace in the session versions.
-        Pinned state needs the sidebar file, the only slow read here, so it runs
-        first and the in-memory protections below are sampled after it.
+        The trigger guard has already re-read bindings without waiting and
+        holds their file lock through commit. Read pinned state next, then
+        sample the in-memory protections.
         """
         pinned = read_webui_sidebar_state().get("pinned_keys")
         if isinstance(pinned, list) and key in cast(list[object], pinned):
             return True
         if self._automations is not None and self._automations.has_cron_binding(key):
             return True
-        if self._automations is not None and self._automations.has_local_trigger(key):
-            return True
         if key in self._views.open_session_keys():
+            return True
+        if (
+            self._subagents is not None
+            and self._subagents.get_running_count_by_session(key) > 0
+        ):
             return True
         chat_id = webui_chat_id(key)
         return chat_id is not None and latest_live_websocket_turn(chat_id) is not None
+
+    def _delete_protection_guard(self, key: str) -> AbstractContextManager[bool]:
+        if self._automations is None:
+            return nullcontext(False)
+        return self._automations.session_delete_protection(key)
 
     def _archive_protected(self, key: str) -> bool:
         """Recheck pane and live-turn protections while an automatic archive commits."""
@@ -732,6 +739,7 @@ class SessionMaintenanceService:
                     expected_history_revision=candidate.history_revision,
                     expected_archive=candidate.archive,
                     protected=protected,
+                    protection_guard=self._delete_protection_guard,
                 )
             except SessionConflictError:
                 skipped.append(key)

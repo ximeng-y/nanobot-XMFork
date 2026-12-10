@@ -5,6 +5,7 @@ import sqlite3
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, ExitStack
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import fields, replace
@@ -1288,6 +1289,7 @@ class SessionState:
         expected_history_revision: int | None = None,
         expected_archive: tuple[str, str] | None = None,
         protected: Callable[[str], bool] | None = None,
+        protection_guard: Callable[[str], AbstractContextManager[bool]] | None = None,
     ) -> tuple[bool, set[str]]:
         def delete() -> tuple[bool, set[str]]:
             def write() -> tuple[bool, set[str]]:
@@ -1330,6 +1332,8 @@ class SessionState:
                 # Callers own protections the store cannot see, such as an open
                 # pane. Evaluate them last, after the index reads above, so a
                 # pane or automation that arrived while they ran still wins.
+                if protection_guard is not None and guards.enter_context(protection_guard(key)):
+                    raise SessionConflictError("session is protected from deletion")
                 if protected is not None and protected(key):
                     raise SessionConflictError("session is protected from deletion")
                 deleted = False
@@ -1337,7 +1341,9 @@ class SessionState:
                     deleted = self._store.delete(current) or deleted
                 return deleted, removed
 
-            deleted, removed = self._store.run_write(write)
+            # 外部存储的保护锁在末段检查时获取，并保持到 SQLite 提交结束。
+            with ExitStack() as guards:
+                deleted, removed = self._store.run_write(write)
             with self._cache_lock:
                 for current in removed:
                     self._transients.pop(current, None)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -119,6 +120,13 @@ class WebUIAutomationRoutes:
                     await asyncio.to_thread(self.local_trigger_store.delete, job.id)
             elif self.cron_service is not None:
                 self.cron_service.remove_job(job.id)
+
+    def session_delete_protection(self, key: str) -> AbstractContextManager[bool]:
+        """使用独立锁实例，在删除提交前重新检查共享工作区的绑定。"""
+        store = self.local_trigger_store
+        if store is None:
+            return nullcontext(False)
+        return LocalTriggerStore(store.workspace_path).session_delete_protection(key)
 
     def _pending_cron_job_ids_for_all(self) -> set[str]:
         if self.cron_service is None or self.cron_pending_job_ids is None:

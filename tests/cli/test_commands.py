@@ -103,6 +103,11 @@ class _GatewayAgentContractStub:
     tools = ToolRegistry()
     subagents = MagicMock(spec=SubagentManager)
 
+    def session_lock(self, session_key: str) -> asyncio.Lock:
+        if not hasattr(self, "_session_locks"):
+            self._session_locks: dict[str, asyncio.Lock] = {}
+        return self._session_locks.setdefault(session_key, asyncio.Lock())
+
     @contextmanager
     def maintenance(self):
         yield

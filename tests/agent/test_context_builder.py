@@ -10,6 +10,19 @@ def _builder(tmp_path: Path, **kw) -> ContextBuilder:
     return ContextBuilder(workspace=tmp_path, **kw)
 
 
+def test_interactive_skill_in_system_prompt_and_next_turn_switch(tmp_path):
+    builder = _builder(tmp_path)
+    enabled = builder.build_system_prompt(channel="websocket")
+    assert "Cards are a reply format" in enabled
+    assert "nanobot" in enabled
+    for channel in (None, "telegram", "cli"):
+        assert "Cards are a reply format" not in builder.build_system_prompt(channel=channel)
+    builder.skills.disabled_skills = {"interactive-ui"}
+    assert "Cards are a reply format" not in builder.build_system_prompt(channel="websocket")
+    builder.skills.disabled_skills = set()
+    assert "Cards are a reply format" in builder.build_system_prompt(channel="websocket")
+
+
 class TestMergeMessageContent:
     def test_str_plus_str(self):
         result = ContextBuilder._merge_message_content("hello", "world")

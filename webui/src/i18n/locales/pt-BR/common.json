@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "Cartão interativo", "preview": "Prévia", "source": "Código-fonte", "copy": "Copiar HTML", "enlarge": "Ampliar cartão",
+    "generating": "Gerando cartão…", "generatingLines": "Gerando cartão ({{lines}} linhas)…",
+    "repairing": "Corrigindo cartão (tentativa {{attempt}}/{{max}})…", "repairingManually": "Tentando corrigir o cartão…", "retryRepair": "Tentar corrigir novamente",
+    "copyPlaceholder": "[Cartão: {{title}}]", "copyPlaceholderUntitled": "[Cartão interativo]",
+    "errors": { "render": "Não foi possível exibir o cartão.", "repairFailed": "A correção automática falhou após {{max}} tentativas.", "readonly": "Este cartão arquivado não pode ser corrigido automaticamente." }
+  },
   "updates": {
     "guide": {
       "entry": "Atualizar via {{method}}",

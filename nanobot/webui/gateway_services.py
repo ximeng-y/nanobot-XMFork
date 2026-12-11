@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,7 @@ from nanobot.webui.bots_api import BotsGatewayService
 from nanobot.webui.gateway_endpoint import WebUIGatewayEndpoint
 from nanobot.webui.gateway_tokens import GatewayTokenStore
 from nanobot.webui.ingress_policy import WebUIIngressPolicy
+from nanobot.webui.interactive_ui import InteractiveUIRepairService
 from nanobot.webui.media_gateway import WebUIMediaGateway
 from nanobot.webui.memory import WebUIMemoryService
 from nanobot.webui.session_projection import WebUISessionProjection
@@ -33,8 +35,9 @@ if TYPE_CHECKING:
     from nanobot.bus.queue import MessageBus
     from nanobot.channels.websocket.runtime import WebSocketConfig
     from nanobot.cron.service import CronService
-    from nanobot.session.manager import SessionManager
+    from nanobot.session.manager import Session, SessionManager
     from nanobot.triggers.local_store import LocalTriggerStore
+    from nanobot.utils.llm_runtime import LLMRuntime
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ class GatewayServices:
     transcripts: WebUITranscriptRecorder
     workspaces: WebUIWorkspaceController
     temporary_chats: WebUITemporaryChats
+    interactive_ui_repair: InteractiveUIRepairService
     session_projection: WebUISessionProjection
     bots: BotsGatewayService | None
     session_manager: SessionManager | None
@@ -72,6 +76,8 @@ def build_gateway_services(
     default_restrict_to_workspace: bool,
     config_path: Path | None = None,
     runtime_model_name: Callable[[], str | None] | None,
+    turn_runtime_resolver: Callable[[Session, Mapping[str, Any] | None], Awaitable[LLMRuntime | None]] | None = None,
+    session_lock: Callable[[str], asyncio.Lock] | None = None,
     refresh_runtime_config: Callable[[], None] | None = None,
     runtime_surface: str,
     runtime_capabilities_overrides: dict[str, Any] | None,
@@ -218,6 +224,11 @@ def build_gateway_services(
         transcripts=transcripts,
         workspaces=workspaces,
         temporary_chats=temporary_chats,
+        interactive_ui_repair=InteractiveUIRepairService(
+            session_manager=session_manager, temporary_chats=temporary_chats,
+            turn_runtime_resolver=turn_runtime_resolver,
+            session_lock=session_lock,
+        ),
         session_projection=session_projection,
         bots=bots,
         session_manager=session_manager,

@@ -89,6 +89,8 @@ class ModelRuntimeResolver:
     ) -> None:
         self._runtime = initial_runtime
         self._providers: set[LLMProvider] = {initial_runtime.provider}
+        self._independent_runtimes: list[LLMRuntime] = []
+        self._independent_runtime_lock = asyncio.Lock()
         self._model_presets = dict(model_presets or {})
         self._preset_catalog_loader = preset_catalog_loader
         self._preset_catalog_refresh_required = False
@@ -180,9 +182,22 @@ class ModelRuntimeResolver:
         self._providers.add(snapshot.provider)
         return runtime_from_provider_snapshot(snapshot)
 
+    async def resolve_independent(self, config: Config, preset: ModelPresetConfig) -> LLMRuntime:
+        """复用独立请求的相同配置，生命周期仍由网关统一管理。"""
+        async with self._independent_runtime_lock:
+            signature = provider_signature(config, preset=preset, include_fallbacks=False)
+            for runtime in self._independent_runtimes:
+                if runtime.snapshot_signature == signature:
+                    return runtime
+            snapshot = await asyncio.to_thread(build_provider_snapshot, config, preset=preset, include_fallbacks=False)
+            runtime = self.resolve_snapshot(snapshot)
+            self._independent_runtimes.append(runtime)
+            return runtime
+
     async def aclose(self) -> None:
         """Close all admitted providers, including runtimes replaced by configuration reloads."""
         self._recent_override = None
+        self._independent_runtimes.clear()
         providers, self._providers = self._providers, set()
         results = await asyncio.gather(*(provider.aclose() for provider in providers), return_exceptions=True)
         errors = [result for result in results if isinstance(result, BaseException)]

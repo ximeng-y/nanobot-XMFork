@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "インタラクティブカード", "preview": "プレビュー", "source": "ソース", "copy": "HTML をコピー", "enlarge": "カードを拡大",
+    "generating": "カードを生成中…", "generatingLines": "カードを生成中（{{lines}} 行）…",
+    "repairing": "カードを修復中（{{attempt}}/{{max}} 回目）…", "repairingManually": "カードの修復を再試行中…", "retryRepair": "修復を再試行",
+    "copyPlaceholder": "[カード：{{title}}]", "copyPlaceholderUntitled": "[インタラクティブカード]",
+    "errors": { "render": "カードを表示できませんでした。", "repairFailed": "{{max}} 回試行しましたが、自動修復に失敗しました。", "readonly": "このアーカイブ済みカードは自動修復できません。" }
+  },
   "updates": {
     "guide": {
       "entry": "{{method}}で更新",

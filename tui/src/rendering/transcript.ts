@@ -734,6 +734,11 @@ export class Transcript {
       internalBlockMode: "top-level",
       renderNode: (token, context) => {
         if (token.type !== "code") return undefined
+        if (token.lang?.trim().toLowerCase() === "ui-html") {
+          const title = extractInteractiveCardTitle(token.text)
+          return this.createText(title ? `[Interactive card: ${title} — view in WebUI]`
+            : "[Interactive card — view in WebUI]", "muted", false, "interactive-ui-placeholder")
+        }
         const code = context.defaultRender()
         if (!(code instanceof CodeRenderable)) return code
         this.decorateCodeBlock(code)
@@ -806,4 +811,10 @@ function formatDiffStat(edit: FileEditEvent): string {
   const added = typeof edit.added === "number" ? `+${edit.added}` : ""
   const deleted = typeof edit.deleted === "number" ? `-${edit.deleted}` : ""
   return [added, deleted].filter(Boolean).join(" ")
+}
+
+export function extractInteractiveCardTitle(source: string): string | null {
+  const title = /^\s*<!--\s*title:\s*([^\r\n]*?)\s*-->/i.exec(source)?.[1]
+    ?? /\bdata-nb-title\s*=\s*["']([^"']+)["']/i.exec(source)?.[1]
+  return title?.trim().slice(0, 120) || null
 }

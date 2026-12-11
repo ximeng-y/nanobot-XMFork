@@ -1,6 +1,6 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 
-export const MarkdownCodeContext = createContext({ streaming: false, highlight: true });
+export const MarkdownCodeContext = createContext({ streaming: false, highlight: true, documentReadOnly: false });
 const ScopeContext = createContext<object | null>(null);
 
 // Context invalidates resource effects even through memoized Markdown fences.

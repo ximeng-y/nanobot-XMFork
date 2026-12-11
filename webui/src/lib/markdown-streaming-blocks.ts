@@ -21,6 +21,8 @@ function containsMath(node: Nodes): boolean {
 
 /** Keep formula boundaries intact without replacing Streamdown's ordinary block grouping. */
 export function parseMathAwareMarkdownBlocks(source: string): string[] {
+  // 卡片用完整消息的源码位置定位，避免 Streamdown 分块把索引重置为零。
+  if (/^ {0,3}(?:`{3,}|~{3,})ui-html[ \t]*\r?$/im.test(source)) return [source];
   const blocks = parseMarkdownIntoBlocks(source);
   if (blocks.length < 2 || !/\$\$|\\\[/.test(source)) return blocks;
 

@@ -1,6 +1,6 @@
 import asyncio
 import signal
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from functools import partial
@@ -40,18 +40,42 @@ from nanobot.cli.webui_support import (
     _webui_endpoint_reachable,
 )
 from nanobot.config.paths import get_data_dir, is_default_workspace
-from nanobot.config.schema import Config
+from nanobot.config.schema import Config, ModelPresetConfig
 from nanobot.gateway.runtime import GatewayHealthIdentity, GatewayInstance, GatewayRuntime
 from nanobot.installation_lock import installation_access
 from nanobot.security.network import is_loopback_host
 from nanobot.session.keys import HEARTBEAT_SESSION_KEY
-from nanobot.session.manager import SessionManager
+from nanobot.session.manager import Session, SessionManager
 from nanobot.utils.evaluator import evaluate_response, resolve_evaluator_prompt
+from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.token_encoding import warmup_token_encoding
 from nanobot.webui.build import BuildMode
 from nanobot.webui.context_source_hook import create_context_source_hook
 from nanobot.webui.dev import WebUIDevError, WebUIDevServer
 from nanobot.webui.sidebar_state import ensure_webui_session_archives
+
+
+async def _resolve_webui_card_runtime(
+    agent: AgentLoop, config: Config, session: Session, descriptor: Mapping[str, Any] | None,
+) -> LLMRuntime | None:
+    if descriptor and isinstance(descriptor.get("model"), str):
+        try:
+            raw_generation = descriptor.get("generation")
+            generation: Mapping[str, Any] = cast(Mapping[str, Any], raw_generation) if isinstance(raw_generation, Mapping) else {}
+            values: dict[str, Any] = {
+                "model": descriptor["model"], "provider": descriptor.get("provider") or "auto",
+                **{key: generation[key] for key in ("max_tokens", "temperature", "reasoning_effort") if key in generation},
+            }
+            if isinstance(descriptor.get("context_window"), int):
+                values["context_window_tokens"] = descriptor["context_window"]
+            preset = ModelPresetConfig.model_validate(values)
+            return await agent.runtime_resolver.resolve_independent(config, preset)
+        except (ValueError, KeyError, RuntimeError):
+            pass
+    try:
+        return await agent.runtime_for_session(session)
+    except (ValueError, KeyError, RuntimeError):
+        return agent.llm_runtime()
 
 if TYPE_CHECKING:
     from nanobot.bots import BotRegistry
@@ -864,6 +888,9 @@ def _run_claimed_gateway(
     def _webui_runtime_model_name() -> str | None:
         return agent.model.strip() or None
 
+    async def _webui_turn_runtime_resolver(session: Session, descriptor: Mapping[str, Any] | None) -> LLMRuntime | None:
+        return await _resolve_webui_card_runtime(agent, config, session, descriptor)
+
     def _webui_refresh_runtime_config() -> None:
         agent.refresh_runtime_config()
 
@@ -886,6 +913,8 @@ def _run_claimed_gateway(
         cron_service=cron,
         local_trigger_store=trigger_store,
         webui_runtime_model_name=_webui_runtime_model_name,
+        webui_turn_runtime_resolver=_webui_turn_runtime_resolver,
+        webui_session_lock=agent.session_lock,
         webui_refresh_runtime_config=_webui_refresh_runtime_config,
         webui_cron_pending_job_ids=agent.pending_cron_job_ids_for_session,
         webui_local_trigger_pending_ids=agent.pending_local_trigger_ids_for_session,

@@ -8,9 +8,9 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from loguru import logger
 from websockets.asyncio.server import ServerConnection
@@ -74,6 +74,7 @@ from nanobot.webui.file_preview import (
 )
 from nanobot.webui.forking import handle_webui_fork_chat
 from nanobot.webui.gateway_services import GatewayServices
+from nanobot.webui.interactive_ui import MAX_AUTO_REPAIR_ATTEMPTS, InteractiveUIError
 from nanobot.webui.mcp_presets_api import normalize_mcp_preset_mentions
 from nanobot.webui.metadata import (
     WEBSOCKET_TURN_OWNER_METADATA_KEY,
@@ -2532,7 +2533,8 @@ class WebUICommandRouter:
                 connection,
                 request_id,
                 operation.task,
-                sequence=is_replay,
+                # 独立卡片修复的重放也不占连接锁，普通变更仍按原有顺序投递。
+                sequence=is_replay and action != "interactive_ui.repair",
             )
         )
         self.request_tasks[key] = delivery_task
@@ -2608,6 +2610,9 @@ class WebUICommandRouter:
         client_id: str | None = None,
     ) -> WebUIRequestResult:
         try:
+            # 独立模型调用不持有连接锁；普通消息与其他变更可继续处理。
+            if action == "interactive_ui.repair":
+                return await self._execute_interactive_ui_repair(connection, payload)
             lock = self.request_locks.setdefault(connection, asyncio.Lock())
             async with lock:
                 if action in _CONVERSATION_ACTIONS:
@@ -2716,6 +2721,59 @@ class WebUICommandRouter:
                 status=500,
                 message="WebUI mutation failed",
             )
+
+    async def _execute_interactive_ui_repair(
+        self, connection: ServerConnection, payload: dict[str, Any],
+    ) -> WebUIRequestResult:
+        if connection not in self._webui_connections:
+            return WebUIRequestResult(status=403, message="access_denied")
+        chat_id, index = payload.get("chat_id"), payload.get("block_index")
+        source_hash, error = payload.get("source_hash"), payload.get("error_summary")
+        turn_id, node_id = payload.get("turn_id"), payload.get("node_id")
+        mode, attempt = payload.get("mode"), payload.get("attempt")
+        prior = payload.get("prior_attempts", [])
+        if (
+            not isinstance(chat_id, str) or type(index) is not int or index < 0
+            or not isinstance(source_hash, str) or re.fullmatch(r"[0-9a-f]{8}", source_hash) is None
+            or not isinstance(error, str) or not error.strip() or len(error) > 2000
+            or (turn_id is not None and not isinstance(turn_id, str))
+            or (node_id is not None and not isinstance(node_id, str))
+            or not isinstance(mode, str) or mode not in {"auto", "manual"} or type(attempt) is not int
+            or not 1 <= attempt <= (MAX_AUTO_REPAIR_ATTEMPTS if mode == "auto" else 1)
+            or not isinstance(prior, list) or len(cast(list[object], prior)) > 3 or "original_html" in payload
+        ):
+            return WebUIRequestResult(status=400, message="Invalid card repair payload.")
+        previous: list[dict[str, str]] = []
+        for item in cast(list[object], prior):
+            if not isinstance(item, dict) or set(cast(dict[object, object], item)) != {"error"}:
+                return WebUIRequestResult(status=400, message="Invalid repair attempt summary.")
+            reason = cast(dict[str, object], item).get("error")
+            if not isinstance(reason, str) or len(reason) > 500:
+                return WebUIRequestResult(status=400, message="Invalid repair attempt summary.")
+            previous.append({"error": reason})
+        try:
+            with self._http_router.bus.admission.activity():
+                result = await self.gateway.interactive_ui_repair.repair_card(
+                    chat_id=chat_id, owner=connection, turn_id=turn_id, node_id=node_id,
+                    block_index=index, source_hash=source_hash, error_summary=error,
+                    prior_attempts=previous, mode=cast(Literal["auto", "manual"], mode), attempt=attempt,
+                )
+            return WebUIRequestResult(result={
+                "html": result.html, "content": result.content, "persisted": result.persisted,
+                "attempts_used": result.attempts_used, "model_name": result.model_name,
+                "static_issues": [asdict(issue) for issue in result.remaining_static_issues],
+                "failure_reason": result.failure_reason,
+            })
+        except InteractiveUIError as exc:
+            return WebUIRequestResult(status=exc.status, message=str(exc))
+        except ValueError as exc:
+            status = 409 if str(exc) in {
+                "interactive_ui_block_mismatch", "readonly_message", "stale_session_generation",
+                "assistant_text_projection_mismatch",
+            } else 400
+            return WebUIRequestResult(status=status, message=str(exc))
+        except RuntimeMaintenanceError:
+            return WebUIRequestResult(status=503, message="Gateway is busy with maintenance.")
 
     async def send_webui_response(
         self,

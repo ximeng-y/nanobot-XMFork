@@ -10,6 +10,7 @@ import type { PromptIndex, ThreadProjectionEvent, UIMessage, WebuiThreadPersiste
 import { type PromptAnchor, userPromptAnchors } from "@/components/thread/promptNavigation";
 
 interface HistoryPage {
+  patches?: ReadonlyMap<string, UIMessage>;
   messages: UIMessage[];
   body: WebuiThreadPersistedPayload;
   details: Map<string, UIMessage[]>;
@@ -98,7 +99,8 @@ function projectHistoryWindow(pages: HistoryPage[]): NonNullable<PromptHistoryNa
     if (eventIndex !== undefined) boundary = messages.length + projectWebuiThreadMessages(projectThreadEvents(body.events.slice(0, eventIndex))).length;
     messages.push(...rows);
   }
-  const window = { messages, userMessageOffset: pages[0]?.body.page?.user_message_offset ?? 0,
+  const patches = new Map(pages.flatMap((page) => [...(page.patches ?? [])]));
+  const window = { messages: messages.map((message) => patches.get(message.id) ?? message), userMessageOffset: pages[0]?.body.page?.user_message_offset ?? 0,
     hasMoreBefore: pages[0]?.body.page?.has_more_before === true,
     hasMoreAfter: pages.at(-1)?.body.page?.has_more_after === true,
     forkBoundaryMessageCount: boundary };
@@ -107,7 +109,9 @@ function projectHistoryWindow(pages: HistoryPage[]): NonNullable<PromptHistoryNa
 }
 
 /** Browsing pages never replace the canonical latest page or live turn state. */
-export function usePromptHistory(key: string | null, version: number, messages: UIMessage[]): PromptHistoryNavigation {
+export function usePromptHistory(key: string | null, version: number, messages: UIMessage[]): PromptHistoryNavigation & {
+  patchWindowMessage: (matcher: { id?: string; nodeId?: string; turnId?: string }, updater: (message: UIMessage) => UIMessage) => void;
+} {
   const { client, getToken, webuiCapabilities } = useClient();
   const enabled = !!key && webuiCapabilities.includes("webui.prompt-navigation.v1");
   const [index, setIndex] = useState<{ key: string; prompts: PromptAnchor[] } | null>(null);
@@ -119,6 +123,17 @@ export function usePromptHistory(key: string | null, version: number, messages: 
     pagesRef.current = next;
     setPages(next);
   }, []);
+  const patchWindowMessage = useCallback((matcher: { id?: string; nodeId?: string; turnId?: string }, updater: (message: UIMessage) => UIMessage) => {
+    const current = pagesRef.current;
+    if (!current.length) return;
+    const patches = new Map(current.flatMap((page) => [...(page.patches ?? [])]));
+    for (const row of projectHistoryWindow(current).messages) {
+      if (matcher.id ? row.id === matcher.id : matcher.nodeId ? row.nodeId === matcher.nodeId : row.turnId === matcher.turnId) {
+        patches.set(row.id, { ...updater(row), id: row.id, turnId: row.turnId, turnPhase: row.turnPhase });
+      }
+    }
+    publishPages(current.map((page) => ({ ...page, patches })));
+  }, [publishPages]);
   const [target, setTarget] = useState<PromptHistoryNavigation["target"]>(null);
   const [operation, setOperation] = useState<PromptHistoryNavigation["operation"]>(null);
   const [loading, setLoading] = useState(false);
@@ -327,7 +342,7 @@ export function usePromptHistory(key: string | null, version: number, messages: 
     if (cursor) void read(cursor, direction);
   };
 
-  return { prompts, window, target: currentScope ? target : null, loading: currentScope && loading,
+  return { prompts, window, patchWindowMessage, target: currentScope ? target : null, loading: currentScope && loading,
     operation: currentScope && (loading || error) ? operation : null,
     error: currentScope ? error ?? indexError : null, cancel, latest, expandTraceDetail,
     retry: () => error ? retry.current?.() : setRefresh((value) => value + 1),

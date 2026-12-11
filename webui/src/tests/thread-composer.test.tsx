@@ -37,6 +37,34 @@ function ThreadComposer(props: ComponentProps<typeof ProductionThreadComposer>) 
   return <ProductionThreadComposer ingressLimits={ingressLimits()} {...props} />;
 }
 
+describe("card composer fills", () => {
+  it("replaces only the unchanged card range and preserves handwritten prefix and suffix", async () => {
+    const onSend = vi.fn();
+    const view = render(<ThreadComposer onSend={onSend} draftKey="card-chat" />);
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "Please add details:" } });
+    view.rerender(<ThreadComposer onSend={onSend} draftKey="card-chat" cardFillRequest={{ id: 1, sourceKey: "card", text: "Option A" }} />);
+    await waitFor(() => expect(input).toHaveValue("Please add details:\nOption A"));
+    fireEvent.change(input, { target: { value: "Please add details:\nOption A\nMy notes" } });
+    view.rerender(<ThreadComposer onSend={onSend} draftKey="card-chat" cardFillRequest={{ id: 2, sourceKey: "card", text: "Option B" }} />);
+    await waitFor(() => expect(input).toHaveValue("Please add details:\nOption B\nMy notes"));
+    expect(onSend).not.toHaveBeenCalled();
+    view.rerender(<ThreadComposer onSend={onSend} draftKey="card-chat" clearCardFillSignal={{ id: 3, sourceKey: "card" }} />);
+    await waitFor(() => expect(input).toHaveValue("Please add details:\n\nMy notes"));
+  });
+
+  it("appends after edited card text or another card without overwriting it", async () => {
+    const view = render(<ThreadComposer onSend={vi.fn()} cardFillRequest={{ id: 1, sourceKey: "first", text: "A" }} />);
+    const input = screen.getByRole("textbox");
+    await waitFor(() => expect(input).toHaveValue("A"));
+    fireEvent.change(input, { target: { value: "Edited A" } });
+    view.rerender(<ThreadComposer onSend={vi.fn()} cardFillRequest={{ id: 2, sourceKey: "first", text: "B" }} />);
+    await waitFor(() => expect(input).toHaveValue("Edited A\nB"));
+    view.rerender(<ThreadComposer onSend={vi.fn()} cardFillRequest={{ id: 3, sourceKey: "second", text: "C" }} />);
+    await waitFor(() => expect(input).toHaveValue("Edited A\nB\nC"));
+  });
+});
+
 function botSummary(overrides: Partial<BotSummary> = {}): BotSummary {
   return {
     id: "default",

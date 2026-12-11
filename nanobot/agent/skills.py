@@ -103,6 +103,7 @@ class SkillsLoader:
 
     def list_skills(
         self, filter_unavailable: bool = True, *, exclude: Collection[str] = (),
+        channel: str | None = None,
     ) -> list[dict[str, str]]:
         """
         List all available skills.
@@ -114,9 +115,17 @@ class SkillsLoader:
             List of skill info dicts with 'name', 'path', 'source'.
         """
         with self.snapshot():
-            return self._list_skills(filter_unavailable, exclude)
+            return self._list_skills(filter_unavailable, exclude, channel=channel)
 
-    def _list_skills(self, filter_unavailable: bool, exclude: Collection[str]) -> list[dict[str, str]]:
+    def list_catalog_skills(self) -> list[dict[str, str]]:
+        """管理目录保留受渠道限制的技能，模型可见清单仍按渠道过滤。"""
+        with self.snapshot():
+            return self._list_skills(False, (), filter_channels=False)
+
+    def _list_skills(
+        self, filter_unavailable: bool, exclude: Collection[str], *,
+        channel: str | None = None, filter_channels: bool = True,
+    ) -> list[dict[str, str]]:
         snapshot = self._snapshot.get()
         if snapshot is not None and snapshot.entries is not None:
             skills = snapshot.entries
@@ -126,6 +135,8 @@ class SkillsLoader:
                 snapshot.entries = skills
         if exclude:
             skills = [skill for skill in skills if skill["name"] not in exclude]
+        if filter_channels:
+            skills = [skill for skill in skills if self._matches_channel(skill["name"], channel)]
         if filter_unavailable:
             return [skill for skill in skills if self._check_requirements(self._get_skill_meta(skill["name"]))]
         return skills
@@ -189,8 +200,10 @@ class SkillsLoader:
         with self.snapshot():
             return self._load_skill(name)
 
-    def _load_skill(self, name: str, *, for_context: bool = False) -> str | None:
-        skills = self.list_skills(filter_unavailable=False)
+    def _load_skill(
+        self, name: str, *, for_context: bool = False, channel: str | None = None,
+    ) -> str | None:
+        skills = self._list_skills(False, (), channel=channel, filter_channels=for_context)
         available = {skill["name"] for skill in skills}
         resolved = name if name in available else self._skill_aliases().get(name, name)
         entry = next((skill for skill in skills if skill["name"] == resolved), None)
@@ -208,7 +221,7 @@ class SkillsLoader:
             record_source(Path(entry["path"]), content)
         return content
 
-    def load_skills_for_context(self, skill_names: list[str]) -> str:
+    def load_skills_for_context(self, skill_names: list[str], *, channel: str | None = None) -> str:
         """
         Load specific skills for inclusion in agent context.
 
@@ -222,18 +235,20 @@ class SkillsLoader:
             parts = [
                 f"### Skill: {name}\n\n{content}"
                 for name in skill_names
-                if (content := self._load_skill(name, for_context=True))
+                if (content := self._load_skill(name, for_context=True, channel=channel))
             ]
         return "\n\n---\n\n".join(parts)
 
-    def get_explicitly_invoked_skills(self, text: str, *, exclude: Collection[str] = ()) -> list[str]:
+    def get_explicitly_invoked_skills(
+        self, text: str, *, exclude: Collection[str] = (), channel: str | None = None,
+    ) -> list[str]:
         """Resolve ``$skill-name`` references to enabled, available skills."""
         references = list(_SKILL_REFERENCE.finditer(text))
         if not references:
             return []
         available = {
             entry["name"]
-            for entry in self.list_skills(filter_unavailable=True, exclude=exclude)
+            for entry in self.list_skills(filter_unavailable=True, exclude=exclude, channel=channel)
         }
         aliases = self._skill_aliases()
         invoked: list[str] = []
@@ -249,20 +264,21 @@ class SkillsLoader:
         text: str,
         *,
         exclude: Collection[str] = (),
+        channel: str | None = None,
     ) -> RuntimeContextBlock | None:
         """Load non-always skills explicitly invoked by the current message."""
         with self.snapshot():
-            return self._build_explicit_skill_runtime_context(text, exclude)
+            return self._build_explicit_skill_runtime_context(text, exclude, channel=channel)
 
     def _build_explicit_skill_runtime_context(
-        self, text: str, exclude: Collection[str],
+        self, text: str, exclude: Collection[str], *, channel: str | None = None,
     ) -> RuntimeContextBlock | None:
-        skill_names = self.get_explicitly_invoked_skills(text, exclude=exclude)
+        skill_names = self.get_explicitly_invoked_skills(text, exclude=exclude, channel=channel)
         if not skill_names:
             return None
-        always_active = set(self.get_always_skills(exclude=exclude))
+        always_active = set(self.get_always_skills(exclude=exclude, channel=channel))
         skill_names = [name for name in skill_names if name not in always_active]
-        content = self.load_skills_for_context(skill_names)
+        content = self.load_skills_for_context(skill_names, channel=channel)
         if not content:
             return None
         return RuntimeContextBlock(
@@ -279,6 +295,7 @@ class SkillsLoader:
         exclude: set[str] | None = None,
         *,
         workspace: Path | None = None,
+        channel: str | None = None,
     ) -> str:
         """
         Build a summary of available skills (name, description, path).
@@ -294,10 +311,12 @@ class SkillsLoader:
             Markdown-formatted skills summary.
         """
         with self.snapshot():
-            return self._build_skills_summary(exclude, workspace=workspace)
+            return self._build_skills_summary(exclude, workspace=workspace, channel=channel)
 
-    def _build_skills_summary(self, exclude: set[str] | None, *, workspace: Path | None) -> str:
-        all_skills = self.list_skills(filter_unavailable=True, exclude=exclude or ())
+    def _build_skills_summary(
+        self, exclude: set[str] | None, *, workspace: Path | None, channel: str | None = None,
+    ) -> str:
+        all_skills = self.list_skills(filter_unavailable=True, exclude=exclude or (), channel=channel)
         if not all_skills:
             return ""
 
@@ -420,15 +439,31 @@ class SkillsLoader:
         raw_meta = self.get_skill_metadata(name) or {}
         return self._parse_nanobot_metadata(raw_meta.get("metadata"))
 
-    def get_always_skills(self, *, exclude: Collection[str] = ()) -> list[str]:
+    def _skill_allowed_channels(self, meta: dict[str, object] | None) -> frozenset[str] | None:
+        meta = meta or {}
+        channels = meta.get("channels", self._parse_nanobot_metadata(meta.get("metadata")).get("channels"))
+        if not isinstance(channels, list):
+            return None
+        values = cast(list[object], channels)
+        if not values or not all(isinstance(value, str) and value.strip() for value in values):
+            return None
+        return frozenset(str(value).strip().lower() for value in values)
+
+    def _matches_channel(self, name: str, channel: str | None) -> bool:
+        allowed = self._skill_allowed_channels(self.get_skill_metadata(name))
+        return allowed is None or (channel is not None and channel.strip().lower() in allowed)
+
+    def get_always_skills(
+        self, *, exclude: Collection[str] = (), channel: str | None = None,
+    ) -> list[str]:
         """Get skills marked as always=true that meet requirements."""
         with self.snapshot():
-            return self._get_always_skills(exclude)
+            return self._get_always_skills(exclude, channel=channel)
 
-    def _get_always_skills(self, exclude: Collection[str]) -> list[str]:
+    def _get_always_skills(self, exclude: Collection[str], *, channel: str | None = None) -> list[str]:
         return [
             entry["name"]
-            for entry in self.list_skills(filter_unavailable=True, exclude=exclude)
+            for entry in self.list_skills(filter_unavailable=True, exclude=exclude, channel=channel)
             if (meta := self.get_skill_metadata(entry["name"]) or {})
             and (
                 self._parse_nanobot_metadata(meta.get("metadata")).get("always")

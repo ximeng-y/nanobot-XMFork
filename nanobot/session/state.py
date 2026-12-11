@@ -31,6 +31,7 @@ from nanobot.session.sqlite_store import (
     SessionConflictError,
     SqliteSessionStore,
 )
+from nanobot.session.text_edit import edit_assistant_text
 from nanobot.session.types import PARENT_SESSION_KEY, SessionTypes
 from nanobot.utils.cancellation import shield_and_drain
 
@@ -753,6 +754,37 @@ class SessionState:
             return self._draft(session), result
 
         return await self._execute(key, commit, operation_name="mutate_conversation")
+
+    async def replace_assistant_message_text(
+        self, key: str, *, expected_generation: str, node_id: str | None,
+        turn_id: str | None, transform: Callable[[str], str],
+        record_id: str | None = None,
+    ) -> tuple[Session, str]:
+        def commit() -> tuple[Session, str]:
+            def write() -> tuple[Session, str]:
+                session = self._load(key)
+                if session is None or session.generation != expected_generation:
+                    raise ValueError("stale_session_generation")
+                if session.policy.persist:
+                    return self._store.replace_assistant_text_in_place(
+                        key, expected_generation=expected_generation, node_id=node_id,
+                        turn_id=turn_id, transform=transform,
+                        record_id=record_id,
+                    )
+                _, _, text = edit_assistant_text(
+                    session, node_id=node_id, turn_id=turn_id, transform=transform, record_id=record_id,
+                )
+                session.revision += 1
+                with self._cache_lock:
+                    self._transients[key] = self._working(session)
+                return session, text
+
+            identity = self.peek_identity(key)
+            session, text = write() if identity is not None and not identity.policy.persist else self._store.run_write(write)
+            self._publish(session)
+            return self._draft(session), text
+
+        return await self._execute(key, commit, operation_name="replace_assistant_message_text")
 
     async def restore_conversation(
         self,

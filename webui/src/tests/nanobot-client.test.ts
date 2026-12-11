@@ -70,6 +70,30 @@ afterEach(() => {
 });
 
 describe("NanobotClient", () => {
+  it("keeps a slow card repair pending across reconnect and applies its successful result", async () => {
+    const client = new NanobotClient({ url: "ws://test", reconnect: true, maxBackoffMs: 10,
+      socketFactory: (url) => new FakeSocket(url) as unknown as WebSocket });
+    client.connect();
+    const socket = lastSocket();
+    socket.fakeOpen();
+    const pending = client.repairInteractiveUi({
+      chat_id: "chat", node_id: "node", block_index: 0, source_hash: "source",
+      error_summary: "broken", prior_attempts: [], mode: "auto", attempt: 1,
+    });
+    const frame = JSON.parse(socket.sent.at(-1)!);
+    await vi.advanceTimersByTimeAsync(65_000);
+    socket.close();
+    await vi.advanceTimersByTimeAsync(20);
+    const reconnected = lastSocket();
+    reconnected.fakeOpen();
+    expect(reconnected.sent).toContain(JSON.stringify(frame));
+    const result = { html: "<p>Fixed</p>", content: "fixed message", persisted: true,
+      attempts_used: 1, static_issues: [], model_name: "model" };
+    reconnected.fakeMessage({ event: "webui_response", request_id: frame.request_id, ok: true, result });
+    await expect(pending).resolves.toEqual(result);
+    client.close();
+  });
+
   it.each([
     { reasoning_effort: "high", codex_fast_mode: true },
     { reasoning_effort: null, codex_fast_mode: false },

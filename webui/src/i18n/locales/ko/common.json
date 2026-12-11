@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "대화형 카드", "preview": "미리보기", "source": "소스", "copy": "HTML 복사", "enlarge": "카드 확대",
+    "generating": "카드 생성 중…", "generatingLines": "카드 생성 중 ({{lines}}줄)…",
+    "repairing": "카드 수정 중 ({{attempt}}/{{max}}회)…", "repairingManually": "카드 수정 재시도 중…", "retryRepair": "수정 재시도",
+    "copyPlaceholder": "[카드: {{title}}]", "copyPlaceholderUntitled": "[대화형 카드]",
+    "errors": { "render": "카드를 표시하지 못했습니다.", "repairFailed": "{{max}}회 시도 후에도 자동 수정에 실패했습니다.", "readonly": "보관된 카드는 자동으로 수정할 수 없습니다." }
+  },
   "updates": {
     "guide": {
       "entry": "{{method}}로 업데이트",

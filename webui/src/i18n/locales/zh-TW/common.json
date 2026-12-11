@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "互動卡片", "preview": "預覽", "source": "原始碼", "copy": "複製 HTML", "enlarge": "放大檢視",
+    "generating": "正在產生卡片…", "generatingLines": "正在產生卡片（已產生 {{lines}} 行）…",
+    "repairing": "正在修復卡片（第 {{attempt}}/{{max}} 次）…", "repairingManually": "正在重新修復卡片…", "retryRepair": "重新修復",
+    "copyPlaceholder": "[卡片：{{title}}]", "copyPlaceholderUntitled": "[互動卡片]",
+    "errors": { "render": "卡片顯示異常。", "repairFailed": "自動修復重試 {{max}} 次後仍有異常。", "readonly": "已壓縮歷史訊息中的卡片不支援自動修復。" }
+  },
   "updates": {
     "guide": {
       "entry": "透過{{method}}更新",

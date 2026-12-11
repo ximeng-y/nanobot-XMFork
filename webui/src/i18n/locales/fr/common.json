@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "Carte interactive", "preview": "Aperçu", "source": "Source", "copy": "Copier le HTML", "enlarge": "Agrandir la carte",
+    "generating": "Création de la carte…", "generatingLines": "Création de la carte ({{lines}} lignes)…",
+    "repairing": "Réparation de la carte (essai {{attempt}}/{{max}})…", "repairingManually": "Nouvelle tentative de réparation…", "retryRepair": "Réessayer",
+    "copyPlaceholder": "[Carte : {{title}}]", "copyPlaceholderUntitled": "[Carte interactive]",
+    "errors": { "render": "Impossible d’afficher la carte.", "repairFailed": "La réparation automatique a échoué après {{max}} essais.", "readonly": "Cette carte archivée ne peut pas être réparée automatiquement." }
+  },
   "updates": {
     "guide": {
       "entry": "Mettre à jour via {{method}}",

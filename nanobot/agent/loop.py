@@ -1191,6 +1191,7 @@ class AgentLoop:
             await self.runner.prepare_prompt(
                 prompt_context.build_explicit_skill_context, text,
                 include_memory=include_memory, has_cron=tools.has("cron"),
+                channel=request.channel,
             )
             if "$" in text else None
         )
@@ -3265,6 +3266,10 @@ class AgentLoop:
                 await self.runtime_event_publisher.run_status_changed(msg, session_key, "idle")
                 if delivery is not None:
                     self.runtime_event_publisher.clear_turn(session_key, run_id=delivery.run_id)
+
+    def session_lock(self, session_key: str) -> asyncio.Lock:
+        """供独立历史写回与主轮次共享会话执行边界。"""
+        return self._get_session_lock(session_key)
 
     def _get_session_lock(self, session_key: str) -> asyncio.Lock:
         lock = self._session_locks.get(session_key)

@@ -1,5 +1,13 @@
 # Nanobot WebUI: Browser Workbench for Self-Hosted AI Agents
 
+## Inline interactive cards
+
+The built-in `interactive-ui` skill encourages the agent to include lightweight HTML cards for data, concepts, comparisons, and workflows that benefit from visual explanation or local interaction. Cards can be display-only or include local tabs, collapses, filters, sliders, and calculations. Ordinary choices fill the composer without sending; only an explicitly labeled confirmation button sends a message. Repeated fills from the same card replace only its unchanged draft range, preserving text typed before and after it.
+
+Toggle the generation guidance through `interactive-ui` in Settings → Skills. Changes apply to the next turn without restarting, and disabling the skill does not delete existing cards. HTML fragments are saved with chat messages rather than separate files; the host theme, styles, and bridge are added only during preview. Cards run inside a sandboxed iframe without same-origin access, external network calls, or remote scripts and styles.
+
+While streaming, a compact status replaces the source. The main reply never waits for card checks or repairs. Faulty previews collapse in place and use an independent call to the original model, with at most three automatic attempts and no extra conversation turn; successful repairs update the existing message. After failure, expand the source or retry once manually. Compressed readonly messages and document previews do not repair automatically. Message copying retains card titles instead of HTML, while each card has its own source-copy button. TUI shows a short placeholder; view the card in WebUI.
+
 <!-- Meta description: Run nanobot from a browser WebUI with persistent and temporary chats, visible tool activity, workspace controls, Apps, skill discovery, settings, and Automations. -->
 
 The WebUI is nanobot's browser workbench. It is included with `nanobot-ai` and shares the same gateway, settings, and saved conversations as the terminal UI (TUI).

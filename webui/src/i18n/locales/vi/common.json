@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "Thẻ tương tác", "preview": "Xem trước", "source": "Mã nguồn", "copy": "Sao chép HTML", "enlarge": "Phóng to thẻ",
+    "generating": "Đang tạo thẻ…", "generatingLines": "Đang tạo thẻ ({{lines}} dòng)…",
+    "repairing": "Đang sửa thẻ (lần {{attempt}}/{{max}})…", "repairingManually": "Đang thử sửa lại thẻ…", "retryRepair": "Thử sửa lại",
+    "copyPlaceholder": "[Thẻ: {{title}}]", "copyPlaceholderUntitled": "[Thẻ tương tác]",
+    "errors": { "render": "Không thể hiển thị thẻ.", "repairFailed": "Sửa tự động thất bại sau {{max}} lần thử.", "readonly": "Không thể tự động sửa thẻ đã lưu trữ này." }
+  },
   "updates": {
     "guide": {
       "entry": "Cập nhật qua {{method}}",

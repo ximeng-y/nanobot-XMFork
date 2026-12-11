@@ -67,6 +67,7 @@ for (const { width, dark, variant } of [
         const image = page.getByRole("img", { name, exact: true });
         await expect(image).toBeVisible();
         expect(await image.evaluate(node => ({ width: (node as HTMLImageElement).naturalWidth, height: (node as HTMLImageElement).naturalHeight }))).toEqual({ width: 480, height: 320 });
+        const thumbnailSrc = await image.getAttribute("src");
         const chip = chips.filter({ has: image });
         const box = (await chip.boundingBox())!;
         expect(box.width).toBe(96);
@@ -80,7 +81,25 @@ for (const { width, dark, variant } of [
         expect(target.height).toBeGreaterThanOrEqual(44);
         expect(target.x + target.width).toBeCloseTo(box.x + box.width - 1);
         expect(target.y).toBeCloseTo(box.y + 1);
-        await expectAttachmentDetails(page, chip, name, width < 640);
+        // 图片主区域打开大图预览，悬停仍显示文件名与大小。
+        const info = chip.getByRole("button", { name, exact: true });
+        const size = await info.getAttribute("aria-description");
+        expect(size).toMatch(/^\d+(?:\.\d+)? (?:B|KiB|MiB)$/);
+        if (width >= 640) {
+          await info.hover();
+          await expect(page.getByRole("tooltip")).toContainText(name);
+          await expect(page.getByRole("tooltip")).toContainText(size!);
+        }
+        if (width < 640) await info.tap();
+        else await info.click();
+        const preview = page.getByRole("dialog", { name, exact: true });
+        const large = preview.getByRole("img", { name, exact: true });
+        await expect(large).toBeVisible();
+        expect(await large.getAttribute("src")).toBe(thumbnailSrc);
+        await page.keyboard.press("Escape");
+        await expect(preview).toHaveCount(0);
+        await expect(info).toBeFocused();
+        await page.mouse.move(0, 0);
       }
       const document = chips.filter({ has: page.getByRole("button", { name: "report.pdf", exact: true }) });
       await expect(document).toHaveText("PDF");
@@ -88,7 +107,29 @@ for (const { width, dark, variant } of [
       const documentBox = (await document.boundingBox())!;
       expect(documentBox.width).toBe(96);
       expect(documentBox.height).toBe(96);
+      // 文档仍打开原来的文件详情，不进入图片图集。
       await expectAttachmentDetails(page, document, "report.pdf", width < 640);
+
+      // 多图共用一个弹窗：从点击的图片开始，只在图片之间前后切换。
+      const notesInfo = chips.filter({ has: page.getByRole("img", { name: "notes.png", exact: true }) })
+        .getByRole("button", { name: "notes.png", exact: true });
+      if (width < 640) await notesInfo.tap();
+      else await notesInfo.click();
+      const notesPreview = page.getByRole("dialog", { name: "notes.png", exact: true });
+      await expect(notesPreview.getByRole("img", { name: "notes.png", exact: true })).toBeVisible();
+      await expect(notesPreview.getByText("3 / 3", { exact: true })).toBeVisible();
+      await page.keyboard.press("ArrowLeft");
+      await expect(page.getByRole("dialog", { name: "dark.png", exact: true })
+        .getByRole("img", { name: "dark.png", exact: true })).toBeVisible();
+      await expect(page.getByText("2 / 3", { exact: true })).toBeVisible();
+      await page.keyboard.press("ArrowRight");
+      await expect(page.getByRole("dialog", { name: "notes.png", exact: true })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(notesInfo).toBeFocused();
+      await expect(chips).toHaveCount(4);
+      await page.mouse.move(0, 0);
+
       expect(await page.evaluate(() => window.document.documentElement.scrollWidth)).toBe(width);
       await page.getByRole("textbox").fill("Compare these images with the report.");
       const screenshot = testInfo.outputPath("composer-attachments.png");

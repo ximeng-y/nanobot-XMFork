@@ -451,7 +451,7 @@ describe("ThreadComposer — attachments", () => {
     expect(encodeImage).not.toHaveBeenCalled();
   });
 
-  it("blocks send while an image is still encoding", async () => {
+  it("previews an encoding image and only sends it once encoding finishes", async () => {
     const file = pngFile("slow.png");
     let resolveEncode: (r: EncodeResponse) => void = () => {};
     encodeImage.mockReturnValueOnce(
@@ -463,17 +463,25 @@ describe("ThreadComposer — attachments", () => {
 
     render(<ThreadComposer onSend={onSend} />);
 
-    const fileInput = screen
-      .getByLabelText(/message input/i)
-      .closest("form")!
-      .querySelector('input[type="file"]') as HTMLInputElement;
+    const form = screen.getByLabelText(/message input/i).closest("form")!;
+    const fileInput = form.querySelector('input[type="file"]') as HTMLInputElement;
 
     await act(async () => {
       fireEvent.change(fileInput, { target: { files: [file] } });
     });
 
-    expect(screen.getByRole("img", { name: "slow.png" })).toBeInTheDocument();
+    const thumbnail = screen.getByRole("img", { name: "slow.png" });
     expect(screen.getByLabelText("Encoding…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /send message/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "slow.png" }));
+    const preview = screen.getByRole("dialog", { name: "slow.png" });
+    // 大图用的是编码前就存在的 previewUrl，而不是编码完成后的 dataUrl。
+    expect(within(preview).getByRole("img", { name: "slow.png" }))
+      .toHaveAttribute("src", thumbnail.getAttribute("src"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
     const textarea = screen.getByLabelText(/message input/i);
     fireEvent.change(textarea, { target: { value: "hello" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
@@ -483,8 +491,122 @@ describe("ThreadComposer — attachments", () => {
       resolveEncode(resolveReady(file));
       await Promise.resolve();
     });
+    fireEvent.click(screen.getByRole("button", { name: "slow.png" }));
+    expect(within(screen.getByRole("dialog", { name: "slow.png" })).getByRole("img", { name: "slow.png" }))
+      .toHaveAttribute("src", expect.stringContaining("blob:"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens the clicked image and pages through queued images only", async () => {
+    const first = pngFile("first.png");
+    const second = pngFile("second.png");
+    encodeImage.mockImplementation(async (file) => resolveReady(file));
+
+    render(<ThreadComposer onSend={vi.fn()} />);
+
+    const form = screen.getByLabelText(/message input/i).closest("form")!;
+    const fileInput = form.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [first, pdfFile("report.pdf"), second] } });
+    });
+    await waitFor(() => expect(screen.getAllByTestId("composer-chip")).toHaveLength(3));
+
+    fireEvent.click(screen.getByRole("button", { name: "second.png" }));
+    const secondPreview = screen.getByRole("dialog", { name: "second.png" });
+    expect(within(secondPreview).getByText("2 / 2")).toBeInTheDocument();
+    expect(within(secondPreview).getByRole("img", { name: "second.png" })).toBeInTheDocument();
+
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
+    const firstPreview = screen.getByRole("dialog", { name: "first.png" });
+    expect(within(firstPreview).getByText("1 / 2")).toBeInTheDocument();
+    expect(within(firstPreview).getByRole("img", { name: "first.png" })).toBeInTheDocument();
+
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(screen.getByRole("dialog", { name: "second.png" })).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // 文档仍走原来的详情面板，不进入图片图集。
+    const documentChip = screen.getAllByTestId("composer-chip")[1];
+    fireEvent.click(within(documentChip).getByRole("button", { name: "report.pdf" }));
+    const details = screen.getByRole("dialog", { name: "report.pdf" });
+    expect(within(details).getByText("report.pdf")).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("restores the draft and focus unchanged after closing the preview", async () => {
+    const user = userEvent.setup();
+    const first = pngFile("first.png");
+    const second = pngFile("second.png");
+    encodeImage.mockImplementation(async (file) => resolveReady(file));
+    const onSend = vi.fn();
+
+    render(<ThreadComposer onSend={onSend} />);
+
+    const textarea = screen.getByLabelText(/message input/i);
+    fireEvent.change(textarea, { target: { value: "compare these" } });
+    const fileInput = textarea.closest("form")!.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [first, second] } });
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: /send message/i })).toBeEnabled());
+
+    const opener = screen.getByRole("button", { name: "first.png" });
+    await user.click(opener);
+    expect(screen.getByRole("dialog", { name: "first.png" })).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(screen.getByRole("dialog", { name: "second.png" })).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(opener).toHaveFocus());
+    expect(textarea).toHaveValue("compare these");
+    expect(screen.getAllByTestId("composer-chip")).toHaveLength(2);
+    expect(screen.getAllByRole("img").map((image) => image.getAttribute("alt")))
+      .toEqual(["first.png", "second.png"]);
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend.mock.calls[0][1].map((item: { media: { name: string } }) => item.media.name))
+      .toEqual(["first.png", "second.png"]);
+  });
+
+  it("keeps the preview closed on removal and closes it when a send clears the attachments", async () => {
+    const first = pngFile("first.png");
+    const second = pngFile("second.png");
+    encodeImage.mockImplementation(async (file) => resolveReady(file));
+    let acceptSend: (accepted: boolean) => void = () => {};
+    const onSend = vi.fn(() => new Promise<boolean>((resolve) => { acceptSend = resolve; }));
+
+    render(<ThreadComposer onSend={onSend} />);
+
+    const textarea = screen.getByLabelText(/message input/i);
+    const fileInput = textarea.closest("form")!.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [first, second] } });
+    });
+    await waitFor(() => expect(screen.getAllByTestId("composer-chip")).toHaveLength(2));
+
+    fireEvent.click(within(screen.getAllByTestId("composer-chip")[0]).getByRole("button", { name: "Remove attachment" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getAllByTestId("composer-chip")).toHaveLength(1);
+    expect(screen.queryByRole("img", { name: "first.png" })).not.toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: "send it" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    // 发送还没被接受，附件仍在草稿中，可继续预览。
+    fireEvent.click(screen.getByRole("button", { name: "second.png" }));
+    expect(screen.getByRole("dialog", { name: "second.png" })).toBeInTheDocument();
+
+    await act(async () => {
+      acceptSend(true);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(screen.queryByTestId("composer-chip")).not.toBeInTheDocument();
   });
 
   it("surfaces an inline error when encoding fails", async () => {

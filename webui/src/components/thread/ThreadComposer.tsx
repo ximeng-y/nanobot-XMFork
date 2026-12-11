@@ -50,6 +50,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { AttachmentCard, AttachmentTypeFace, attachmentCardActionClassName } from "@/components/AttachmentCard";
+import { ImageLightbox } from "@/components/ImageLightbox";
 import { ComposerActionIcon, type ComposerActionState } from "@/components/thread/ComposerActionIcon";
 import {
   CliAppMentionPalette,
@@ -110,6 +111,7 @@ import type {
   WorkspacesPayload,
   ProjectDirectory,
   WorkspaceDirectoriesPayload,
+  UIImage,
 } from "@/lib/types";
 import { requestSkillsRefresh } from "@/lib/skill-events";
 import {
@@ -808,6 +810,25 @@ export function ThreadComposer({
     [images],
   );
   const hasErrors = images.some((img) => img.status === "error");
+
+  // 待发送图片的大图预览：状态只存在于 Composer 中，不进入草稿或发送数据。
+  type PreviewImage = UIImage & { id: string };
+  const [previewImageId, setPreviewImageId] = useState<string | null>(null);
+  const previewImages = useMemo(
+    () => images.flatMap((img): PreviewImage[] => (
+      img.kind === "image" && img.previewUrl && img.status !== "error"
+        ? [{ id: img.id, url: img.previewUrl, name: img.file.name }]
+        : []
+    )),
+    [images],
+  );
+  const previewIndex = previewImageId === null
+    ? -1
+    : previewImages.findIndex((img) => img.id === previewImageId);
+  useEffect(() => {
+    // 图片被删除、变为错误状态或发送后清空时，不保留指向失效附件的预览。
+    if (previewImageId !== null && previewIndex < 0) setPreviewImageId(null);
+  }, [previewImageId, previewIndex]);
 
   const isUserShell = value.trimStart().startsWith("!");
   const requiresModelSetup = modelNeedsSetup && !isUserShell;
@@ -1955,6 +1976,7 @@ export function ThreadComposer({
   };
 
   return (
+    <>
     <form
       ref={formRef}
       data-compact-controls={compactControls ? "true" : undefined}
@@ -2087,6 +2109,9 @@ export function ThreadComposer({
                 formatError={(reason) => reason === "too_large"
                   ? formatUploadTooLarge(img.file.size, img.kind === "video" ? maxVideoBytes : maxFileBytes)
                   : formatRejection(reason)}
+                onPreview={img.kind === "image" && img.previewUrl && img.status !== "error"
+                  ? () => setPreviewImageId(img.id)
+                  : undefined}
                 onRemove={() => removeChip(img.id)}
                 onKeyDown={onChipKey(img.id)}
                 registerRef={(el) => {
@@ -2368,6 +2393,14 @@ export function ThreadComposer({
         </div>
       ) : null}
     </form>
+    {/* 一个共享弹窗挂在表单外，切图只改 Composer 的选中附件。 */}
+    <ImageLightbox
+      images={previewImages}
+      index={previewIndex >= 0 ? previewIndex : null}
+      onIndexChange={(next) => setPreviewImageId(previewImages[next]?.id ?? null)}
+      onOpenChange={(open) => { if (!open) setPreviewImageId(null); }}
+    />
+    </>
   );
 }
 
@@ -2541,6 +2574,8 @@ interface AttachmentChipProps {
   labelEncoding: string;
   normalizedHint: (origBytes: number, currentBytes: number) => string;
   formatError: (reason: AttachmentError) => string;
+  /** 仅可预览的图片传入；提供后主区域点击打开大图而不是文件详情。 */
+  onPreview?: () => void;
   onRemove: () => void;
   onKeyDown: (e: ReactKeyboardEvent<HTMLButtonElement>) => void;
   registerRef: (el: HTMLButtonElement | null) => void;
@@ -2552,6 +2587,7 @@ function AttachmentChip({
   labelEncoding,
   normalizedHint,
   formatError,
+  onPreview,
   onRemove,
   onKeyDown,
   registerRef,
@@ -2566,6 +2602,7 @@ function AttachmentChip({
   return (
     <div className="flex w-24 max-w-full shrink-0 flex-col gap-1" data-testid="composer-chip">
       <AttachmentCard name={image.file.name} description={sizeLabel} invalid={!!error}
+        onPrimaryClick={onPreview}
         action={<button type="button" ref={registerRef} onClick={onRemove} onKeyDown={onKeyDown}
           aria-label={labelRemove} aria-description={image.file.name} title={labelRemove}
           className={cn(attachmentCardActionClassName, "group/remove focus-visible:bg-black/50 focus-visible:ring-white")}>

@@ -39,6 +39,8 @@ export type MessageDeliveryErrorKind =
 export interface UIImage {
   url?: string;
   name?: string;
+  /** 可选的可见说明（如文件大小）；提供时大图预览会在底部同时显示名称和该说明。 */
+  description?: string;
 }
 
 export type UIMediaKind = "image" | "video" | "file";

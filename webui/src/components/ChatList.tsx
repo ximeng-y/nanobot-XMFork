@@ -861,8 +861,12 @@ export const ChatList = memo(function ChatList({
                       ? resolveSessionBot(s, botLookup, defaultBotLabel)
                       : null;
                     // Bot groups already show the avatar next to the group
-                    // header, so their rows do not repeat it.
-                    const rowBotBadge = group.kind === "bot" ? null : resolvedBot;
+                    // header, so their rows do not repeat it. The aggregated
+                    // deleted-bots group mixes several bots, so its rows keep
+                    // the badge to say which bot a session came from.
+                    const rowBotBadge = group.kind === "bot" && !group.botDeleted
+                      ? null
+                      : resolvedBot;
                     const deletedBotHistory = resolvedBot?.deleted === true;
                     const readOnlySession = s.readOnly === true || deletedBotHistory;
                     const resolvedPaneGroup = paneGroup ?? {

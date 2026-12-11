@@ -2070,9 +2070,11 @@
 
 /* Expanded bot groups cap their session list at five rows and scroll the rest
    internally, so one long group cannot push the remaining sidebar sections out
-   of view. Row height follows the active density; touch pointers enlarge rows
-   through the 44px row action target. Multi-pane tab groups are one row each
-   and can exceed the cap, which only bounds the viewport height. */
+   of view. Session rows take their minimum height from the same variable that
+   caps the viewport, so the two stay in sync even on touch pointers where rows
+   without actions have no 44px action target to stretch them. Multi-pane tab
+   groups are one row each and can exceed the cap, which only bounds the
+   viewport height. */
 .sidebar-bot-session-viewport {
   --sidebar-session-row-height: 2rem;
   --sidebar-session-row-gap: 0.125rem;
@@ -2083,12 +2085,17 @@
   overflow-y: auto;
 }
 
+.sidebar-bot-session-viewport > li > [data-chat-row] {
+  min-height: var(--sidebar-session-row-height);
+}
+
 .sidebar-bot-session-viewport[data-density="compact"] {
   --sidebar-session-row-height: 1.75rem;
 }
 
 @media (pointer: coarse) {
-  .sidebar-bot-session-viewport {
+  .sidebar-bot-session-viewport,
+  .sidebar-bot-session-viewport[data-density="compact"] {
     --sidebar-session-row-height: 2.75rem;
   }
 }

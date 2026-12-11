@@ -96,8 +96,12 @@ describe("ChatList", () => {
     expect(within(deletedGroup).queryByRole("button", { name: "New topic" })).not.toBeInTheDocument();
     expect(deletedGroup.querySelector("[data-sidebar-bot-group-header]"))
       .toHaveAttribute("data-bot-deleted", "true");
-    expect(within(deletedGroup).queryByRole("button", { name: "Old Bot (Deleted)" }))
-      .not.toBeInTheDocument();
+    const deletedRow = within(deletedGroup).getByText("Old notes")
+      .closest<HTMLElement>("[data-chat-row]")!;
+    // The deleted-bots group aggregates several bots, so each row keeps the
+    // badge that names the bot the session belonged to.
+    expect(within(deletedRow).getByRole("button", { name: "Old Bot (Deleted)" }))
+      .toBeInTheDocument();
 
     const researchRow = within(researchGroup).getByRole("button", {
       name: "@sage Research notes",

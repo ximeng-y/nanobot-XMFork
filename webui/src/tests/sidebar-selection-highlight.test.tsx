@@ -135,11 +135,18 @@ describe("sidebar selection highlight geometry", () => {
     Object.defineProperty(box, "clientHeight", { value: 60, configurable: true });
     const highlight = screen.getByTestId("scroll-selection-highlight");
     expect(highlight.style.clipPath).toBe("");
+    paint();
 
     targetTop = 60;
     act(() => { box.dispatchEvent(new Event("scroll")); });
     paint();
     expect(highlight.style.clipPath).toBe("inset(40px 0 0px 0)");
+    // The highlight lands on the scrolled row in the same frame instead of
+    // animating from its previous position inside the viewport.
+    expect(highlight.style.transform).toBe("translate3d(0px, 60px, 0)");
+    expect(highlight.style.transitionProperty).toBe("none");
+    paint();
+    expect(highlight.style.transitionProperty).toBe("");
 
     targetTop = 120;
     act(() => { box.dispatchEvent(new Event("scroll")); });

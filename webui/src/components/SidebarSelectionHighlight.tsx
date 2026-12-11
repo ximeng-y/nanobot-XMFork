@@ -50,6 +50,9 @@ export function SidebarSelectionHighlight({
 
     let restoreTransitionFrame: number | null = null;
     let positionFrame: number | null = null;
+    // Scroll repositioning must not animate: the target moves without the user
+    // switching rows, so the highlight has to land on it in the same frame.
+    let instantPosition = false;
 
     const scrollClip = (targetRect: DOMRect) => {
       let top = 0;
@@ -80,8 +83,9 @@ export function SidebarSelectionHighlight({
         return;
       }
 
-      const firstPosition = !positionedRef.current;
-      if (firstPosition) highlight.style.transitionProperty = "none";
+      const instant = !positionedRef.current || instantPosition;
+      instantPosition = false;
+      if (instant) highlight.style.transitionProperty = "none";
 
       // Preserve fractional layout coordinates so the highlight shares the
       // target's edges, including where it meets an adjacent hover background.
@@ -96,7 +100,10 @@ export function SidebarSelectionHighlight({
       highlight.style.opacity = "1";
       positionedRef.current = true;
 
-      if (firstPosition) {
+      if (instant) {
+        if (restoreTransitionFrame !== null) {
+          window.cancelAnimationFrame(restoreTransitionFrame);
+        }
         restoreTransitionFrame = window.requestAnimationFrame(() => {
           highlight.style.removeProperty("transition-property");
           restoreTransitionFrame = null;
@@ -106,7 +113,8 @@ export function SidebarSelectionHighlight({
 
     // Measure once per animation frame so React rerenders do not repeatedly
     // retarget a transition before the browser has advanced its current frame.
-    const schedulePosition = () => {
+    const schedulePosition = (instant = false) => {
+      if (instant) instantPosition = true;
       if (positionFrame !== null) return;
       positionFrame = window.requestAnimationFrame(() => {
         positionFrame = null;
@@ -114,17 +122,21 @@ export function SidebarSelectionHighlight({
       });
     };
 
+    // Resize and React rerenders transition to the new geometry; only scroll
+    // needs the instant path.
+    const scheduleResize = () => schedulePosition();
     if (!positionedRef.current) position();
     else schedulePosition();
     const resizeObserver =
-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedulePosition);
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(scheduleResize);
     resizeObserver?.observe(container);
     resizeObserver?.observe(target);
-    window.addEventListener("resize", schedulePosition);
+    window.addEventListener("resize", scheduleResize);
     // Nested scroll areas (for example a capped bot session list) move the
     // target without resizing it; scroll does not bubble, so listen during
     // capture to catch scrolls from descendants too.
-    container.addEventListener("scroll", schedulePosition, true);
+    const handleScroll = () => schedulePosition(true);
+    container.addEventListener("scroll", handleScroll, true);
 
     return () => {
       if (restoreTransitionFrame !== null) {
@@ -135,8 +147,8 @@ export function SidebarSelectionHighlight({
       }
       highlight?.style.removeProperty("transition-property");
       resizeObserver?.disconnect();
-      window.removeEventListener("resize", schedulePosition);
-      container.removeEventListener("scroll", schedulePosition, true);
+      window.removeEventListener("resize", scheduleResize);
+      container.removeEventListener("scroll", handleScroll, true);
     };
   });
 

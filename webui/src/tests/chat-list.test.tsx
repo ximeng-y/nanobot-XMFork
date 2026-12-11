@@ -114,6 +114,8 @@ describe("ChatList", () => {
 
     const externalButton = within(researchGroup).getByRole("button", { name: "Channel notes" });
     const externalRow = externalButton.closest<HTMLElement>("[data-chat-row]")!;
+    // 单渠道分组已由组头统一标注，行内不重复渠道。
+    expect(within(externalRow).queryByText("telegram")).toBeNull();
     expect(externalButton).toHaveAttribute("draggable", "false");
     fireEvent.contextMenu(externalRow);
     expect(screen.queryByRole("menuitem")).not.toBeInTheDocument();
@@ -174,6 +176,52 @@ describe("ChatList", () => {
     expect(screen.getByRole("region", { name: "Research Bot" })
       .querySelector(".sidebar-bot-session-viewport"))
       .toHaveAttribute("data-density", "compact");
+  });
+
+  it("keeps each session's channel visible when a bot group mixes channels", () => {
+    render(
+      <ChatList
+        sessions={[
+          session({
+            chatId: "telegram",
+            title: "Telegram notes",
+            botId: "research",
+            botName: "Research Bot",
+            sourceChannel: "telegram",
+            readOnly: true,
+          }),
+          session({
+            chatId: "qq",
+            title: "QQ notes",
+            botId: "research",
+            botName: "Research Bot",
+            sourceChannel: "qq",
+            readOnly: true,
+          }),
+        ]}
+        activeKey={null}
+        onSelect={vi.fn()}
+        onRequestDelete={vi.fn()}
+        onTogglePin={vi.fn()}
+        onRequestRename={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const region = screen.getByRole("region", { name: "Research Bot" });
+    // 组头只能汇总渠道，行内要标出每条会话自己的来源。
+    expect(within(region).getByText("telegram / qq")).toBeInTheDocument();
+    const rowFor = (title: string) => within(region)
+      .getByText(title)
+      .closest<HTMLElement>("[data-chat-row]")!;
+    const telegramRow = rowFor("Telegram notes");
+    const qqRow = rowFor("QQ notes");
+    expect(within(telegramRow).getByText("telegram"))
+      .toHaveAttribute("data-sidebar-session-channel");
+    expect(within(qqRow).getByText("qq"))
+      .toHaveAttribute("data-sidebar-session-channel");
+    expect(within(telegramRow).queryByRole("button", { name: "Research Bot" })).toBeNull();
+    expect(within(qqRow).queryByRole("button", { name: "Research Bot" })).toBeNull();
   });
 
   it("opens a conversation's existing actions from the row context menu", async () => {

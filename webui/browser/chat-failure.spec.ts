@@ -11,7 +11,9 @@ for (const locale of ["en", "zh-CN", "zh-TW", "fr", "ja", "ko", "es", "pt-BR", "
       await page.emulateMedia({ reducedMotion: "reduce" });
       await page.goto(`/browser/fixture.html?case=chat-failure&notice=sandbox&gateway=${gateway}`);
       const notice = page.locator(".thread-composer-notice");
-      await expect(notice).toContainText(gateway === "bwrap" ? "Bubblewrap (bwrap)" : "macOS Seatbelt (sandbox-exec)");
+      // The first fixture load in a shard compiles the scene's module graph on a
+      // cold Vite server, which can outlast the default 5s under CI load.
+      await expect(notice).toContainText(gateway === "bwrap" ? "Bubblewrap (bwrap)" : "macOS Seatbelt (sandbox-exec)", { timeout: 15_000 });
       await expect(notice).not.toContainText(/{{|settings\.sandbox/);
       const action = notice.getByRole("button", { name: copy.notice.configurePath.replace("{{launcher}}", executable), exact: true });
       await expect(action).toBeInViewport({ ratio: 1 });

@@ -149,6 +149,19 @@ function SidebarSessionHandle({ handle }: { handle: ChatSummary["handle"] }) {
   );
 }
 
+// 单 Bot 分组若混合了多个渠道（如 QQ 与 Telegram），组头只能给出汇总，
+// 行内再标出该会话自己的渠道，避免用户逐条点开才能区分来源。
+function SidebarSessionChannel({ channel }: { channel: string }) {
+  return (
+    <span
+      data-sidebar-session-channel
+      className="max-w-16 shrink-0 truncate rounded-full bg-sidebar-accent px-1.5 py-0.5 text-[10px] font-medium leading-3 text-sidebar-muted-foreground"
+    >
+      {channel}
+    </span>
+  );
+}
+
 function readCollapsedPaneGroups(): Set<string> {
   try {
     const value = JSON.parse(window.localStorage.getItem(
@@ -772,6 +785,10 @@ export const ChatList = memo(function ChatList({
           const hiddenInGroup = Math.max(0, group.sessions.length - visibleSessions.length);
           const canToggleFold = group.sessions.length > COLLAPSED_CHATS_VISIBLE_COUNT;
           const groupCollapsed = isCollapsedProject(group, collapsedGroups);
+          // 单 Bot 分组混合渠道时，组头只能显示汇总，行内保留各自的渠道提示。
+          const mixedChannelGroup = group.kind === "bot"
+            && !group.botDeleted
+            && (group.channels?.length ?? 0) > 1;
           return (
             <section key={group.id} aria-label={group.label} className="relative z-[1]">
               {index === firstProjectGroupIndex ? (
@@ -843,13 +860,32 @@ export const ChatList = memo(function ChatList({
                       && "sidebar-child-list ms-4 pb-1",
                   )}
                 >
-                  <ul className="space-y-0.5">
+                  <ul
+                    className={cn(
+                      "space-y-0.5",
+                      group.kind === "bot"
+                        && "sidebar-bot-session-viewport sidebar-scrollbar",
+                    )}
+                    data-density={
+                      group.kind === "bot" && compact ? "compact" : undefined
+                    }
+                  >
                   {visibleSessions.map((s) => {
                     const topicActive = s.key === activeKey;
                     const paneGroup = paneGroups[s.key];
                     const title = displayTitle(s, titleOverrides, t("chat.newChat"));
                     const resolvedBot = botGroupingEnabled
                       ? resolveSessionBot(s, botLookup, defaultBotLabel)
+                      : null;
+                    // Bot groups already show the avatar next to the group
+                    // header, so their rows do not repeat it. The aggregated
+                    // deleted-bots group mixes several bots, so its rows keep
+                    // the badge to say which bot a session came from.
+                    const rowBotBadge = group.kind === "bot" && !group.botDeleted
+                      ? null
+                      : resolvedBot;
+                    const rowChannel = mixedChannelGroup
+                      ? resolvedBot?.channel ?? null
                       : null;
                     const deletedBotHistory = resolvedBot?.deleted === true;
                     const readOnlySession = s.readOnly === true || deletedBotHistory;
@@ -1047,9 +1083,11 @@ export const ChatList = memo(function ChatList({
                               && "bg-sidebar-accent/55 text-sidebar-accent-foreground",
                           )}
                         >
-                          {resolvedBot && !deleteSelectionMode && renamingKey !== s.key ? (
+                          {rowBotBadge
+                            && !deleteSelectionMode
+                            && renamingKey !== s.key ? (
                             <BotSessionBadge
-                              bot={resolvedBot}
+                              bot={rowBotBadge}
                               token={botAvatarToken}
                               deletedLabel={deletedBotLabel}
                               handleName={s.handle?.name}
@@ -1097,7 +1135,16 @@ export const ChatList = memo(function ChatList({
                                 />
                               ) : null}
                               <span className="relative flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-                                {resolvedBot ? null : <SidebarSessionHandle handle={s.handle} />}
+                                {rowBotBadge
+                                  ? null
+                                  : (
+                                    <>
+                                      {rowChannel
+                                        ? <SidebarSessionChannel channel={rowChannel} />
+                                        : null}
+                                      <SidebarSessionHandle handle={s.handle} />
+                                    </>
+                                  )}
                                 <span className="min-w-0 flex-1 truncate font-normal leading-5">
                                   {title}
                                 </span>

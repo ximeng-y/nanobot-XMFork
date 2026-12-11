@@ -45,7 +45,7 @@ describe("ChatList", () => {
     vi.unstubAllGlobals();
   });
 
-  it("groups by bot while preserving archive, badge disclosure, and read-only history", async () => {
+  it("groups by bot while keeping bot identity in the group header", async () => {
     const onSelect = vi.fn();
     const onToggleGroup = vi.fn();
     const onNewChatWithBot = vi.fn();
@@ -94,27 +94,32 @@ describe("ChatList", () => {
     const deletedGroup = screen.getByRole("region", { name: "Deleted Bots" });
     expect(within(deletedGroup).getByText("Old notes")).toBeInTheDocument();
     expect(within(deletedGroup).queryByRole("button", { name: "New topic" })).not.toBeInTheDocument();
-    expect(within(deletedGroup).getByRole("button", { name: "Old Bot (Deleted)" }))
+    expect(deletedGroup.querySelector("[data-sidebar-bot-group-header]"))
       .toHaveAttribute("data-bot-deleted", "true");
-
-    const researchRow = within(researchGroup).getByRole("button", { name: "Research notes" })
+    const deletedRow = within(deletedGroup).getByText("Old notes")
       .closest<HTMLElement>("[data-chat-row]")!;
-    const badge = within(researchRow).getByRole("button", { name: "Research Bot" });
-    fireEvent.pointerDown(badge, { pointerType: "touch" });
-    fireEvent.click(badge);
-    const bubble = await screen.findByRole("dialog");
-    expect(within(bubble).getByText("Research Bot")).toBeInTheDocument();
-    expect(within(bubble).getByText("@sage")).toBeInTheDocument();
-    expect(onSelect).not.toHaveBeenCalled();
-    fireEvent.click(badge);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    // The deleted-bots group aggregates several bots, so each row keeps the
+    // badge that names the bot the session belonged to.
+    expect(within(deletedRow).getByRole("button", { name: "Old Bot (Deleted)" }))
+      .toBeInTheDocument();
+
+    const researchRow = within(researchGroup).getByRole("button", {
+      name: "@sage Research notes",
+    }).closest<HTMLElement>("[data-chat-row]")!;
+    expect(within(researchRow).queryByRole("button", { name: "Research Bot" })).toBeNull();
+    expect(within(researchRow).getByText("@sage").closest("[data-sidebar-session-handle]"))
+      .not.toBeNull();
+    expect(within(screen.getByRole("region", { name: "Pinned" }))
+      .getByRole("button", { name: "Research Bot" })).toBeInTheDocument();
 
     const externalButton = within(researchGroup).getByRole("button", { name: "Channel notes" });
     const externalRow = externalButton.closest<HTMLElement>("[data-chat-row]")!;
+    // 单渠道分组已由组头统一标注，行内不重复渠道。
+    expect(within(externalRow).queryByText("telegram")).toBeNull();
     expect(externalButton).toHaveAttribute("draggable", "false");
     fireEvent.contextMenu(externalRow);
     expect(screen.queryByRole("menuitem")).not.toBeInTheDocument();
-    expect(within(externalRow).getAllByRole("button")).toHaveLength(2);
+    expect(within(externalRow).getAllByRole("button")).toHaveLength(1);
     fireEvent.click(externalButton);
     expect(onSelect).toHaveBeenCalledWith("websocket:external");
 
@@ -136,6 +141,87 @@ describe("ChatList", () => {
     expect(within(collapsed).queryByText("Research notes")).not.toBeInTheDocument();
     expect(screen.queryByText("Archived notes")).not.toBeInTheDocument();
     expect(screen.getByText("Old notes")).toBeInTheDocument();
+  });
+
+  it("caps a bot group's session list and keeps its header outside the scroll area", () => {
+    const sessions = Array.from({ length: 7 }, (_, index) =>
+      session({
+        chatId: `research-${index}`,
+        title: `Research chat ${index}`,
+        botId: "research",
+        botName: "Research Bot",
+      }),
+    );
+    const props = {
+      sessions,
+      activeKey: null,
+      onSelect: vi.fn(),
+      onRequestDelete: vi.fn(),
+      onTogglePin: vi.fn(),
+      onRequestRename: vi.fn(),
+      onToggleArchive: vi.fn(),
+    };
+    const { rerender } = render(<ChatList {...props} />);
+
+    const region = screen.getByRole("region", { name: "Research Bot" });
+    const viewport = region.querySelector<HTMLElement>(".sidebar-bot-session-viewport");
+    expect(viewport?.tagName).toBe("UL");
+    expect(viewport).toHaveClass("sidebar-scrollbar");
+    expect(viewport).not.toHaveAttribute("data-density");
+    expect(viewport?.querySelectorAll("[data-chat-row]")).toHaveLength(7);
+    expect(viewport?.querySelector("[data-sidebar-bot-group-header]")).toBeNull();
+    expect(region.querySelector("[data-sidebar-bot-group-header]")).not.toBeNull();
+
+    rerender(<ChatList {...props} density="compact" />);
+    expect(screen.getByRole("region", { name: "Research Bot" })
+      .querySelector(".sidebar-bot-session-viewport"))
+      .toHaveAttribute("data-density", "compact");
+  });
+
+  it("keeps each session's channel visible when a bot group mixes channels", () => {
+    render(
+      <ChatList
+        sessions={[
+          session({
+            chatId: "telegram",
+            title: "Telegram notes",
+            botId: "research",
+            botName: "Research Bot",
+            sourceChannel: "telegram",
+            readOnly: true,
+          }),
+          session({
+            chatId: "qq",
+            title: "QQ notes",
+            botId: "research",
+            botName: "Research Bot",
+            sourceChannel: "qq",
+            readOnly: true,
+          }),
+        ]}
+        activeKey={null}
+        onSelect={vi.fn()}
+        onRequestDelete={vi.fn()}
+        onTogglePin={vi.fn()}
+        onRequestRename={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const region = screen.getByRole("region", { name: "Research Bot" });
+    // 组头只能汇总渠道，行内要标出每条会话自己的来源。
+    expect(within(region).getByText("telegram / qq")).toBeInTheDocument();
+    const rowFor = (title: string) => within(region)
+      .getByText(title)
+      .closest<HTMLElement>("[data-chat-row]")!;
+    const telegramRow = rowFor("Telegram notes");
+    const qqRow = rowFor("QQ notes");
+    expect(within(telegramRow).getByText("telegram"))
+      .toHaveAttribute("data-sidebar-session-channel");
+    expect(within(qqRow).getByText("qq"))
+      .toHaveAttribute("data-sidebar-session-channel");
+    expect(within(telegramRow).queryByRole("button", { name: "Research Bot" })).toBeNull();
+    expect(within(qqRow).queryByRole("button", { name: "Research Bot" })).toBeNull();
   });
 
   it("opens a conversation's existing actions from the row context menu", async () => {

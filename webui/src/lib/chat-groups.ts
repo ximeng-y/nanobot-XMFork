@@ -21,6 +21,8 @@ export interface SessionGroup {
   botAvatarVersion?: string;
   botAvatarSeed?: string | null;
   channelLabel?: string | null;
+  /** 分组内会话的渠道去重列表，供行内提示判断是否为混合渠道分组。 */
+  channels?: string[];
   sessionCount?: number;
 }
 
@@ -360,26 +362,30 @@ function groupSessionsByBot(
     buckets.set(bot.id, bucket);
   }
 
-  const groups: SessionGroup[] = Array.from(buckets.values()).map((bucket) => ({
-    id: `bot:${bucket.id}`,
-    label: bucket.name,
-    kind: "bot" as const,
-    botId: bucket.id,
-    botName: bucket.name,
-    botDeleted: false,
-    botLocked: bucket.locked,
-    botAvatarVersion: bucket.avatarVersion,
-    botAvatarSeed: bucket.avatarSeed,
-    channelLabel: Array.from(bucket.channels).join(" / ") || null,
-    updatedAt: bucket.updatedAt,
-    sessionCount: bucket.sessions.length,
-    sessions: sortSessions(
-      bucket.sessions,
-      options.sort,
-      options.titleOverrides,
-      options.sessionOrder,
-    ),
-  }));
+  const groups: SessionGroup[] = Array.from(buckets.values()).map((bucket) => {
+    const channels = Array.from(bucket.channels);
+    return {
+      id: `bot:${bucket.id}`,
+      label: bucket.name,
+      kind: "bot" as const,
+      botId: bucket.id,
+      botName: bucket.name,
+      botDeleted: false,
+      botLocked: bucket.locked,
+      botAvatarVersion: bucket.avatarVersion,
+      botAvatarSeed: bucket.avatarSeed,
+      channelLabel: channels.join(" / ") || null,
+      channels,
+      updatedAt: bucket.updatedAt,
+      sessionCount: bucket.sessions.length,
+      sessions: sortSessions(
+        bucket.sessions,
+        options.sort,
+        options.titleOverrides,
+        options.sessionOrder,
+      ),
+    };
+  });
 
   groups.sort((a, b) => {
     const defaultOrder = Number(a.botId !== DEFAULT_BOT_ID)
@@ -418,13 +424,15 @@ function groupSessionsByBot(
     });
   }
   if (deletedSessions.length) {
+    const channels = channelsForSessions(deletedSessions, botLookup, labels.defaultBot);
     groups.push({
       id: "bot:deleted",
       label: labels.deletedBots,
       kind: "bot",
       botId: null,
       botDeleted: true,
-      channelLabel: channelLabelForSessions(deletedSessions, botLookup, labels.defaultBot),
+      channelLabel: channels.join(" / ") || null,
+      channels,
       sessionCount: deletedSessions.length,
       sessions: sortSessions(
         deletedSessions,
@@ -437,17 +445,17 @@ function groupSessionsByBot(
   return groups;
 }
 
-function channelLabelForSessions(
+function channelsForSessions(
   sessions: readonly ChatSummary[],
   botLookup: ReadonlyMap<string, BotSummary>,
   defaultBotName: string,
-): string | null {
+): string[] {
   const channels = new Set<string>();
   for (const session of sessions) {
     const channel = resolveSessionBot(session, botLookup, defaultBotName).channel;
     if (channel) channels.add(channel);
   }
-  return Array.from(channels).join(" / ") || null;
+  return Array.from(channels);
 }
 
 function groupSessionsByProject(

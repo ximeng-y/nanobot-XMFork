@@ -1,6 +1,6 @@
 # 发布检查清单
 
-请将本检查清单与[发布打包约定](../CONTRIBUTING.md#release-packaging-contract)配合使用。准备工作不代表已获准发布。推送标签、发布 GitHub Release、上传到 PyPI 和部署文档均为独立操作。
+准备工作不代表已获准发布。推送标签、发布 GitHub Release、上传到 PyPI 和部署文档均为独立操作。
 
 ## 发布节奏
 

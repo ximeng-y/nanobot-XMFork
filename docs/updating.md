@@ -30,7 +30,7 @@ When in-app updating is unavailable, update on the **gateway computer** using th
 | `uv` tool | Use WebUI **Update & restart**, or run `uv tool upgrade nanobot-ai` in the original environment |
 | `pipx` | Run `pipx upgrade nanobot-ai` (preserve any custom options or injected packages) |
 | Python virtual environment (`pip`) | Run `nanobot update` or `<venv-python> -m pip install --upgrade nanobot-ai` (include any extras you originally installed) |
-| Source checkout | Pull the latest branch in Git, preserve local changes, and follow [`CONTRIBUTING.md`](../CONTRIBUTING.md) |
+| Source checkout | Pull the latest branch in Git, preserve local changes, and follow [Development](./development.md) |
 | Docker / Compose | Pull or rebuild the image and recreate the service with your existing data volumes |
 
 For manual updates: stop nanobot, back up your config and workspace, run the update, restart, and verify the running version in **Settings → About** or `nanobot --version`.

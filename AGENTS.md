@@ -26,12 +26,12 @@ WebUI 与网关只支持并测试相同版本的组合，远程网关也一样�
 | 依赖安装、WebUI 传输、配置、Windows、提示词或持久化 | [`.agent/gotchas.md`](.agent/gotchas.md) |
 | 复用验证证据 | [`.agent/workflow.md`](.agent/workflow.md) |
 | WebUI 与宿主的兼容性 | [`.agent/review-guide.md`](.agent/review-guide.md) |
-| 贡献或发布 | [`CONTRIBUTING.md`](CONTRIBUTING.md)、[`docs/releasing.md`](docs/releasing.md) |
+| 贡献或发布 | [`.agent/navigation.md`](.agent/navigation.md)、[`docs/releasing.md`](docs/releasing.md) |
 
 ## 开发约束
 
 - 扩展现有代码前，先分析所需行为、状态归属和根本原因。如果问题由结构引起，就进行重构；不能为了让 diff 更小就再增加一层回退逻辑。
 - 不要为假设中的内部状态或不受支持的组合添加防御性测试。每个新测试都必须对应一条可达路径，并保护一项有意义的行为约定。
 - 不要仅仅为了证明某种不存在的行为、已删除的代码或废弃的符号不存在而添加测试。否定性断言必须针对具体且可达的风险，并保护可观察的行为约定；应优先测试受支持的操作及其结果。
-- 不要运行 `ruff format`；机械格式化会影响 git blame 的可读性，并产生无关 diff。此约束优先于 `CONTRIBUTING.md` 中对已修改文件进行可选格式化的要求。
+- 不要运行 `ruff format`；机械格式化会影响 git blame 的可读性，并产生无关 diff。
 - 不要在 Markdown 文件中手动为正文换行。每个段落在源码中保持为一行；只有 Markdown 结构需要时才使用换行。

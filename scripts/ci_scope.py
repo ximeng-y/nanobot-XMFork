@@ -54,7 +54,7 @@ RULES = (
     (("tests/fixtures/sigstore/README.md", "tests/fixtures/sigstore/LICENSE"),
      frozenset(), "test fixture provenance and license"),
     (("docs/*", ".agent/*", ".github/ISSUE_TEMPLATE/*", "AGENTS.md", "CLAUDE.md",
-      "COMMUNICATION.md", "CONTRIBUTING.md", "SECURITY.md", "webui/README.md",
+      "COMMUNICATION.md", "SECURITY.md", "webui/README.md",
       "tui/README.md", "images/*"), frozenset(), "documentation only"),
     (("scripts/check_client_import_boundaries.*",), WEBUI | TUI, "shared client import boundary checker"),
     (("packages/client-events/*",), WEBUI | TUI | DOCKER, "shared client event protocol"),

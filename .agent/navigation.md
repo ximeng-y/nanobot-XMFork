@@ -28,7 +28,7 @@
 
 | 层面 | 针对性命令 | 环境准备和完整检查 |
 | --- | --- | --- |
-| Python | 在根目录运行：`uv run --no-sync python -m pytest tests/path/test_feature.py` | [贡献环境准备](../CONTRIBUTING.md#development-setup)，包括严格检查所需的渠道依赖 |
+| Python | 在根目录运行：`uv run --no-sync python -m pytest tests/path/test_feature.py` | 包括严格检查所需的渠道依赖 |
 | WebUI | 在 `webui/` 中运行：`bun run test src/tests/feature.test.tsx` | [WebUI 检查](../webui/README.md#test)；同一配置也包含渠道 UI 测试 |
 | 浏览器 | 在 `webui/` 中运行：`bun run test:browser browser/feature.spec.ts` | [WebUI 检查](../webui/README.md#test)和受影响交互的现有测试夹具 |
 | TUI | 在 `tui/` 中运行：`bun test src/feature/feature.test.ts` | [TUI 检查](../tui/README.md)；终端行为仍需经过真实终端路径验证 |

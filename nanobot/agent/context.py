@@ -179,15 +179,16 @@ class ContextBuilder:
 
         excluded_skills = self._excluded_skills(include_memory=include_memory, has_cron=has_cron)
         with self.skills.snapshot():
-            active_skills = self.skills.get_always_skills(exclude=excluded_skills)
+            active_skills = self.skills.get_always_skills(exclude=excluded_skills, channel=channel)
             if active_skills:
-                active_content = self.skills.load_skills_for_context(active_skills)
+                active_content = self.skills.load_skills_for_context(active_skills, channel=channel)
                 if active_content:
                     parts.append(f"# Active Skills\n\n{active_content}")
 
             skills_summary = self.skills.build_skills_summary(
                 exclude=set(active_skills).union(excluded_skills),
                 workspace=root,
+                channel=channel,
             )
         if skills_summary:
             parts.append(render_template("agent/skills_section.md", skills_summary=skills_summary, track_source=True))
@@ -522,6 +523,7 @@ class ContextBuilder:
 
             current = self.build_current_message(
                 transcript.current_message,
+                channel=channel,
                 media=list(transcript.media) if transcript.media else None,
                 current_role=transcript.current_role,
                 runtime_context_blocks=transcript.runtime_context_blocks,
@@ -545,18 +547,20 @@ class ContextBuilder:
         return excluded
 
     def build_explicit_skill_context(
-        self, text: str, *, include_memory: bool, has_cron: bool,
+        self, text: str, *, include_memory: bool, has_cron: bool, channel: str | None = None,
     ) -> RuntimeContextBlock | None:
         if _BACKGROUND_SYSTEM_PROMPT.get() is not None:
             return None
         return self.skills.build_explicit_skill_runtime_context(
             text, exclude=self._excluded_skills(include_memory=include_memory, has_cron=has_cron),
+            channel=channel,
         )
 
     def build_current_message(
         self,
         current_message: str,
         *,
+        channel: str | None = None,
         media: list[str] | None = None,
         current_role: str = "user",
         runtime_context_blocks: Sequence[RuntimeContextBlock] | None = None,
@@ -569,7 +573,7 @@ class ContextBuilder:
         if current_role == "user":
             blocks.extend(runtime_context_blocks or ())
             skill_context = self.build_explicit_skill_context(
-                current_message, include_memory=include_memory, has_cron=has_cron,
+                current_message, include_memory=include_memory, has_cron=has_cron, channel=channel,
             )
             if skill_context is not None and skill_context not in blocks:
                 blocks.append(skill_context)

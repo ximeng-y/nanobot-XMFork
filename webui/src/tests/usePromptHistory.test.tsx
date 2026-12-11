@@ -58,6 +58,22 @@ it("loads the complete index without bodies, reads bounded windows and leaves li
   expect(latest).toHaveLength(1);
 });
 
+it("patches a history message in place and retains it when adjoining pages are loaded", async () => {
+  const { result } = renderHook(() => usePromptHistory("a", 1, latest), { wrapper: wrapper() });
+  await waitFor(() => expect(result.current.prompts).toHaveLength(2000));
+  await act(async () => result.current.jump("u500"));
+  const target = result.current.window!.messages.find((message) => message.role === "assistant")!;
+  const originalIds = result.current.window!.messages.map((message) => message.id);
+  act(() => result.current.patchWindowMessage({ id: target.id }, (message) => ({
+    ...message, id: "wrong", content: "repaired card",
+  })));
+  expect(result.current.window!.messages.map((message) => message.id)).toEqual(originalIds);
+  expect(result.current.window!.messages.find((message) => message.id === target.id)?.content).toBe("repaired card");
+  await act(async () => result.current.newer());
+  expect(result.current.window!.messages.find((message) => message.id === target.id)?.content).toBe("repaired card");
+  expect(latest).toHaveLength(1);
+});
+
 it("reprojects adjacent pages of a long turn when navigating forward", async () => {
   const events = [
     { event: "user_message" as const, chat_id: "a", projection_id: "u10", turn_id: "long", turn_seq: 1, text: "question", starts_turn: true },

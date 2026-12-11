@@ -23,6 +23,9 @@ import { latestSubagentInputKey } from "@/lib/subagent-tasks";
 import { SessionInfoPopover } from "@/components/thread/SessionInfoPopover";
 import type { ComposerDraft, ComposerDraftStore } from "@/lib/composer-draft";
 import { ThreadComposer } from "@/components/thread/ThreadComposer";
+import { InteractiveUiActionsContext } from "@/components/markdown-ui/context";
+import type { InteractiveUiActions, InteractiveUiRepairRequest } from "@/components/markdown-ui/types";
+import { findUiHtmlBlocks, replaceUiHtmlBlock } from "@/components/markdown-ui/static-check";
 import { ThreadWelcomeMark } from "@/components/thread/ThreadWelcomeMark";
 import { BotWelcomeCard } from "@/components/bots/BotSelector";
 import { botT } from "@/components/bots/i18n";
@@ -723,6 +726,7 @@ export function ThreadShell({
       forkBoundaryMessageCount,
     },
     refreshHistory,
+    patchMessage,
     loadOlder,
     loadTraceDetails: loadBodyTraceDetails,
     conversationPathRevision,
@@ -1325,6 +1329,68 @@ export function ThreadShell({
     },
     [cancelGoal, chatId, readOnly, selectedBotUnavailable, send, withWorkspaceScope],
   );
+  const [cardFillRequest, setCardFillRequest] = useState<{ id: number; sourceKey: string; text: string } | null>(null);
+  const [clearCardFillSignal, setClearCardFillSignal] = useState<{ id: number; sourceKey: string } | null>(null);
+  const cardSignal = useRef(0);
+  const handleFillFromCard = useCallback((sourceKey: string, text: string) => {
+    if (!readOnly) setCardFillRequest({ id: ++cardSignal.current, sourceKey, text });
+  }, [readOnly]);
+  const handleSubmitFromCard = useCallback((sourceKey: string, text: string) => {
+    void Promise.resolve(handleThreadSend(text)).then((accepted) => {
+      if (accepted) setClearCardFillSignal({ id: ++cardSignal.current, sourceKey });
+    });
+  }, [handleThreadSend]);
+  const patchWindowMessage = promptNavigation.patchWindowMessage;
+  const interactiveMessageSources = useMemo(() => {
+    const sources = new Map<string, { content: string; blockOffset: number }>();
+    for (const rows of [displayMessages, promptNavigation.window?.messages ?? []]) {
+      const groups = new Map<string, UIMessage[]>();
+      for (const row of rows) {
+        if (row.role !== "assistant" || row.kind === "trace" || row.kind === "compaction" || row.renderAs === "text") continue;
+        const key = row.nodeId ?? row.turnId ?? row.id;
+        groups.set(key, [...(groups.get(key) ?? []), row]);
+      }
+      for (const group of groups.values()) {
+        const content = group.map((row) => row.content).join("\n\n");
+        let blockOffset = 0;
+        for (const row of group) {
+          sources.set(row.id, { content, blockOffset });
+          blockOffset += findUiHtmlBlocks(row.content).length;
+        }
+      }
+    }
+    return sources;
+  }, [displayMessages, promptNavigation.window]);
+  const interactiveScopeRef = useRef({ client, chatId });
+  const interactiveCompletedTurns = useMemo(() => new Set([
+    ...completedTurnIds,
+    ...displayMessages.flatMap((message) => message.completedAt !== undefined && message.turnId ? [message.turnId] : []),
+  ]), [completedTurnIds, displayMessages]);
+  interactiveScopeRef.current = { client, chatId };
+  const handleRepairCard = useCallback(async (request: InteractiveUiRepairRequest) => {
+    if (request.chat_id !== chatId) throw new Error("Card belongs to another chat.");
+    const { messageId, ...payload } = request;
+    const result = await client.repairInteractiveUi(payload);
+    if (interactiveScopeRef.current.client !== client || interactiveScopeRef.current.chatId !== chatId) return result;
+    if (result.html !== null && result.content !== null) {
+      const matcher = { id: messageId, nodeId: request.node_id, turnId: request.turn_id };
+      const update = (message: UIMessage): UIMessage => ({
+        ...message, content: replaceUiHtmlBlock(message.content,
+          request.block_index - (interactiveMessageSources.get(message.id)?.blockOffset ?? 0), result.html!),
+      });
+      patchMessage(matcher, update);
+      patchWindowMessage(matcher, update);
+    }
+    return result;
+  }, [client, chatId, patchMessage, patchWindowMessage, interactiveMessageSources]);
+  const interactiveUiActions = useMemo<InteractiveUiActions>(() => ({
+    chatId: chatId ?? "", storageScope: client.preferenceScope,
+    fillComposer: handleFillFromCard, submitFromCard: handleSubmitFromCard,
+    messageSources: interactiveMessageSources,
+    completedTurnIds: interactiveCompletedTurns,
+    repairCard: handleRepairCard, readonly: readOnly,
+    canRepair: !readOnly && Boolean(session || temporary) && webuiCapabilities.includes("webui.interactive-ui-repair.v1"),
+  }), [chatId, handleFillFromCard, handleSubmitFromCard, handleRepairCard, readOnly, session, temporary, webuiCapabilities, interactiveMessageSources, interactiveCompletedTurns]);
 
   const loadTemporaryFilePreview = useCallback((path: string) =>
     client.requestMutation<FilePreviewPayload>("temporary_chat.file_preview", {
@@ -1535,6 +1601,8 @@ export function ThreadShell({
       ) : null}
       {session ? (
         <ThreadComposer
+          cardFillRequest={cardFillRequest}
+          clearCardFillSignal={clearCardFillSignal}
           key={`${draftKey}:${restoredFirstDraft?.chatId === chatId ? restoredFirstDraft.revision : 0}`}
           draftKey={draftKey}
           draftStore={draftStore}
@@ -1744,6 +1812,7 @@ export function ThreadShell({
         >
           <FileActionsProvider value={previewSessionKey ? fileActions : undefined}>
           <ExecSessionCommandsContext.Provider value={sessionCommands}>
+          <InteractiveUiActionsContext.Provider value={interactiveUiActions}>
           <ThreadViewport
             ref={viewportRef}
             messages={displayMessages}
@@ -1785,6 +1854,7 @@ export function ThreadShell({
             messageOperationsDisabled={messageOperationsDisabled}
             onQuoteSelection={!readOnly && session ? handleQuoteSelection : undefined}
           />
+          </InteractiveUiActionsContext.Provider>
           </ExecSessionCommandsContext.Provider>
           </FileActionsProvider>
         </FilePreviewAvailabilityProvider>

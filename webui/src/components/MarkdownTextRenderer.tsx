@@ -23,6 +23,7 @@ import { DisplayMath } from "@/components/DisplayMath";
 import { AttachmentTile } from "@/components/AttachmentTile";
 import { MarkdownCodeBlock } from "@/components/markdown-diagrams/MarkdownCodeBlock";
 import { MarkdownCodeContext } from "@/components/markdown-diagrams/context";
+import { findUiHtmlBlocks } from "@/components/markdown-ui/static-check";
 import { WebLink } from "@/components/WebLink";
 import {
   INLINE_REFERENCE_HIGHLIGHT_COLOR,
@@ -509,15 +510,16 @@ function useFaviconFallback(host: string) {
   };
 }
 
-function codeFenceFromPreChild(value: ReactNode): { code: string; language?: string } | null {
+function codeFenceFromPreChild(value: ReactNode): { code: string; language?: string; blockIndex?: number } | null {
   if (!isValidElement(value)) return null;
-  const props = value.props as { className?: unknown; children?: ReactNode };
-  if (!("children" in props)) return null;
+  const props = value.props as { className?: unknown; children?: ReactNode; "data-nb-block-index"?: number };
   const className = typeof props.className === "string" ? props.className : "";
   const language = /language-([^\s]+)/.exec(className)?.[1];
+  if (!("children" in props) && language?.toLowerCase() !== "ui-html") return null;
   return {
     code: nodeText(props.children).replace(/\n$/, ""),
     language,
+    blockIndex: props["data-nb-block-index"],
   };
 }
 
@@ -531,6 +533,20 @@ export default function MarkdownTextRenderer({
   documentPath,
 }: MarkdownTextRendererProps) {
   const { t } = useTranslation();
+  const uiRemarkPlugins = useMemo<NonNullable<StreamdownProps["remarkPlugins"]>>(() => {
+    const blocks = findUiHtmlBlocks(children);
+    const annotateCards = () => (tree: Root) => {
+      const walk = (node: Nodes) => {
+        if (node.type === "code" && node.lang?.toLowerCase() === "ui-html") {
+          const block = blocks.find((item) => item.start === node.position?.start.offset);
+          node.data = { ...node.data, hProperties: { ...node.data?.hProperties, "data-nb-block-index": block?.index ?? -1 } };
+        }
+        if ("children" in node) node.children.forEach(walk);
+      };
+      walk(tree);
+    };
+    return [...remarkPlugins, annotateCards];
+  }, [children]);
   const [mathPlugin, setMathPlugin] = useState(() => loadedMathPlugin);
   const needsMath = /\$|\\[([]/.test(children);
   useEffect(() => {
@@ -593,7 +609,7 @@ export default function MarkdownTextRenderer({
         const fence = codeFenceFromPreChild(lone);
         if (fence) {
           return (
-            <MarkdownCodeBlock language={fence.language} code={fence.code} />
+            <MarkdownCodeBlock language={fence.language} code={fence.code} blockIndex={fence.blockIndex} />
           );
         }
         return (
@@ -818,7 +834,7 @@ export default function MarkdownTextRenderer({
   );
 
   return (
-    <MarkdownCodeContext.Provider value={{ streaming, highlight: highlightCode }}>
+    <MarkdownCodeContext.Provider value={{ streaming, highlight: highlightCode, documentReadOnly: Boolean(documentPath) }}>
     <Streamdown
       key={needsMath && mathPlugin ? "math" : "text"}
       mode={streaming || preserveStreamingLayout ? "streaming" : "static"}
@@ -828,7 +844,7 @@ export default function MarkdownTextRenderer({
       animated={false}
       linkSafety={DIRECT_LINKS}
       urlTransform={safeMarkdownUrl}
-      remarkPlugins={remarkPlugins}
+      remarkPlugins={uiRemarkPlugins}
       rehypePlugins={rehypePlugins}
       components={components}
       className={cn(

@@ -22,6 +22,7 @@ import type {
 } from "./types";
 import { createHostWebSocket } from "./runtime";
 import { ClientRunLedger } from "./client-run-ledger";
+import type { InteractiveUiRepairRequest, InteractiveUiRepairResponse } from "./types";
 import type { CanonicalRunSnapshot, RunEffect, RunObservation, RunState } from "./client-run-ledger";
 import {
   readBotSessionFields,
@@ -998,6 +999,10 @@ export class NanobotClient {
     if (this.temporaryChatIds.has(chatId)) return;
     this.autoAttachSuppressedChats.add(chatId);
     this.knownChats.delete(chatId);
+  }
+
+  repairInteractiveUi(payload: InteractiveUiRepairRequest): Promise<InteractiveUiRepairResponse> {
+    return this.requestMutation<InteractiveUiRepairResponse>("interactive_ui.repair", { ...payload }, 60_000);
   }
 
   async uploadBackground(file: File): Promise<void> {

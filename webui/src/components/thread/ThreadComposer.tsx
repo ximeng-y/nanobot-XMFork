@@ -140,6 +140,8 @@ function utf8Bytes(value: string): number {
 }
 
 interface ThreadComposerProps {
+  cardFillRequest?: { id: number; sourceKey: string; text: string } | null;
+  clearCardFillSignal?: { id: number; sourceKey: string } | null;
   onSend: (
     content: string,
     images?: SendAttachment[],
@@ -505,6 +507,8 @@ export function ThreadComposer({
   onCreateBot,
   pendingQueueKey = null,
   draftKey,
+  cardFillRequest,
+  clearCardFillSignal,
   draftStore,
   persistDraft = false,
   transcriptionProvider = null,
@@ -1020,6 +1024,42 @@ export function ThreadComposer({
     resetKey: pendingQueueKey,
   });
   const { rawSelection, replace: replaceMentionInput } = mentionInput;
+  const cardFillRangeRef = useRef<{ sourceKey: string; start: number; end: number; lastText: string } | null>(null);
+  const cardSignalRef = useRef({ fill: -1, clear: -1 });
+  useEffect(() => {
+    const request = cardFillRequest;
+    if (!request || request.id === cardSignalRef.current.fill) return;
+    cardSignalRef.current.fill = request.id;
+    if (interactionDisabled || !request.text.trim()) return;
+    const range = cardFillRangeRef.current;
+    let next: string;
+    let start: number;
+    if (range?.sourceKey === request.sourceKey && value.slice(range.start, range.end) === range.lastText) {
+      start = range.start;
+      next = value.slice(0, range.start) + request.text + value.slice(range.end);
+    } else {
+      const separator = value.length ? "\n" : "";
+      start = value.length + separator.length;
+      next = value + separator + request.text;
+    }
+    const end = start + request.text.length;
+    cardFillRangeRef.current = { sourceKey: request.sourceKey, start, end, lastText: request.text };
+    replaceMentionInput(next, end, { preserveFocus: true });
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [cardFillRequest, interactionDisabled, replaceMentionInput, value]);
+  useEffect(() => {
+    const signal = clearCardFillSignal;
+    if (!signal || signal.id === cardSignalRef.current.clear) return;
+    cardSignalRef.current.clear = signal.id;
+    const range = cardFillRangeRef.current;
+    if (range?.sourceKey === signal.sourceKey) {
+      if (value.slice(range.start, range.end) === range.lastText) {
+        replaceMentionInput(value.slice(0, range.start) + value.slice(range.end), range.start, { preserveFocus: true });
+      }
+      cardFillRangeRef.current = null;
+    }
+  }, [clearCardFillSignal, replaceMentionInput, value]);
+  useEffect(() => { cardFillRangeRef.current = null; }, [draftKey]);
   const onPaste = useCallback((event: React.ClipboardEvent<HTMLTextAreaElement>) => {
     onAttachmentPaste(event);
     if (event.defaultPrevented || interactionDisabled || isUserShell || !onInspectAttachment) return;
@@ -1483,6 +1523,7 @@ export function ThreadComposer({
   }, [sessionDragPreview]);
 
   const clearComposerText = useCallback((restoreFocus = true) => {
+    cardFillRangeRef.current = null;
     setValue("");
     setInlineError(null);
     setSlashMenuDismissed(false);

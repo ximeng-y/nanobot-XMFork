@@ -151,6 +151,7 @@ export function useNanobotStream(
 ): {
   messages: UIMessage[];
   conversationPathRevision: number | null;
+  patchMessage: (matcher: { id?: string; nodeId?: string; turnId?: string }, updater: (message: UIMessage) => UIMessage) => void;
   conversationPathNodes: readonly ConversationPathNode[];
   /** Stable across text-only updates; refreshed at exec/history boundaries. */
   execSourceMessages: UIMessage[];
@@ -252,6 +253,11 @@ export function useNanobotStream(
     setModelRequests(transcriptRef.current.modelRequests);
     setHistoryState(transcriptRef.current.paging);
   }, []);
+  const patchMessage = useCallback((matcher: { id?: string; nodeId?: string; turnId?: string }, updater: (message: UIMessage) => UIMessage) => {
+    setMessages((rows) => rows.map((row) => (
+      matcher.id ? row.id === matcher.id : matcher.nodeId ? row.nodeId === matcher.nodeId : row.turnId === matcher.turnId
+    ) ? { ...updater(row), id: row.id, turnId: row.turnId, turnPhase: row.turnPhase } : row));
+  }, [setMessages]);
   useEffect(() => {
     if (!chatId) return;
     for (let index = messages.length - 1; index >= 0; index--) {
@@ -1310,6 +1316,7 @@ export function useNanobotStream(
 
   return {
     messages: visibleMessages,
+    patchMessage,
     conversationPathRevision,
     conversationPathNodes,
     execSourceMessages,

@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "交互卡片", "preview": "预览", "source": "源码", "copy": "复制 HTML", "enlarge": "放大查看",
+    "generating": "正在生成卡片…", "generatingLines": "正在生成卡片（已生成 {{lines}} 行）…",
+    "repairing": "正在修复卡片（第 {{attempt}}/{{max}} 次）…", "repairingManually": "正在重新修复卡片…", "retryRepair": "重新修复",
+    "copyPlaceholder": "[卡片：{{title}}]", "copyPlaceholderUntitled": "[交互卡片]",
+    "errors": { "render": "卡片渲染异常。", "repairFailed": "自动修复重试 {{max}} 次后仍存在异常。", "readonly": "该已压缩历史消息中的卡片不支持自动修复。" }
+  },
   "updates": {
     "guide": {
       "entry": "通过{{method}}更新",

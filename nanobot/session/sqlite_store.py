@@ -29,6 +29,7 @@ from nanobot.session.manager import (
 )
 from nanobot.session.model_selection import SESSION_MODEL_KEYS, SessionModelPreset
 from nanobot.session.summary import is_summary_checkpoint
+from nanobot.session.text_edit import edit_assistant_text, text_change_range
 from nanobot.session.types import PARENT_SESSION_KEY, SESSION_TYPE_KEY
 from nanobot.webui.session_identity import is_webui_session_key
 
@@ -533,6 +534,104 @@ class SqliteSessionStore:
                 session.replace_conversation_on_save = False
         session.revision += 1
         session.persisted = True
+
+    def replace_assistant_text_in_place(
+        self, session_key: str, *, expected_generation: str,
+        node_id: str | None, turn_id: str | None, transform: Callable[[str], str],
+        record_id: str | None = None,
+    ) -> tuple[Session, str]:
+        """在一个事务中更新模型记录与展示记录。"""
+        with self.transaction() as db:
+            session = self.load(session_key)
+            if session is None or session.generation != expected_generation:
+                raise ValueError("stale_session_generation")
+            node, old, new = edit_assistant_text(
+                session, node_id=node_id, turn_id=turn_id, transform=transform, record_id=record_id,
+            )
+            resolved_turn = node.turn_id if node is not None else turn_id
+            tree = session.conversation
+            canonical = node is None or tree is None or next(
+                version for version in tree.version_nodes(node.id) if version.turn_id == node.turn_id
+            ).id == node.id
+            if canonical and resolved_turn:
+                self._replace_display_text(db, session_key, resolved_turn, old, new)
+            self.save(session)
+            return session, new
+
+    @staticmethod
+    def _replace_display_text(
+        db: sqlite3.Connection, key: str, turn_id: str, old: str, new: str,
+    ) -> None:
+        rows = db.execute(
+            """SELECT turn_ordinal, position, kind, record FROM history_entries
+               WHERE session_key=? AND kind IN ('answer', 'answer_segment')
+               AND json_extract(record, '$.turn_id')=?
+               ORDER BY turn_ordinal, position""",
+            (key, turn_id),
+        ).fetchall()
+        if not rows:
+            return
+        updates: list[tuple[sqlite3.Row, dict[str, Any], str]] = []
+        segments: list[tuple[sqlite3.Row, dict[str, Any], str]] = []
+        for row in rows:
+            record = _object(row["record"])
+            text = str(record["content"].get("text", ""))
+            if row["kind"] == "answer" and old in text and text.count(old) == 1:
+                updates.append((row, record, text.replace(old, new, 1)))
+            elif row["kind"] == "answer_segment":
+                segments.append((row, record, text))
+        if segments:
+            # 先重建展示投影，再按源码位置定位；相同卡片不会误改前一段。
+            start, end, replacement = text_change_range(old, new)
+            for separator in ("\n\n", ""):
+                projected = separator.join(item[2] for item in segments)
+                base = projected.find(old)
+                if base < 0 or projected.find(old, base + 1) >= 0:
+                    continue
+                edit_start, edit_end = base + start, base + end
+                offset = 0
+                for row, record, text in segments:
+                    if offset <= edit_start <= edit_end <= offset + len(text):
+                        updates.append((
+                            row, record,
+                            text[:edit_start - offset] + replacement + text[edit_end - offset:],
+                        ))
+                        break
+                    offset += len(text) + len(separator)
+                else:
+                    raise ValueError("assistant_text_projection_mismatch")
+                break
+            else:
+                raise ValueError("assistant_text_projection_mismatch")
+        if not updates:
+            raise ValueError("assistant_text_projection_mismatch")
+        for row, record, text in updates:
+            record["content"]["text"] = text
+            encoded = _encode(record)
+            db.execute(
+                """UPDATE history_entries SET record=?
+                   WHERE session_key=? AND turn_ordinal=? AND position=?""",
+                (encoded, key, row["turn_ordinal"], row["position"]),
+            )
+            db.execute(
+                """UPDATE history_turns SET byte_count=byte_count+?
+                   WHERE session_key=? AND ordinal=?""",
+                (history_record_size(encoded) - history_record_size(row["record"]), key, row["turn_ordinal"]),
+            )
+        preview = ""
+        for row in db.execute(
+            """SELECT record FROM history_entries WHERE session_key=?
+               AND kind IN ('answer', 'answer_segment') ORDER BY turn_ordinal, position""",
+            (key,),
+        ):
+            preview = message_preview_text({"content": _object(row["record"])["content"].get("text", "")})
+            if preview:
+                break
+        db.execute(
+            """UPDATE history_heads SET revision=revision+1, updated_at_ms=max(updated_at_ms, ?),
+               preview=? WHERE session_key=?""",
+            (int(datetime.now().timestamp() * 1000), preview, key),
+        )
 
     def save_runtime_checkpoint(self, session: Session) -> None:
         with self.transaction() as db:

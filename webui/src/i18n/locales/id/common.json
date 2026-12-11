@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "Kartu interaktif", "preview": "Pratinjau", "source": "Kode sumber", "copy": "Salin HTML", "enlarge": "Perbesar kartu",
+    "generating": "Membuat kartu…", "generatingLines": "Membuat kartu ({{lines}} baris)…",
+    "repairing": "Memperbaiki kartu (percobaan {{attempt}}/{{max}})…", "repairingManually": "Mencoba memperbaiki kartu lagi…", "retryRepair": "Coba perbaiki lagi",
+    "copyPlaceholder": "[Kartu: {{title}}]", "copyPlaceholderUntitled": "[Kartu interaktif]",
+    "errors": { "render": "Kartu gagal ditampilkan.", "repairFailed": "Perbaikan otomatis gagal setelah {{max}} percobaan.", "readonly": "Kartu yang diarsipkan ini tidak dapat diperbaiki secara otomatis." }
+  },
   "updates": {
     "guide": {
       "entry": "Perbarui melalui {{method}}",

@@ -32,6 +32,7 @@ SANDBOX_SETTINGS_CAPABILITY = "webui.sandbox-settings.v1"
 MODEL_PRESET_SAVE_CAPABILITY = "webui.model-preset-save.v1"
 MODEL_OPTIONS_CAPABILITY = "webui.model-options.v1"
 MESSAGE_VERSIONS_CAPABILITY = "webui.message-versions.v1"
+INTERACTIVE_UI_REPAIR_CAPABILITY = "webui.interactive-ui-repair.v1"
 
 
 class Compatibility(TypedDict):
@@ -54,6 +55,7 @@ def webui_contract() -> dict[str, object]:
             PROMPT_NAVIGATION_CAPABILITY, CONTEXT_GRAPH_REFERENCES_CAPABILITY,
             SANDBOX_SETTINGS_CAPABILITY, MODEL_PRESET_SAVE_CAPABILITY, MODEL_OPTIONS_CAPABILITY,
             MESSAGE_VERSIONS_CAPABILITY,
+            INTERACTIVE_UI_REPAIR_CAPABILITY,
         ],
     }
 

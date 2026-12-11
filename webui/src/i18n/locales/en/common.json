@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "Interactive card", "preview": "Preview", "source": "Source", "copy": "Copy HTML", "enlarge": "Expand card",
+    "generating": "Generating card…", "generatingLines": "Generating card ({{lines}} lines)…",
+    "repairing": "Fixing card (attempt {{attempt}}/{{max}})…", "repairingManually": "Trying to fix card…", "retryRepair": "Retry fix",
+    "copyPlaceholder": "[Card: {{title}}]", "copyPlaceholderUntitled": "[Interactive card]",
+    "errors": { "render": "Card failed to render.", "repairFailed": "Automatic fix failed after {{max}} attempts.", "readonly": "This archived card cannot be repaired automatically." }
+  },
   "updates": {
     "guide": {
       "entry": "Update via {{method}}",

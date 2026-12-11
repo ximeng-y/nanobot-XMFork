@@ -1,4 +1,11 @@
 {
+  "interactiveUi": {
+    "defaultTitle": "Tarjeta interactiva", "preview": "Vista previa", "source": "Código fuente", "copy": "Copiar HTML", "enlarge": "Ampliar tarjeta",
+    "generating": "Generando tarjeta…", "generatingLines": "Generando tarjeta ({{lines}} líneas)…",
+    "repairing": "Reparando tarjeta (intento {{attempt}}/{{max}})…", "repairingManually": "Intentando reparar la tarjeta…", "retryRepair": "Reintentar reparación",
+    "copyPlaceholder": "[Tarjeta: {{title}}]", "copyPlaceholderUntitled": "[Tarjeta interactiva]",
+    "errors": { "render": "No se pudo mostrar la tarjeta.", "repairFailed": "La reparación automática falló tras {{max}} intentos.", "readonly": "Esta tarjeta archivada no se puede reparar automáticamente." }
+  },
   "updates": {
     "guide": {
       "entry": "Actualizar mediante {{method}}",

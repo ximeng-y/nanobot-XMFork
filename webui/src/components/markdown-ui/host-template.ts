@@ -1,0 +1,138 @@
+import type { InteractiveUiPalette } from "./types";
+
+export const INTERACTIVE_UI_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none';";
+
+const THEME = {
+  "--nb-bg": "--card", "--nb-surface": "--muted", "--nb-surface-alt": "--secondary",
+  "--nb-fg": "--foreground", "--nb-muted": "--muted-foreground", "--nb-border": "--border",
+  "--nb-accent": "--primary", "--nb-accent-fg": "--primary-foreground", "--nb-danger": "--destructive",
+};
+
+export function readInteractiveUiPalette(element: HTMLElement): { palette: InteractiveUiPalette; dark: boolean } {
+  const style = getComputedStyle(element);
+  const palette: InteractiveUiPalette = Object.fromEntries(
+    Object.entries(THEME).map(([name, host]) => [name, `hsl(${style.getPropertyValue(host).trim()})`]),
+  );
+  palette["--nb-link"] = style.getPropertyValue("--content-link").trim() || palette["--nb-accent"];
+  palette["--nb-font-sans"] = style.fontFamily || "system-ui, sans-serif";
+  const mono = element.querySelector<HTMLElement>("[data-nb-mono-font]");
+  palette["--nb-font-mono"] = mono ? getComputedStyle(mono).fontFamily : "ui-monospace, SFMono-Regular, Consolas, monospace";
+  palette["--nb-radius"] = "10px";
+  return { palette, dark: document.documentElement.classList.contains("dark") };
+}
+
+const CSS = `
+* { box-sizing: border-box; }
+body { margin: 0; padding: 14px; background: var(--nb-bg); color: var(--nb-fg); font-family: var(--nb-font-sans); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+h1,h2,h3,h4 { line-height: 1.3; margin: 0 0 10px; font-weight: 650; }
+h1 { font-size: 1.5em; } h2 { font-size: 1.25em; } h3 { font-size: 1.1em; }
+p,ul,ol { margin: 0 0 10px; } ul,ol { padding-left: 1.5em; }
+table { border-collapse: collapse; width: 100%; font-size: .9em; }
+th,td { padding: 8px 10px; border-bottom: 1px solid var(--nb-border); text-align: left; }
+th { background: var(--nb-surface-alt); font-weight: 600; }
+button,input,select,textarea { font: inherit; }
+button { cursor: pointer; } button:disabled { opacity: .5; cursor: default; }
+input:not([type=range]):not([type=checkbox]):not([type=radio]),select,textarea { max-width: 100%; padding: 6px 9px; border: 1px solid var(--nb-border); border-radius: 6px; color: var(--nb-fg); background: var(--nb-bg); }
+input[type=range] { width: 100%; accent-color: var(--nb-accent); }
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible { outline: 2px solid var(--nb-accent); outline-offset: 2px; }
+button,.nb-btn,.nb-tab { border: 1px solid var(--nb-border); border-radius: 7px; padding: 5px 10px; background: var(--nb-surface); color: var(--nb-fg); }
+button:hover:not(:disabled) { filter: brightness(.96); }
+details { padding: 8px 0; } summary { cursor: pointer; font-weight: 600; }
+hr,.nb-divider { border: 0; height: 1px; background: var(--nb-border); margin: 12px 0; }
+code { font-family: var(--nb-font-mono); font-size: .9em; padding: 1px 4px; background: var(--nb-surface); border-radius: 4px; }
+svg,img,canvas { max-width: 100%; }
+[hidden] { display: none !important; }
+.nb-stack { display: flex; flex-direction: column; gap: 12px; }
+.nb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.nb-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(160px,100%),1fr)); gap: 10px; }
+.nb-card { background: var(--nb-surface); border: 1px solid var(--nb-border); border-radius: var(--nb-radius); padding: 12px; }
+.nb-stat { display: flex; flex-direction: column; gap: 4px; }
+.nb-stat-label,.nb-muted { color: var(--nb-muted); font-size: .875em; }
+.nb-stat-value { font-family: var(--nb-font-mono); font-size: 1.6em; font-weight: 700; color: var(--nb-link); }
+.nb-badge { display: inline-block; border-radius: 999px; padding: 1px 8px; font-size: .8em; background: var(--nb-surface-alt); }
+.nb-badge-accent { color: var(--nb-accent-fg); background: var(--nb-accent); }
+.nb-badge-danger { color: var(--nb-danger); border: 1px solid currentColor; }
+.nb-callout { border-left: 3px solid var(--nb-accent); padding: 8px 12px; background: var(--nb-surface); border-radius: 0 6px 6px 0; }
+.nb-btn-primary { background: var(--nb-accent); color: var(--nb-accent-fg); border-color: var(--nb-accent); }
+.nb-field { display: flex; flex-direction: column; gap: 5px; }
+.nb-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.nb-tab[aria-selected=true] { background: var(--nb-accent); color: var(--nb-accent-fg); }
+.nb-panel { flex-basis: 100%; margin-top: 6px; }
+.nb-table-wrap { overflow-x: auto; }
+.nb-bar { height: 9px; border-radius: 99px; background: var(--nb-surface-alt); overflow: hidden; }
+.nb-bar-fill { height: 100%; width: clamp(0%,var(--v,0%),100%); background: var(--nb-accent); border-radius: inherit; }
+`;
+
+function scriptJson(value: unknown): string {
+  return JSON.stringify(value ?? null).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+}
+
+export function buildInteractiveHtmlDocument(params: {
+  html: string; instanceId: string; submitProof: string; palette: InteractiveUiPalette; dark: boolean; initialState: unknown;
+}): string {
+  const { html, palette, dark, initialState, instanceId, submitProof } = params;
+  // 先安装桥接，随即移除携带私有凭据的节点；卡片只能使用公开 API。
+  const bridge = `
+(() => {
+  const channel = "nanobot-ui-html", instanceId = ${scriptJson(instanceId)}, proof = ${scriptJson(submitProof)};
+  const send = parent.postMessage.bind(parent);
+  const initial = ${scriptJson(initialState)};
+  document.currentScript.remove();
+  let activeClick = null, submitted = false;
+  const post = (type, extra) => send({ channel, instanceId, type, ...extra }, "*");
+  const validText = text => typeof text === "string" && text.trim() && text.length <= 4000;
+  const api = Object.freeze({
+    fill(text) { if (validText(text)) post("ui:fill", { text }); },
+    submit(text) {
+      if (!activeClick || activeClick.eventPhase === 0 || !activeClick.isTrusted || submitted || !validText(text)) return false;
+      submitted = true; post("ui:submit", { text, proof }); return true;
+    },
+    copy(text) { if (typeof text === "string" && text.length <= 32000) post("ui:copy", { text }); },
+    saveState(state) { try { const json = JSON.stringify(state); if (new TextEncoder().encode(json).length <= 32768) post("ui:saveState", { state }); } catch {} },
+    loadState() { return initial; }
+  });
+  Object.defineProperty(window, "nanobot", { value: api, writable: false, configurable: false });
+  window.__NANOBOT_INITIAL_STATE__ = initial;
+  document.addEventListener("click", event => {
+    const target = event.target instanceof Element ? event.target.closest("button") : null;
+    activeClick = event.isTrusted && target && target.hasAttribute("data-nb-submit") ? event : null;
+    submitted = false;
+    if (!target) return;
+    const tab = target.getAttribute("data-nb-tab");
+    if (tab) {
+      const group = target.closest(".nb-tabs");
+      if (group) {
+        group.querySelectorAll("[data-nb-tab]").forEach(button => button.setAttribute("aria-selected", String(button === target)));
+        group.querySelectorAll("[data-nb-panel]").forEach(panel => panel.hidden = panel.getAttribute("data-nb-panel") !== tab);
+      }
+    }
+    const fill = target.getAttribute("data-nb-fill"); if (fill !== null) api.fill(fill);
+    const copy = target.getAttribute("data-nb-copy");
+    if (copy !== null) { api.copy(copy); const label = target.textContent; target.textContent = "✓"; setTimeout(() => target.textContent = label, 1000); }
+    const text = target.getAttribute("data-nb-submit"); if (text) api.submit(text);
+  }, true);
+  const theme = (palette, dark) => {
+    Object.entries(palette).forEach(([key,value]) => { if (key.startsWith("--nb-") && typeof value === "string") document.documentElement.style.setProperty(key, value); });
+    document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  };
+  theme(${scriptJson(palette)}, ${dark});
+  window.addEventListener("message", event => {
+    const data = event.data;
+    if (event.source === parent && data && data.channel === channel && data.instanceId === instanceId && data.type === "host:theme") theme(data.palette, data.dark);
+  });
+  window.addEventListener("error", event => post("ui:error", { kind: "error", message: event.message || "Resource failed to load", line: event.lineno, column: event.colno }));
+  window.addEventListener("unhandledrejection", event => post("ui:error", { kind: "rejection", message: String(event.reason) }));
+  document.addEventListener("securitypolicyviolation", event => post("ui:error", { kind: "csp", message: "Blocked by CSP: " + event.violatedDirective }));
+  document.addEventListener("DOMContentLoaded", () => {
+    const root = document.getElementById("nb-root");
+    if (!root) return post("ui:error", { kind: "blank", message: "Card root is missing" });
+    const height = () => Math.ceil(root.scrollHeight + 28);
+    new ResizeObserver(() => post("ui:resize", { height: height() })).observe(root);
+    requestAnimationFrame(() => {
+      if (!root.innerText.trim() && !root.querySelector("svg,canvas,img,input,button,table") && root.scrollHeight < 8) post("ui:error", { kind: "blank", message: "Card rendered empty content" });
+      else post("ui:ready", { height: height() });
+    });
+  });
+})();`;
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${INTERACTIVE_UI_CSP}"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${CSS}</style><script>${bridge}</script></head><body><div id="nb-root">${html}</div></body></html>`;
+}

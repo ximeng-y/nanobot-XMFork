@@ -3,6 +3,29 @@ export type { RecoveryState } from "../../../packages/client-events/notification
 
 type Role = "user" | "assistant" | "tool" | "system";
 
+export interface InteractiveUiRepairRequest {
+  messageId?: string;
+  chat_id: string;
+  turn_id?: string;
+  node_id?: string;
+  block_index: number;
+  source_hash: string;
+  error_summary: string;
+  prior_attempts?: Array<{ error: string }>;
+  mode: "auto" | "manual";
+  attempt: number;
+}
+
+export interface InteractiveUiRepairResponse {
+  html: string | null;
+  content: string | null;
+  persisted: boolean;
+  attempts_used: number;
+  static_issues: Array<{ code: string; message: string }>;
+  model_name: string | null;
+  failure_reason?: string | null;
+}
+
 /** "trace" rows are intermediate agent breadcrumbs (tool-call hints,
  * progress pings) that should not be rendered as conversational replies. */
 type MessageKind = "message" | "trace" | "compaction";

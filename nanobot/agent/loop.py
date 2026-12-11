@@ -1191,6 +1191,7 @@ class AgentLoop:
             await self.runner.prepare_prompt(
                 prompt_context.build_explicit_skill_context, text,
                 include_memory=include_memory, has_cron=tools.has("cron"),
+                channel=request.channel,
             )
             if "$" in text else None
         )

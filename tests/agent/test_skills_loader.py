@@ -7,6 +7,7 @@ import pytest
 
 from nanobot.agent import skills as agent_skills
 from nanobot.agent.context import ContextBuilder
+from nanobot.agent.skill_metadata import BUILTIN_SKILLS_DIR
 from nanobot.agent.skills import SkillsLoader
 from nanobot.agent.tools.filesystem import ListDirTool, WriteFileTool
 from nanobot.agent.tools.search import GrepTool
@@ -30,6 +31,33 @@ def _write_skill(
     path = skill_dir / "SKILL.md"
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
+
+
+def test_interactive_skill_channels_and_switch(tmp_path):
+    loader = SkillsLoader(tmp_path, builtin_skills_dir=BUILTIN_SKILLS_DIR)
+    assert "interactive-ui" in loader.get_always_skills(channel="websocket")
+    assert "Cards are a reply format" in loader.load_skills_for_context(["interactive-ui"], channel="websocket")
+    assert loader.load_skill("interactive-ui") is not None
+    assert any(entry["name"] == "interactive-ui" for entry in loader.list_catalog_skills())
+    for channel in (None, "telegram", "cli"):
+        assert "interactive-ui" not in loader.get_always_skills(channel=channel)
+        assert "interactive-ui" not in loader.build_skills_summary(channel=channel)
+        assert loader.get_explicitly_invoked_skills("$interactive-ui", channel=channel) == []
+        assert loader.load_skills_for_context(["interactive-ui"], channel=channel) == ""
+    loader.disabled_skills = {"interactive-ui"}
+    assert "interactive-ui" not in loader.get_always_skills(channel="websocket")
+    assert loader.get_explicitly_invoked_skills("$interactive-ui", channel="websocket") == []
+    loader.disabled_skills = set()
+    assert loader.get_explicitly_invoked_skills("$interactive-ui", channel="websocket") == ["interactive-ui"]
+
+
+def test_metadata_channels_do_not_restrict_ordinary_skills(tmp_path):
+    _write_skill(tmp_path / "skills", "ordinary", metadata_json={"always": True})
+    _write_skill(tmp_path / "skills", "scoped", metadata_json={"always": True, "channels": ["websocket"]})
+    loader = SkillsLoader(tmp_path, builtin_skills_dir=tmp_path / "none")
+    for channel in (None, "cli", "telegram"):
+        assert loader.get_always_skills(channel=channel) == ["ordinary"]
+    assert set(loader.get_always_skills(channel=" WebSocket ")) == {"ordinary", "scoped"}
 
 
 def test_list_skills_empty_when_skills_dir_missing(tmp_path: Path) -> None:

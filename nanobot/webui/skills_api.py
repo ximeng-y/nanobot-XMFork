@@ -29,7 +29,7 @@ def webui_skills_payload(
     loader = SkillsLoader(workspace_path)
     with loader.snapshot():
         entries = sorted(
-            loader.list_skills(filter_unavailable=False),
+            loader.list_catalog_skills(),
             key=lambda entry: (entry.get("source") != "workspace", entry["name"]),
         )
         return {
@@ -49,7 +49,7 @@ def webui_skill_detail_payload(
     """Return a single skill's safe detail payload."""
     loader = SkillsLoader(workspace_path)
     with loader.snapshot():
-        entries = loader.list_skills(filter_unavailable=False)
+        entries = loader.list_catalog_skills()
         entry = next((item for item in entries if item["name"] == name), None)
         if entry is None:
             return None
@@ -145,7 +145,7 @@ def _require_skill_entry(workspace_path: Path, name: str) -> dict[str, str]:
     entry = next(
         (
             item
-            for item in SkillsLoader(workspace_path).list_skills(filter_unavailable=False)
+            for item in SkillsLoader(workspace_path).list_catalog_skills()
             if item["name"] == name
         ),
         None,

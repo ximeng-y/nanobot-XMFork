@@ -32,6 +32,9 @@ import { HoverHint } from "@/components/ui/tooltip";
 import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { InteractiveUiActionsContext, InteractiveUiMessageContext } from "@/components/markdown-ui/context";
+import { stripInteractiveUiForCopy } from "@/components/markdown-ui/static-check";
+import type { TFunction } from "i18next";
 import { formatMessageEndTime } from "@/lib/format-time";
 import { toMediaAttachment } from "@/lib/media";
 import { matchingSlashCommand } from "@/lib/slash-command";
@@ -123,9 +126,17 @@ function messageCopyContent(message: UIMessage, t: (key: string) => string) {
       : message.content;
 }
 
+export function assistantClipboardContent(message: UIMessage, t: TFunction): string {
+  const content = messageCopyContent(message, t);
+  return message.role === "assistant" && message.renderAs !== "text"
+    ? stripInteractiveUiForCopy(content, (title) => title
+      ? t("interactiveUi.copyPlaceholder", { title }) : t("interactiveUi.copyPlaceholderUntitled"))
+    : content;
+}
+
 export function MessageCopyButton({ message, className }: { message: UIMessage; className?: string }) {
   const { t } = useTranslation();
-  const content = messageCopyContent(message, t);
+  const content = assistantClipboardContent(message, t);
   const { copied, label, onCopy } = useMessageCopy(content);
   if (!content.trim()) return null;
   return <HoverHint content={label} side="top" align="center"><button type="button" data-message-block-copy-action
@@ -165,7 +176,7 @@ export function MessageBlockMenuActions({
   sheet = false,
 }: MessageBlockMenuActionsProps) {
   const { t } = useTranslation();
-  const content = messageCopyContent(message, t);
+  const content = assistantClipboardContent(message, t);
   const hasText = content.trim().length > 0;
   const showFork = message.role === "assistant"
     && !message.isStreaming
@@ -420,6 +431,15 @@ export function MessageBubble({
   contextMenu,
 }: MessageBubbleProps) {
   const { t } = useTranslation();
+  const interactiveActions = useContext(InteractiveUiActionsContext);
+  const messageSource = interactiveActions?.messageSources?.get(message.id);
+  const messageMeta = useMemo(() => ({
+    messageId: message.id, turnId: message.turnId, nodeId: message.nodeId,
+    rawContent: messageSource?.content ?? messageCopyContent(message, t), readonly: Boolean(message.readonly),
+    blockOffset: messageSource?.blockOffset ?? 0,
+    completed: Boolean(message.nodeId || message.completedAt !== undefined
+      || (message.turnId && interactiveActions?.completedTurnIds?.has(message.turnId))),
+  }), [message, messageSource, interactiveActions?.completedTurnIds, t]);
   const mentionCliApps = useMemo(
     () => mergeCliMentionApps(cliApps, message.cliApps),
     [cliApps, message.cliApps],
@@ -573,13 +593,13 @@ export function MessageBubble({
               <CodeBlock language="text" code={assistantContent} highlight={false} ansi={false} />
             ) : (
               /* A mode switch rebuilds Streamdown's subtree and moves the scroll anchor. */
-              <MarkdownText
+              <InteractiveUiMessageContext.Provider value={messageMeta}><MarkdownText
                 streaming={!!message.isStreaming}
                 preserveStreamingLayout
                 onOpenFilePreview={onOpenFilePreview}
               >
                 {assistantContent}
-              </MarkdownText>
+              </MarkdownText></InteractiveUiMessageContext.Provider>
             )}
           </div>
           {media.length > 0 ? <MessageMedia media={media} align="left" /> : null}

@@ -2533,7 +2533,8 @@ class WebUICommandRouter:
                 connection,
                 request_id,
                 operation.task,
-                sequence=is_replay,
+                # 独立卡片修复的重放也不占连接锁，普通变更仍按原有顺序投递。
+                sequence=is_replay and action != "interactive_ui.repair",
             )
         )
         self.request_tasks[key] = delivery_task

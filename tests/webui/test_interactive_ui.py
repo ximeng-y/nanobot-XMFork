@@ -29,6 +29,7 @@ from nanobot.webui.interactive_ui import (
     replace_interactive_html_block,
     validate_interactive_html_fragment,
 )
+from nanobot.webui.mutation import MutationResult
 from nanobot.webui.transcript import build_webui_thread_response
 
 
@@ -314,6 +315,75 @@ async def test_authenticated_ws_repair_and_payload_validation(repair_env):
     result = await router.execute_webui_request(owner, "interactive_ui.repair", {**payload, "original_html": "untrusted"})
     assert result.status == 400
     assert INTERACTIVE_UI_REPAIR_CAPABILITY in webui_contract()["capabilities"]
+
+
+async def test_replayed_slow_repair_does_not_block_other_mutations(repair_env):
+    env = repair_env
+    original = "<div>broken"
+    _, node, _ = await prepare_message(env, original)
+    first_connection, retry_connection = object(), object()
+    transport = SimpleNamespace(webui_send_event=AsyncMock())
+    router = WebUICommandRouter(transport, env.gateway, outbound=MagicMock())
+    env.gateway.endpoint.webui_connections.add(first_connection)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_repair(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return LLMResponse('{"html":"<div>fixed</div>"}')
+
+    env.provider.chat_stream_with_retry.side_effect = slow_repair
+    env.gateway.http.dispatch_webui_mutation = AsyncMock(
+        return_value=MutationResult.success({"installed": True}),
+    )
+    envelope = {
+        "request_id": "slow-repair", "action": "interactive_ui.repair",
+        "payload": {
+            "chat_id": "cards", "node_id": node.id, "block_index": 0,
+            "source_hash": hash_ui_html_block(original), "error_summary": "unclosed",
+            "mode": "auto", "attempt": 1,
+        },
+    }
+    try:
+        await router.start_webui_request(first_connection, envelope)
+        await asyncio.wait_for(started.wait(), timeout=2)
+        # 断线只取消结果投递，后台修复继续执行；新连接重放同一个请求。
+        delivery = router.request_tasks[(first_connection, "slow-repair")]
+        env.gateway.endpoint.webui_connections.remove(first_connection)
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+        env.gateway.endpoint.webui_connections.add(retry_connection)
+        await router.start_webui_request(retry_connection, envelope)
+        await router.start_webui_request(retry_connection, {
+            "request_id": "install", "action": "skill.install", "payload": {"skill": "demo"},
+        })
+        await asyncio.wait_for(
+            asyncio.shield(router.request_tasks[(retry_connection, "install")]), timeout=2,
+        )
+        env.gateway.http.dispatch_webui_mutation.assert_awaited_once_with(
+            retry_connection, "skill.install", {"skill": "demo"},
+        )
+        assert not router.request_operations["slow-repair"].task.done()
+        assert env.provider.chat_stream_with_retry.await_count == 1
+        release.set()
+        await asyncio.gather(*tuple(router.request_tasks.values()))
+        responses = [
+            call.kwargs for call in transport.webui_send_event.call_args_list
+            if call.args[0] is retry_connection
+        ]
+        assert [response["request_id"] for response in responses] == ["install", "slow-repair"]
+        assert responses[1]["result"]["html"] == "<div>fixed</div>"
+        # 完成后重放仍只回传缓存结果，不重复模型调用或历史写回。
+        await router.start_webui_request(retry_connection, envelope)
+        await asyncio.gather(*tuple(router.request_tasks.values()))
+        assert env.provider.chat_stream_with_retry.await_count == 1
+    finally:
+        release.set()
+        await asyncio.gather(*tuple(router.request_tasks.values()), return_exceptions=True)
+        await asyncio.gather(
+            *(operation.task for operation in router.request_operations.values()),
+            return_exceptions=True,
+        )
 
 
 async def test_complete_input_window_failure_does_not_truncate_or_call_model(repair_env):

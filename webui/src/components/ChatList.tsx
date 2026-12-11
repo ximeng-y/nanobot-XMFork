@@ -843,7 +843,16 @@ export const ChatList = memo(function ChatList({
                       && "sidebar-child-list ms-4 pb-1",
                   )}
                 >
-                  <ul className="space-y-0.5">
+                  <ul
+                    className={cn(
+                      "space-y-0.5",
+                      group.kind === "bot"
+                        && "sidebar-bot-session-viewport sidebar-scrollbar",
+                    )}
+                    data-density={
+                      group.kind === "bot" && compact ? "compact" : undefined
+                    }
+                  >
                   {visibleSessions.map((s) => {
                     const topicActive = s.key === activeKey;
                     const paneGroup = paneGroups[s.key];
@@ -851,6 +860,9 @@ export const ChatList = memo(function ChatList({
                     const resolvedBot = botGroupingEnabled
                       ? resolveSessionBot(s, botLookup, defaultBotLabel)
                       : null;
+                    // Bot groups already show the avatar next to the group
+                    // header, so their rows do not repeat it.
+                    const rowBotBadge = group.kind === "bot" ? null : resolvedBot;
                     const deletedBotHistory = resolvedBot?.deleted === true;
                     const readOnlySession = s.readOnly === true || deletedBotHistory;
                     const resolvedPaneGroup = paneGroup ?? {
@@ -1047,9 +1059,11 @@ export const ChatList = memo(function ChatList({
                               && "bg-sidebar-accent/55 text-sidebar-accent-foreground",
                           )}
                         >
-                          {resolvedBot && !deleteSelectionMode && renamingKey !== s.key ? (
+                          {rowBotBadge
+                            && !deleteSelectionMode
+                            && renamingKey !== s.key ? (
                             <BotSessionBadge
-                              bot={resolvedBot}
+                              bot={rowBotBadge}
                               token={botAvatarToken}
                               deletedLabel={deletedBotLabel}
                               handleName={s.handle?.name}
@@ -1097,7 +1111,9 @@ export const ChatList = memo(function ChatList({
                                 />
                               ) : null}
                               <span className="relative flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-                                {resolvedBot ? null : <SidebarSessionHandle handle={s.handle} />}
+                                {rowBotBadge
+                                  ? null
+                                  : <SidebarSessionHandle handle={s.handle} />}
                                 <span className="min-w-0 flex-1 truncate font-normal leading-5">
                                   {title}
                                 </span>

@@ -45,7 +45,7 @@ describe("ChatList", () => {
     vi.unstubAllGlobals();
   });
 
-  it("groups by bot while preserving archive, badge disclosure, and read-only history", async () => {
+  it("groups by bot while keeping bot identity in the group header", async () => {
     const onSelect = vi.fn();
     const onToggleGroup = vi.fn();
     const onNewChatWithBot = vi.fn();
@@ -94,27 +94,26 @@ describe("ChatList", () => {
     const deletedGroup = screen.getByRole("region", { name: "Deleted Bots" });
     expect(within(deletedGroup).getByText("Old notes")).toBeInTheDocument();
     expect(within(deletedGroup).queryByRole("button", { name: "New topic" })).not.toBeInTheDocument();
-    expect(within(deletedGroup).getByRole("button", { name: "Old Bot (Deleted)" }))
+    expect(deletedGroup.querySelector("[data-sidebar-bot-group-header]"))
       .toHaveAttribute("data-bot-deleted", "true");
+    expect(within(deletedGroup).queryByRole("button", { name: "Old Bot (Deleted)" }))
+      .not.toBeInTheDocument();
 
-    const researchRow = within(researchGroup).getByRole("button", { name: "Research notes" })
-      .closest<HTMLElement>("[data-chat-row]")!;
-    const badge = within(researchRow).getByRole("button", { name: "Research Bot" });
-    fireEvent.pointerDown(badge, { pointerType: "touch" });
-    fireEvent.click(badge);
-    const bubble = await screen.findByRole("dialog");
-    expect(within(bubble).getByText("Research Bot")).toBeInTheDocument();
-    expect(within(bubble).getByText("@sage")).toBeInTheDocument();
-    expect(onSelect).not.toHaveBeenCalled();
-    fireEvent.click(badge);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const researchRow = within(researchGroup).getByRole("button", {
+      name: "@sage Research notes",
+    }).closest<HTMLElement>("[data-chat-row]")!;
+    expect(within(researchRow).queryByRole("button", { name: "Research Bot" })).toBeNull();
+    expect(within(researchRow).getByText("@sage").closest("[data-sidebar-session-handle]"))
+      .not.toBeNull();
+    expect(within(screen.getByRole("region", { name: "Pinned" }))
+      .getByRole("button", { name: "Research Bot" })).toBeInTheDocument();
 
     const externalButton = within(researchGroup).getByRole("button", { name: "Channel notes" });
     const externalRow = externalButton.closest<HTMLElement>("[data-chat-row]")!;
     expect(externalButton).toHaveAttribute("draggable", "false");
     fireEvent.contextMenu(externalRow);
     expect(screen.queryByRole("menuitem")).not.toBeInTheDocument();
-    expect(within(externalRow).getAllByRole("button")).toHaveLength(2);
+    expect(within(externalRow).getAllByRole("button")).toHaveLength(1);
     fireEvent.click(externalButton);
     expect(onSelect).toHaveBeenCalledWith("websocket:external");
 
@@ -136,6 +135,41 @@ describe("ChatList", () => {
     expect(within(collapsed).queryByText("Research notes")).not.toBeInTheDocument();
     expect(screen.queryByText("Archived notes")).not.toBeInTheDocument();
     expect(screen.getByText("Old notes")).toBeInTheDocument();
+  });
+
+  it("caps a bot group's session list and keeps its header outside the scroll area", () => {
+    const sessions = Array.from({ length: 7 }, (_, index) =>
+      session({
+        chatId: `research-${index}`,
+        title: `Research chat ${index}`,
+        botId: "research",
+        botName: "Research Bot",
+      }),
+    );
+    const props = {
+      sessions,
+      activeKey: null,
+      onSelect: vi.fn(),
+      onRequestDelete: vi.fn(),
+      onTogglePin: vi.fn(),
+      onRequestRename: vi.fn(),
+      onToggleArchive: vi.fn(),
+    };
+    const { rerender } = render(<ChatList {...props} />);
+
+    const region = screen.getByRole("region", { name: "Research Bot" });
+    const viewport = region.querySelector<HTMLElement>(".sidebar-bot-session-viewport");
+    expect(viewport?.tagName).toBe("UL");
+    expect(viewport).toHaveClass("sidebar-scrollbar");
+    expect(viewport).not.toHaveAttribute("data-density");
+    expect(viewport?.querySelectorAll("[data-chat-row]")).toHaveLength(7);
+    expect(viewport?.querySelector("[data-sidebar-bot-group-header]")).toBeNull();
+    expect(region.querySelector("[data-sidebar-bot-group-header]")).not.toBeNull();
+
+    rerender(<ChatList {...props} density="compact" />);
+    expect(screen.getByRole("region", { name: "Research Bot" })
+      .querySelector(".sidebar-bot-session-viewport"))
+      .toHaveAttribute("data-density", "compact");
   });
 
   it("opens a conversation's existing actions from the row context menu", async () => {

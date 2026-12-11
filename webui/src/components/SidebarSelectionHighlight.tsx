@@ -43,6 +43,7 @@ export function SidebarSelectionHighlight({
     if (!highlight) return;
     if (!activeId || !container || !target) {
       highlight.style.opacity = "0";
+      highlight.style.clipPath = "";
       positionedRef.current = false;
       return;
     }
@@ -50,11 +51,31 @@ export function SidebarSelectionHighlight({
     let restoreTransitionFrame: number | null = null;
     let positionFrame: number | null = null;
 
+    const scrollClip = (targetRect: DOMRect) => {
+      let top = 0;
+      let bottom = 0;
+      for (
+        let node = target.parentElement;
+        node && node !== container;
+        node = node.parentElement
+      ) {
+        if (node.scrollHeight <= node.clientHeight) continue;
+        if (window.getComputedStyle(node).overflowY === "visible") continue;
+        const bounds = node.getBoundingClientRect();
+        top = Math.max(top, bounds.top - targetRect.top);
+        bottom = Math.max(bottom, targetRect.bottom - bounds.bottom);
+      }
+      return top > 0 || bottom > 0
+        ? `inset(${Math.max(0, top)}px 0 ${Math.max(0, bottom)}px 0)`
+        : "";
+    };
+
     const position = () => {
       const containerRect = container.getBoundingClientRect();
       const targetRect = target.getBoundingClientRect();
       if (targetRect.width === 0 || targetRect.height === 0) {
         highlight.style.opacity = "0";
+        highlight.style.clipPath = "";
         positionedRef.current = false;
         return;
       }
@@ -71,6 +92,7 @@ export function SidebarSelectionHighlight({
       highlight.style.transform = `translate3d(${targetRect.left - containerRect.left}px, ${
         targetRect.top - containerRect.top
       }px, 0)`;
+      highlight.style.clipPath = scrollClip(targetRect);
       highlight.style.opacity = "1";
       positionedRef.current = true;
 
@@ -99,6 +121,10 @@ export function SidebarSelectionHighlight({
     resizeObserver?.observe(container);
     resizeObserver?.observe(target);
     window.addEventListener("resize", schedulePosition);
+    // Nested scroll areas (for example a capped bot session list) move the
+    // target without resizing it; scroll does not bubble, so listen during
+    // capture to catch scrolls from descendants too.
+    container.addEventListener("scroll", schedulePosition, true);
 
     return () => {
       if (restoreTransitionFrame !== null) {
@@ -110,6 +136,7 @@ export function SidebarSelectionHighlight({
       highlight?.style.removeProperty("transition-property");
       resizeObserver?.disconnect();
       window.removeEventListener("resize", schedulePosition);
+      container.removeEventListener("scroll", schedulePosition, true);
     };
   });
 

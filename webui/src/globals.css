@@ -2068,6 +2068,31 @@
   mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade-top), #000 calc(100% - var(--sidebar-fade-bottom)), transparent);
 }
 
+/* Expanded bot groups cap their session list at five rows and scroll the rest
+   internally, so one long group cannot push the remaining sidebar sections out
+   of view. Row height follows the active density; touch pointers enlarge rows
+   through the 44px row action target. Multi-pane tab groups are one row each
+   and can exceed the cap, which only bounds the viewport height. */
+.sidebar-bot-session-viewport {
+  --sidebar-session-row-height: 2rem;
+  --sidebar-session-row-gap: 0.125rem;
+  max-height: calc(
+    var(--sidebar-session-row-height) * 5 + var(--sidebar-session-row-gap) * 4
+  );
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.sidebar-bot-session-viewport[data-density="compact"] {
+  --sidebar-session-row-height: 1.75rem;
+}
+
+@media (pointer: coarse) {
+  .sidebar-bot-session-viewport {
+    --sidebar-session-row-height: 2.75rem;
+  }
+}
+
 .sidebar-child-list {
   position: relative;
 }

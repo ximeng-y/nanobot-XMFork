@@ -96,6 +96,10 @@ for (const { width, dark, variant } of [
         const large = preview.getByRole("img", { name, exact: true });
         await expect(large).toBeVisible();
         expect(await large.getAttribute("src")).toBe(thumbnailSrc);
+        // 触屏没有悬停提示，文件名和大小显示在预览底部。
+        const caption = preview.getByTestId("lightbox-caption");
+        await expect(caption).toContainText(name);
+        await expect(caption).toContainText(size!);
         await page.keyboard.press("Escape");
         await expect(preview).toHaveCount(0);
         await expect(info).toBeFocused();
@@ -122,6 +126,7 @@ for (const { width, dark, variant } of [
       await expect(page.getByRole("dialog", { name: "dark.png", exact: true })
         .getByRole("img", { name: "dark.png", exact: true })).toBeVisible();
       await expect(page.getByText("2 / 3", { exact: true })).toBeVisible();
+      await expect(page.getByTestId("lightbox-caption")).toContainText("dark.png");
       await page.keyboard.press("ArrowRight");
       await expect(page.getByRole("dialog", { name: "notes.png", exact: true })).toBeVisible();
       await page.keyboard.press("Escape");

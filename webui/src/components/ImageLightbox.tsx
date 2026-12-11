@@ -117,6 +117,19 @@ export function ImageLightbox({
 
           <ZoomableImage key={`${index}:${current.url}`} src={current.url} alt={current.name ?? ""} />
 
+          {/* 有说明时才显示底部标签，让触屏用户也能看到是哪个文件、多大。 */}
+          {current.description ? (
+            <div
+              data-testid="lightbox-caption"
+              className="pointer-events-none absolute inset-x-0 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] mx-auto flex w-fit max-w-[calc(100vw-2rem)] flex-col items-center rounded-lg bg-black/55 px-4 py-2 text-center text-white/90 backdrop-blur-sm"
+            >
+              {current.name ? (
+                <span className="max-w-[min(24rem,calc(100vw-3rem))] truncate text-sm font-medium">{current.name}</span>
+              ) : null}
+              <span className="max-w-[min(24rem,calc(100vw-3rem))] truncate text-xs text-white/70">{current.description}</span>
+            </div>
+          ) : null}
+
           {hasMany ? (
             <>
               <NavButton

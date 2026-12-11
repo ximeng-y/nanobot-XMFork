@@ -814,13 +814,24 @@ export function ThreadComposer({
   // 待发送图片的大图预览：状态只存在于 Composer 中，不进入草稿或发送数据。
   type PreviewImage = UIImage & { id: string };
   const [previewImageId, setPreviewImageId] = useState<string | null>(null);
+  const normalizedSizeHint = useCallback(
+    (orig: number, current: number) =>
+      t("thread.composer.normalizedSizeHint", { orig: formatBytes(orig), current: formatBytes(current) }),
+    [t],
+  );
   const previewImages = useMemo(
     () => images.flatMap((img): PreviewImage[] => (
       img.kind === "image" && img.previewUrl && img.status !== "error"
-        ? [{ id: img.id, url: img.previewUrl, name: img.file.name }]
+        ? [{
+            id: img.id,
+            url: img.previewUrl,
+            name: img.file.name,
+            // 触屏上原本的详情弹窗不可用，名称和大小改由大图底部标签承担。
+            description: attachmentSizeLabel(img, normalizedSizeHint),
+          }]
         : []
     )),
-    [images],
+    [images, normalizedSizeHint],
   );
   const previewIndex = previewImageId === null
     ? -1
@@ -2100,12 +2111,7 @@ export function ThreadComposer({
                 image={img}
                 labelRemove={t("thread.composer.remove")}
                 labelEncoding={t("thread.composer.encoding")}
-                normalizedHint={(orig, current) =>
-                  t("thread.composer.normalizedSizeHint", {
-                    orig: formatBytes(orig),
-                    current: formatBytes(current),
-                  })
-                }
+                normalizedHint={normalizedSizeHint}
                 formatError={(reason) => reason === "too_large"
                   ? formatUploadTooLarge(img.file.size, img.kind === "video" ? maxVideoBytes : maxFileBytes)
                   : formatRejection(reason)}
@@ -2568,6 +2574,16 @@ function ComposerInlineReferenceOverlay({
   );
 }
 
+/** 附件大小标签：已压缩的图片同时给出原始大小，用于卡片和预览底部说明。 */
+function attachmentSizeLabel(
+  image: AttachedImage,
+  normalizedHint: (origBytes: number, currentBytes: number) => string,
+) {
+  return image.status === "ready" && image.normalized && image.encodedBytes
+    ? normalizedHint(image.file.size, image.encodedBytes)
+    : formatBytes(image.file.size);
+}
+
 interface AttachmentChipProps {
   image: AttachedImage;
   labelRemove: string;
@@ -2592,10 +2608,7 @@ function AttachmentChip({
   onKeyDown,
   registerRef,
 }: AttachmentChipProps) {
-  const sizeLabel =
-    image.status === "ready" && image.normalized && image.encodedBytes
-      ? normalizedHint(image.file.size, image.encodedBytes)
-      : formatBytes(image.file.size);
+  const sizeLabel = attachmentSizeLabel(image, normalizedHint);
   const isThumbnail = image.kind === "image" && image.status !== "error";
   const error = image.status === "error" && image.error ? formatError(image.error) : null;
 

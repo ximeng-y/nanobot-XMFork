@@ -479,6 +479,10 @@ describe("ThreadComposer — attachments", () => {
     // 大图用的是编码前就存在的 previewUrl，而不是编码完成后的 dataUrl。
     expect(within(preview).getByRole("img", { name: "slow.png" }))
       .toHaveAttribute("src", thumbnail.getAttribute("src"));
+    // 触屏没有悬停提示，名称和大小在预览底部可见。
+    const caption = within(preview).getByTestId("lightbox-caption");
+    expect(caption).toHaveTextContent("slow.png");
+    expect(caption).toHaveTextContent("10 B");
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
@@ -517,11 +521,13 @@ describe("ThreadComposer — attachments", () => {
     const secondPreview = screen.getByRole("dialog", { name: "second.png" });
     expect(within(secondPreview).getByText("2 / 2")).toBeInTheDocument();
     expect(within(secondPreview).getByRole("img", { name: "second.png" })).toBeInTheDocument();
+    expect(within(secondPreview).getByTestId("lightbox-caption")).toHaveTextContent("second.png");
 
     fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
     const firstPreview = screen.getByRole("dialog", { name: "first.png" });
     expect(within(firstPreview).getByText("1 / 2")).toBeInTheDocument();
     expect(within(firstPreview).getByRole("img", { name: "first.png" })).toBeInTheDocument();
+    expect(within(firstPreview).getByTestId("lightbox-caption")).toHaveTextContent("first.png");
 
     fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
     expect(screen.getByRole("dialog", { name: "second.png" })).toBeInTheDocument();

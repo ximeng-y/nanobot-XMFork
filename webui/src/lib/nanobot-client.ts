@@ -158,7 +158,7 @@ type ErrorHandler = (error: StreamError) => void;
 interface PendingRequest<T> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 interface PendingWebUIRequest extends PendingRequest<unknown> {
@@ -817,7 +817,7 @@ export class NanobotClient {
   requestMutation<T>(
     action: string,
     payload: Record<string, unknown> = {},
-    timeoutMs: number = 20_000,
+    timeoutMs: number | null = 20_000,
   ): Promise<T> {
     const socket = this.socket;
     if (!socket || socket.readyState !== WS_OPEN) {
@@ -846,7 +846,7 @@ export class NanobotClient {
         reject(new WebUIMutationError(503, "Could not encode WebUI request"));
         return;
       }
-      const timer = setTimeout(() => {
+      const timer = timeoutMs === null ? undefined : setTimeout(() => {
         this.pendingWebUIRequests.delete(requestId);
         reject(
           new WebUIMutationError(
@@ -1002,7 +1002,8 @@ export class NanobotClient {
   }
 
   repairInteractiveUi(payload: InteractiveUiRepairRequest): Promise<InteractiveUiRepairResponse> {
-    return this.requestMutation<InteractiveUiRepairResponse>("interactive_ui.repair", { ...payload }, 60_000);
+    // 网关可能串行修复并等待主轮次结束；保留请求，直到结果返回或连接主动关闭。
+    return this.requestMutation<InteractiveUiRepairResponse>("interactive_ui.repair", { ...payload }, null);
   }
 
   async uploadBackground(file: File): Promise<void> {

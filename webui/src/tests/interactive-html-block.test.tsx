@@ -48,7 +48,8 @@ function Card({ source = html, readonly = false, completed = true }: { source?: 
 }
 
 function details(frame: HTMLIFrameElement) {
-  const doc = frame.getAttribute("srcdoc")!;
+  const wrapper = frame.getAttribute("srcdoc")!;
+  const doc = JSON.parse(/const cardDocument = (.*);/.exec(wrapper)![1]) as string;
   return {
     channel: "nanobot-ui-html",
     instanceId: /instanceId = "([^"]+)"/.exec(doc)![1],

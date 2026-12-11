@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +77,7 @@ def build_gateway_services(
     config_path: Path | None = None,
     runtime_model_name: Callable[[], str | None] | None,
     turn_runtime_resolver: Callable[[Session, Mapping[str, Any] | None], Awaitable[LLMRuntime | None]] | None = None,
+    session_lock: Callable[[str], asyncio.Lock] | None = None,
     refresh_runtime_config: Callable[[], None] | None = None,
     runtime_surface: str,
     runtime_capabilities_overrides: dict[str, Any] | None,
@@ -225,6 +227,7 @@ def build_gateway_services(
         interactive_ui_repair=InteractiveUIRepairService(
             session_manager=session_manager, temporary_chats=temporary_chats,
             turn_runtime_resolver=turn_runtime_resolver,
+            session_lock=session_lock,
         ),
         session_projection=session_projection,
         bots=bots,

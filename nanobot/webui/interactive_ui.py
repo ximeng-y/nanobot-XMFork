@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Literal, cast
@@ -260,10 +262,12 @@ class InteractiveUIRepairService:
     def __init__(
         self, *, session_manager: SessionManager | None, temporary_chats: WebUITemporaryChats,
         turn_runtime_resolver: Callable[[Session, Mapping[str, Any] | None], Awaitable[LLMRuntime | None]] | None = None,
+        session_lock: Callable[[str], asyncio.Lock] | None = None,
     ) -> None:
         self._sessions = session_manager
         self._temporary = temporary_chats
         self._runtime = turn_runtime_resolver
+        self._session_lock = session_lock
 
     async def repair_card(
         self, *, chat_id: str, owner: object, turn_id: str | None, node_id: str | None,
@@ -336,13 +340,15 @@ class InteractiveUIRepairService:
                 failure = "; ".join(issue.message for issue in issues)
                 prior.append({"error": failure[:500]})
                 continue
-            _, updated = await self._sessions.state.replace_assistant_message_text(
-                session.key, expected_generation=session.generation, node_id=node_id,
-                turn_id=turn_id,
-                record_id=record_id,
-                transform=lambda current: replace_interactive_html_block(
-                    current, block_index=local_index, expected_html=original, replacement_html=source,
-                ),
-            )
+            # 独立模型调用不占主轮次锁；写回必须等主轮次提交草稿后进行。
+            async with self._session_lock(session.key) if self._session_lock else nullcontext():
+                _, updated = await self._sessions.state.replace_assistant_message_text(
+                    session.key, expected_generation=session.generation, node_id=node_id,
+                    turn_id=turn_id,
+                    record_id=record_id,
+                    transform=lambda current: replace_interactive_html_block(
+                        current, block_index=local_index, expected_html=original, replacement_html=source,
+                    ),
+                )
             return RepairResult(source, updated, session.policy.persist, used, runtime.model)
         return RepairResult(None, None, session.policy.persist, used, runtime.model, issues, failure or "Repair failed.")

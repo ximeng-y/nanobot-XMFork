@@ -134,5 +134,29 @@ export function buildInteractiveHtmlDocument(params: {
     });
   });
 })();`;
-  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${INTERACTIVE_UI_CSP}"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${CSS}</style><script>${bridge}</script></head><body><div id="nb-root">${html}</div></body></html>`;
+  const cardDocument = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${INTERACTIVE_UI_CSP}"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${CSS}</style><script>${bridge}</script></head><body><div id="nb-root">${html}</div></body></html>`;
+  // srcdoc 可在 frame-src 'none' 下加载；后续文档导航由可信父框架的 CSP 阻止。
+  // 两层均使用不透明来源，卡片不能修改父框架的策略或读取桥接私有凭据。
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${INTERACTIVE_UI_CSP} frame-src 'none';"><style>html,body{margin:0;width:100%;height:100%;overflow:hidden}iframe{display:block;border:0;width:100%;height:100%}</style></head><body><script>
+(() => {
+  const cardDocument = ${scriptJson(cardDocument)};
+  const instanceId = ${scriptJson(instanceId)};
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.title = "Card content";
+  frame.srcdoc = cardDocument;
+  const send = parent.postMessage.bind(parent);
+  let loaded = false;
+  frame.addEventListener("load", () => {
+    if (loaded) send({ channel: "nanobot-ui-html", instanceId, type: "ui:error", kind: "navigation", message: "Card document navigation is blocked" }, "*");
+    loaded = true;
+  });
+  window.addEventListener("message", event => {
+    if (event.source === frame.contentWindow) send(event.data, "*");
+    else if (event.source === parent) frame.contentWindow?.postMessage(event.data, "*");
+  });
+  document.currentScript.remove();
+  document.body.append(frame);
+})();
+</script></body></html>`;
 }

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -5,11 +6,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from nanobot.agent.model_runtime import ModelRuntimeResolver
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.websocket.runtime import WebSocketConfig
 from nanobot.cli.gateway_runtime import _resolve_webui_card_runtime
 from nanobot.config.schema import Config
 from nanobot.providers.base import GenerationSettings, LLMProvider, LLMResponse
+from nanobot.providers.factory import ProviderSnapshot
 from nanobot.session.conversation import SummaryCheckpoint
 from nanobot.session.display_history import HistoryFact, HistoryKind
 from nanobot.session.manager import SessionManager
@@ -102,6 +105,10 @@ async def repair_env(tmp_path):
     provider.chat_stream_with_retry = AsyncMock()
     runtime = LLMRuntime(provider, "original-model", GenerationSettings(max_tokens=8192), 128000)
     descriptors = []
+    locks = {}
+
+    def session_lock(key):
+        return locks.setdefault(key, asyncio.Lock())
 
     async def resolve(session, descriptor):
         descriptors.append(descriptor)
@@ -111,9 +118,10 @@ async def repair_env(tmp_path):
         config=WebSocketConfig(), bus=MessageBus(), session_manager=manager,
         static_dist_path=None, workspace_path=tmp_path, default_restrict_to_workspace=True,
         runtime_model_name=lambda: "current-model", turn_runtime_resolver=resolve,
+        session_lock=session_lock,
         runtime_surface="browser", runtime_capabilities_overrides=None,
     )
-    env = SimpleNamespace(manager=manager, provider=provider, runtime=runtime, gateway=gateway, descriptors=descriptors)
+    env = SimpleNamespace(manager=manager, provider=provider, runtime=runtime, gateway=gateway, descriptors=descriptors, session_lock=session_lock)
     yield env
     await manager.state.aclose()
 
@@ -345,10 +353,11 @@ async def test_multimodal_text_edit_preserves_attachments_and_session_generation
 
 async def test_runtime_restores_recorded_model_and_generation_before_session_model(repair_env, monkeypatch):
     env = repair_env
-    factory = MagicMock(return_value=object())
-    monkeypatch.setattr("nanobot.cli.gateway_runtime.build_provider_snapshot", factory)
+    factory = MagicMock(return_value=ProviderSnapshot(env.provider, "original-model", 64000, ("original",)))
+    monkeypatch.setattr("nanobot.agent.model_runtime.build_provider_snapshot", factory)
+    monkeypatch.setattr("nanobot.agent.model_runtime.provider_signature", lambda *args, **kwargs: ("original",))
     agent = SimpleNamespace(
-        runtime_resolver=SimpleNamespace(resolve_snapshot=MagicMock(return_value=env.runtime)),
+        runtime_resolver=ModelRuntimeResolver(replace(env.runtime, provider=MagicMock(spec=LLMProvider))),
         runtime_for_session=AsyncMock(return_value=replace(env.runtime, model="session-model")),
         llm_runtime=MagicMock(return_value=replace(env.runtime, model="default-model")),
     )
@@ -360,10 +369,44 @@ async def test_runtime_restores_recorded_model_and_generation_before_session_mod
     assert (preset.model, preset.provider, preset.max_tokens, preset.context_window_tokens) == ("original-model", "original-provider", 12288, 64000)
     assert not factory.call_args.kwargs["include_fallbacks"]
     agent.runtime_for_session.assert_not_called()
+    # 相同模型配置重复、并行解析均复用 Provider，不再重复构造或登记。
+    repeated = await asyncio.gather(*(
+        _resolve_webui_card_runtime(agent, Config(), session, descriptor) for _ in range(3)
+    ))
+    assert all(item is runtime for item in repeated)
+    assert factory.call_count == 1
+    await agent.runtime_resolver.aclose()
+    env.provider.aclose.assert_awaited_once()
     factory.side_effect = KeyError("provider removed")
     assert (await _resolve_webui_card_runtime(agent, Config(), session, descriptor)).model == "session-model"
     agent.runtime_for_session.side_effect = ValueError("session model unavailable")
     assert (await _resolve_webui_card_runtime(agent, Config(), session, None)).model == "default-model"
+
+
+async def test_old_card_writeback_waits_for_main_turn_commit(repair_env):
+    env = repair_env
+    session, node, _ = await prepare_message(env, "<div>broken")
+    model_finished = asyncio.Event()
+
+    async def reply(*args, **kwargs):
+        model_finished.set()
+        return LLMResponse('{"html":"<div>fixed</div>"}')
+
+    env.provider.chat_stream_with_retry.side_effect = reply
+    async with env.session_lock(session.key):
+        draft = await env.manager.state.get(session.key)
+        draft.add_message("user", "next question", webui_turn_id="next")
+        task = asyncio.create_task(repair(env, "<div>broken", node))
+        await asyncio.wait_for(model_finished.wait(), 2)
+        await asyncio.sleep(0)
+        assert not task.done()
+        draft.add_message("assistant", "next answer", webui_turn_id="next")
+        await env.manager.state.finish_turn(draft)
+    result = await task
+    assert result.html == "<div>fixed</div>"
+    fresh = await env.manager.state.read(session.key)
+    assert fresh.messages[-1]["content"] == "next answer"
+    assert "<div>fixed</div>" in fresh.messages[1]["content"]
 
 
 async def test_global_block_index_targets_earlier_assistant_record(repair_env):

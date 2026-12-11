@@ -43,7 +43,6 @@ from nanobot.config.paths import get_data_dir, is_default_workspace
 from nanobot.config.schema import Config, ModelPresetConfig
 from nanobot.gateway.runtime import GatewayHealthIdentity, GatewayInstance, GatewayRuntime
 from nanobot.installation_lock import installation_access
-from nanobot.providers.factory import build_provider_snapshot
 from nanobot.security.network import is_loopback_host
 from nanobot.session.keys import HEARTBEAT_SESSION_KEY
 from nanobot.session.manager import Session, SessionManager
@@ -70,8 +69,7 @@ async def _resolve_webui_card_runtime(
             if isinstance(descriptor.get("context_window"), int):
                 values["context_window_tokens"] = descriptor["context_window"]
             preset = ModelPresetConfig.model_validate(values)
-            snapshot = await asyncio.to_thread(build_provider_snapshot, config, preset=preset, include_fallbacks=False)
-            return agent.runtime_resolver.resolve_snapshot(snapshot)
+            return await agent.runtime_resolver.resolve_independent(config, preset)
         except (ValueError, KeyError, RuntimeError):
             pass
     try:
@@ -916,6 +914,7 @@ def _run_claimed_gateway(
         local_trigger_store=trigger_store,
         webui_runtime_model_name=_webui_runtime_model_name,
         webui_turn_runtime_resolver=_webui_turn_runtime_resolver,
+        webui_session_lock=agent.session_lock,
         webui_refresh_runtime_config=_webui_refresh_runtime_config,
         webui_cron_pending_job_ids=agent.pending_cron_job_ids_for_session,
         webui_local_trigger_pending_ids=agent.pending_local_trigger_ids_for_session,

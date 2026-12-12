@@ -2,6 +2,7 @@ import { useState } from "react";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import InteractiveHtmlBlock from "@/components/markdown-ui/InteractiveHtmlBlock";
+import { buildInteractiveHtmlDocument } from "@/components/markdown-ui/host-template";
 import { InteractiveUiActionsContext, InteractiveUiMessageContext } from "@/components/markdown-ui/context";
 import { MarkdownCodeContext } from "@/components/markdown-diagrams/context";
 import { MarkdownCodeBlock } from "@/components/markdown-diagrams/MarkdownCodeBlock";
@@ -127,6 +128,39 @@ describe("interactive HTML cards", () => {
     await waitFor(() => expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: "host:theme", dark: true }), "*"));
     expect(frame.srcdoc).toBe(doc);
     document.documentElement.classList.remove("dark");
+  });
+
+  it.each([false, true])("synchronizes the trusted document and nested iframe theme (initial dark: %s)", (dark) => {
+    const source = buildInteractiveHtmlDocument({
+      html, instanceId: "theme-card", submitProof: "test-proof", palette: {}, dark, initialState: null,
+    });
+    const doc = new DOMParser().parseFromString(source, "text/html");
+    const script = doc.querySelector("script")!;
+    vi.spyOn(doc, "currentScript", "get").mockReturnValue(script);
+    const host = { postMessage: vi.fn() };
+    const events = { addEventListener: vi.fn() };
+    new Function("document", "window", "parent", script.textContent!)(doc, events, host);
+    const frame = doc.querySelector("iframe")!;
+    const child = { postMessage: vi.fn() };
+    Object.defineProperty(frame, "contentWindow", { value: child });
+    const receive = events.addEventListener.mock.calls.find(([type]) => type === "message")![1];
+    const cardDocument = frame.srcdoc;
+    const expectScheme = (value: boolean) => {
+      expect(doc.documentElement.style.colorScheme).toBe(value ? "dark" : "light");
+      expect(frame.style.colorScheme).toBe(value ? "dark" : "light");
+      expect(frame.srcdoc).toBe(cardDocument);
+    };
+    expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+    expectScheme(dark);
+    const update = { channel: "nanobot-ui-html", instanceId: "theme-card", type: "host:theme", palette: {}, dark: !dark };
+    receive({ source: child, data: update });
+    receive({ source: host, data: { ...update, instanceId: "other" } });
+    expectScheme(dark);
+    receive({ source: host, data: update });
+    expectScheme(!dark);
+    expect(child.postMessage).toHaveBeenLastCalledWith(update, "*");
+    receive({ source: host, data: { ...update, dark } });
+    expectScheme(dark);
   });
 
   it("repairs empty sources and counts backend attempts, then does one manual request", async () => {

@@ -143,6 +143,12 @@ export function buildInteractiveHtmlDocument(params: {
   const cardDocument = ${scriptJson(cardDocument)};
   const instanceId = ${scriptJson(instanceId)};
   const frame = document.createElement("iframe");
+  const theme = dark => {
+    const scheme = dark ? "dark" : "light";
+    document.documentElement.style.colorScheme = scheme;
+    frame.style.colorScheme = scheme;
+  };
+  theme(${dark});
   frame.setAttribute("sandbox", "allow-scripts");
   frame.title = "Card content";
   frame.srcdoc = cardDocument;
@@ -154,7 +160,11 @@ export function buildInteractiveHtmlDocument(params: {
   });
   window.addEventListener("message", event => {
     if (event.source === frame.contentWindow) send(event.data, "*");
-    else if (event.source === parent) frame.contentWindow?.postMessage(event.data, "*");
+    else if (event.source === parent) {
+      const data = event.data;
+      if (data && data.channel === "nanobot-ui-html" && data.instanceId === instanceId && data.type === "host:theme") theme(data.dark);
+      frame.contentWindow?.postMessage(data, "*");
+    }
   });
   document.currentScript.remove();
   document.body.append(frame);

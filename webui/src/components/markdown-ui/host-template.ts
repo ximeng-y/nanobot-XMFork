@@ -23,7 +23,8 @@ export function readInteractiveUiPalette(element: HTMLElement): { palette: Inter
 
 const CSS = `
 * { box-sizing: border-box; }
-body { margin: 0; padding: 14px; background: var(--nb-bg); color: var(--nb-fg); font-family: var(--nb-font-sans); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+body { margin: 0; padding: 0; background: transparent; color: var(--nb-fg); font-family: var(--nb-font-sans); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+#nb-root { display: flow-root; }
 h1,h2,h3,h4 { line-height: 1.3; margin: 0 0 10px; font-weight: 650; }
 h1 { font-size: 1.5em; } h2 { font-size: 1.25em; } h3 { font-size: 1.1em; }
 p,ul,ol { margin: 0 0 10px; } ul,ol { padding-left: 1.5em; }
@@ -126,7 +127,7 @@ export function buildInteractiveHtmlDocument(params: {
   document.addEventListener("DOMContentLoaded", () => {
     const root = document.getElementById("nb-root");
     if (!root) return post("ui:error", { kind: "blank", message: "Card root is missing" });
-    const height = () => Math.ceil(root.scrollHeight + 28);
+    const height = () => Math.ceil(Math.max(root.getBoundingClientRect().height, root.scrollHeight));
     new ResizeObserver(() => post("ui:resize", { height: height() })).observe(root);
     requestAnimationFrame(() => {
       if (!root.innerText.trim() && !root.querySelector("svg,canvas,img,input,button,table") && root.scrollHeight < 8) post("ui:error", { kind: "blank", message: "Card rendered empty content" });

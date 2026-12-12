@@ -1,9 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
-import { Copy, Maximize2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { CodeBlock } from "@/components/CodeBlock";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { HoverHint } from "@/components/ui/hover-hint";
 import { useToast } from "@/components/ui/toast";
 import { MarkdownCodeContext, useDiagramScope } from "@/components/markdown-diagrams/context";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -54,8 +51,6 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
   const [state, setState] = useState<"idle" | "mounting" | "ready" | "repairing" | "failed">("idle");
   const [error, setError] = useState("");
   const [manual, setManual] = useState(false);
-  const [view, setView] = useState<"preview" | "source">("preview");
-  const [open, setOpen] = useState(false);
   const [height, setHeight] = useState(80);
   const [documentInput, setDocumentInput] = useState<{ html: string; id: string; proof: string } | null>(null);
   const [mountVersion, setMountVersion] = useState(0);
@@ -171,7 +166,7 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
     });
     setState("mounting");
     setDocumentInput({ html, id, proof });
-  }, [source, visible, stateKey, fail, open, mountVersion, exhaustedKey, t, scope]);
+  }, [source, visible, stateKey, fail, mountVersion, exhaustedKey, t, scope]);
 
   useEffect(() => {
     if (!documentInput) return;
@@ -190,7 +185,7 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
         fail([data.kind, data.message, data.line ? `line ${data.line}:${data.column ?? 0}` : ""].filter(Boolean).join(": "));
       } else if (data.type === "ui:resize" || data.type === "ui:ready") {
         if (typeof data.height === "number" && Number.isFinite(data.height)) {
-          setHeight(Math.min(Math.max(data.height, 64), Math.round(window.innerHeight * 0.75)));
+          setHeight(Math.max(data.height, 0));
         }
         if (data.type === "ui:ready") {
           settled = true;
@@ -234,29 +229,17 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
   }, [documentInput, exhaustedKey, fail, sourceKey, stateKey, t, toast]);
 
   const frame = documentInput && <iframe ref={iframe} title={title} sandbox="allow-scripts" srcDoc={documentInput.html}
-    className="block w-full border-0" style={{ height, minHeight: 64 }} />;
+    className="block w-full border-0" style={{ height }} />;
   const status = state === "repairing"
     ? t(manual ? "interactiveUi.repairingManually" : "interactiveUi.repairing", { attempt: Math.min(attempts.current + 1, 3), max: 3 })
     : error || t("interactiveUi.generating");
-  return <div ref={container} className="not-prose my-3 overflow-hidden rounded-lg border border-border" data-interactive-ui-state={state}>
+  return <div ref={container} className="not-prose my-3" data-interactive-ui-state={state}>
     <span data-nb-mono-font className="hidden font-mono" aria-hidden />
-    <div className="flex items-center gap-2 bg-muted/40 px-3 py-2 text-xs">
-      <span className="mr-auto truncate font-medium">{title}</span>
-      <button type="button" onClick={() => setView(view === "source" ? "preview" : "source")}>{t(view === "source" ? "interactiveUi.preview" : "interactiveUi.source")}</button>
-      <HoverHint content={t("interactiveUi.copy")}><button type="button" aria-label={t("interactiveUi.copy")} onClick={() => void copyTextToClipboard(source)}><Copy className="h-3.5 w-3.5" /></button></HoverHint>
-      <HoverHint content={t("interactiveUi.enlarge")}><button type="button" disabled={!documentInput} aria-label={t("interactiveUi.enlarge")} onClick={() => setOpen(true)}><Maximize2 className="h-3.5 w-3.5" /></button></HoverHint>
-    </div>
-    {view === "source" && <CodeBlock code={source} language="html" highlight={codeContext.highlight} />}
-    <div hidden={view === "source"}>
-        {!open && frame}
-        {!documentInput && <div className="px-3 py-2 text-xs text-muted-foreground" role="status" aria-busy={state === "repairing"}>
-          {status}
-          {state === "failed" && <details className="mt-1"><summary>{t("interactiveUi.source")}</summary><CodeBlock code={source} language="html" highlight={codeContext.highlight} /></details>}
-          {state === "failed" && canRepair && <button type="button" className="mt-2 block text-foreground" onClick={() => void repair(error, "manual")}>{t("interactiveUi.retryRepair")}</button>}
-        </div>}
-    </div>
-    <Dialog open={open} onOpenChange={setOpen}><DialogContent className="max-w-5xl" aria-describedby={undefined}>
-      <DialogTitle>{title}</DialogTitle>{frame}
-    </DialogContent></Dialog>
+    {frame}
+    {!documentInput && <div className="px-3 py-2 text-xs text-muted-foreground" role="status" aria-busy={state === "repairing"}>
+      {status}
+      {state === "failed" && <details className="mt-1"><summary>{t("interactiveUi.source")}</summary><CodeBlock code={source} language="html" highlight={codeContext.highlight} /></details>}
+      {state === "failed" && canRepair && <button type="button" className="mt-2 block text-foreground" onClick={() => void repair(error, "manual")}>{t("interactiveUi.retryRepair")}</button>}
+    </div>}
   </div>;
 }

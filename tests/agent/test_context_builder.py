@@ -12,15 +12,17 @@ def _builder(tmp_path: Path, **kw) -> ContextBuilder:
 
 def test_interactive_skill_in_system_prompt_and_next_turn_switch(tmp_path):
     builder = _builder(tmp_path)
+    skill_body = builder.skills.load_skills_for_context(["interactive-ui"], channel="websocket")
+    assert skill_body
     enabled = builder.build_system_prompt(channel="websocket")
-    assert "A `ui-html` fenced block is an optional visual supplement" in enabled
+    assert skill_body in enabled
     assert "nanobot" in enabled
     for channel in (None, "telegram", "cli"):
-        assert "A `ui-html` fenced block is an optional visual supplement" not in builder.build_system_prompt(channel=channel)
+        assert skill_body not in builder.build_system_prompt(channel=channel)
     builder.skills.disabled_skills = {"interactive-ui"}
-    assert "A `ui-html` fenced block is an optional visual supplement" not in builder.build_system_prompt(channel="websocket")
+    assert skill_body not in builder.build_system_prompt(channel="websocket")
     builder.skills.disabled_skills = set()
-    assert "A `ui-html` fenced block is an optional visual supplement" in builder.build_system_prompt(channel="websocket")
+    assert skill_body in builder.build_system_prompt(channel="websocket")
 
 
 class TestMergeMessageContent:

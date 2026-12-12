@@ -212,11 +212,12 @@ describe("interactive HTML cards", () => {
   it("collapses runtime failure and remounts a repaired candidate without losing the budget", async () => {
     function Harness() {
       const [source, setSource] = useState(html);
-      actions.repairCard = vi.fn(async () => {
+      const [repairCard] = useState(() => vi.fn(async () => {
         const next = "<!-- title: Demo --><p>Fixed data</p>";
         setSource(next);
         return { ...failure(2), html: next, content: markdown(next), failure_reason: null };
-      });
+      }));
+      actions.repairCard = repairCard;
       return <Card source={source} />;
     }
     const { container } = render(<Harness />);

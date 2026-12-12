@@ -86,21 +86,20 @@ describe("interactive HTML cards", () => {
     expect(container.textContent).not.toContain("<p>");
   });
 
-  it("mounts a strict sandbox and supports source, raw copy and enlargement", async () => {
-    const copy = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(true);
+  it("mounts inline content in a strict sandbox with an accessible title and natural height", async () => {
     const { container } = render(<Card />);
     const frame = await frameIn(container);
     expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
     expect(frame.getAttribute("srcdoc")).toContain("connect-src 'none'");
-    emit(frame, { type: "ui:ready", height: 144 });
+    expect(frame).toHaveAccessibleName("Demo");
+    emit(frame, { type: "ui:ready", height: 32 });
     await waitFor(() => expect(container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready"));
-    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    expect(frame).toHaveStyle({ height: "32px" });
+    expect(container.textContent).toBe("");
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    emit(frame, { type: "ui:resize", height: window.innerHeight * 2 });
+    expect(frame).toHaveStyle({ height: `${window.innerHeight * 2}px` });
     expect(container.querySelector("iframe")).toBe(frame);
-    fireEvent.click(screen.getByRole("button", { name: "Copy HTML" }));
-    expect(copy).toHaveBeenCalledWith(html);
-    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
-    fireEvent.click(screen.getByRole("button", { name: "Expand card" }));
-    expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 
   it("validates sender, instance and private submit proof and enforces cooldown", async () => {

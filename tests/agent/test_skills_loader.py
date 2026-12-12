@@ -36,8 +36,11 @@ def _write_skill(
 def test_interactive_skill_channels_and_switch(tmp_path):
     loader = SkillsLoader(tmp_path, builtin_skills_dir=BUILTIN_SKILLS_DIR)
     assert "interactive-ui" in loader.get_always_skills(channel="websocket")
-    assert "A `ui-html` fenced block is an optional visual supplement" in loader.load_skills_for_context(["interactive-ui"], channel="websocket")
-    assert loader.load_skill("interactive-ui") is not None
+    skill = loader.load_skill("interactive-ui")
+    assert skill is not None
+    skill_body = loader._strip_frontmatter(skill)
+    assert skill_body.strip()
+    assert skill_body in loader.load_skills_for_context(["interactive-ui"], channel="websocket")
     assert any(entry["name"] == "interactive-ui" for entry in loader.list_catalog_skills())
     for channel in (None, "telegram", "cli"):
         assert "interactive-ui" not in loader.get_always_skills(channel=channel)

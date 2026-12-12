@@ -283,19 +283,27 @@ async def test_trigger_delivers_to_its_saved_session(tmp_path: Path) -> None:
         name="Old trigger", channel="websocket", chat_id="chat-1",
         session_key="unified:default",
     )
-    store.enqueue(trigger.id, "Process this delivery")
-    submit_turn = AsyncMock()
+    delivery = store.enqueue(trigger.id, "Process this delivery")
+    submitted = asyncio.Event()
+    submit_turn = AsyncMock(
+        return_value=None, side_effect=lambda _message: submitted.set(),
+    )
 
     task = asyncio.create_task(run_local_trigger_queue(
         store=store, submit_turn=submit_turn, is_channel_enabled=_channel_is_enabled,
     ))
     try:
-        async with asyncio.timeout(3):
-            while not (current := store.get(trigger.id)) or current.last_status != "ok":
-                await asyncio.sleep(0.01)
+        await asyncio.wait_for(submitted.wait(), timeout=10)
+        submit_turn.assert_awaited_once()
         message = submit_turn.await_args.args[0]
         assert message.session_key == "unified:default"
         assert (message.channel, message.chat_id) == ("websocket", "chat-1")
+        current = store.get(trigger.id)
+        assert current is not None
+        assert current.last_status == "ok"
+        record = _read_run_record(store, delivery.id)
+        assert record["status"] == "ok"
+        assert record["response"] == ""
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

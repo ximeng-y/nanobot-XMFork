@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-import { MessageBlockMenuActions, MessageBubble } from "@/components/MessageBubble";
+import { MessageBlockMenuActions, MessageBubble, MessageCopyButton } from "@/components/MessageBubble";
 import { preloadMarkdownText } from "@/components/MarkdownText";
 import { ThreadMessages } from "@/components/thread/ThreadMessages";
 import { ToastProvider } from "@/components/ui/toast";
@@ -113,6 +113,46 @@ function menuActions(root: ParentNode = document): HTMLElement {
 
 describe("MessageBubble", () => {
   beforeAll(preloadMarkdownText);
+
+  it("copies answer badge text without rewriting code, links, or card placeholders", async () => {
+    const example = "**example**<!--nb-badge:danger-->";
+    const protectedSource = [
+      "`" + example + "`",
+      "```md\n" + example + "\n```",
+      "[" + example + "](https://example.test)",
+      "<!--unrelated-->",
+    ].join("\n\n");
+    const card = '```ui-html\n<div data-nb-title="**card**<!--nb-badge:danger-->">Card</div>\n```';
+    const content = "**Latest**<!--nb-badge:success--> **警告**<!--nb-badge:danger-->\n\n" + protectedSource + "\n\n" + card;
+    const message: UIMessage = { id: "badge-copy", role: "assistant", content, createdAt: 1_800_000_000_000 };
+    const writeText = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(true);
+    try {
+      render(<MessageCopyButton message={message} />);
+      fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(
+        "**Latest** **警告**\n\n" + protectedSource + "\n\n[Card: **card**<!--nb-badge:danger-->]",
+      ));
+      expect(message.content).toBe(content);
+      expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
+    } finally {
+      writeText.mockRestore();
+    }
+  });
+
+  it.each([
+    { role: "user" as const },
+    { role: "assistant" as const, renderAs: "text" as const },
+  ])("copies literal badge syntax unchanged for $role / $renderAs", async (mode) => {
+    const content = "**Latest**<!--nb-badge:success-->";
+    const writeText = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(true);
+    try {
+      render(<MessageCopyButton message={{ id: "literal-badge-copy", content, createdAt: 1_800_000_000_000, ...mode }} />);
+      fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(content));
+    } finally {
+      writeText.mockRestore();
+    }
+  });
 
   it.each(["live", "paged history"] as const)("renders and copies literal output unchanged through %s, alongside ordinary Markdown", async (source) => {
     const raw = [

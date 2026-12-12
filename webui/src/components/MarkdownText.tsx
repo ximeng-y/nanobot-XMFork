@@ -8,7 +8,6 @@ import {
 } from "react";
 
 import { cn } from "@/lib/utils";
-import { projectAnswerBadgeText } from "@/lib/answer-badge-markdown";
 
 interface MarkdownTextProps {
   children: string;
@@ -22,6 +21,7 @@ interface MarkdownTextProps {
 
 const loadMarkdownRenderer = () => import("@/components/MarkdownTextRenderer");
 const LazyMarkdownRenderer = lazy(loadMarkdownRenderer);
+const LazyAnswerBadgeTextFallback = lazy(() => import("@/components/AnswerBadgeTextFallback"));
 
 const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
   source,
@@ -108,7 +108,11 @@ export function MarkdownText({
         className,
       )}
     >
-      {answerBadges ? projectAnswerBadgeText(renderedSource, streaming) : renderedSource}
+      {answerBadges && renderedSource.includes("<") ? (
+        <Suspense fallback={null}>
+          <LazyAnswerBadgeTextFallback source={renderedSource} streaming={streaming} />
+        </Suspense>
+      ) : renderedSource}
     </div>
   );
 

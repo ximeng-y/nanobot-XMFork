@@ -18,6 +18,7 @@ import remend from "remend";
 import type { ListItem, Nodes, Root } from "mdast";
 
 import { parseMathAwareMarkdownBlocks } from "@/lib/markdown-streaming-blocks";
+import { hideStreamingAnswerBadgeTail, remarkAnswerBadges } from "@/lib/answer-badge-markdown";
 
 import { DisplayMath } from "@/components/DisplayMath";
 import { AttachmentTile } from "@/components/AttachmentTile";
@@ -54,6 +55,7 @@ interface MarkdownTextRendererProps {
   highlightCode?: boolean;
   streaming?: boolean;
   preserveStreamingLayout?: boolean;
+  answerBadges?: boolean;
   onOpenFilePreview?: (path: string) => void;
   /** Read-only documents must not load embedded resources or use chat routing. */
   documentPath?: string;
@@ -529,6 +531,7 @@ export default function MarkdownTextRenderer({
   highlightCode = true,
   streaming = false,
   preserveStreamingLayout = false,
+  answerBadges = false,
   onOpenFilePreview,
   documentPath,
 }: MarkdownTextRendererProps) {
@@ -545,8 +548,12 @@ export default function MarkdownTextRenderer({
       };
       walk(tree);
     };
-    return [...remarkPlugins, annotateCards];
-  }, [children]);
+    return [...(answerBadges ? [remarkAnswerBadges] : []), ...remarkPlugins, annotateCards];
+  }, [children, answerBadges]);
+  const renderedSource = useMemo(
+    () => answerBadges ? hideStreamingAnswerBadgeTail(children, streaming) : children,
+    [children, streaming, answerBadges],
+  );
   const [mathPlugin, setMathPlugin] = useState(() => loadedMathPlugin);
   const needsMath = /\$|\\[([]/.test(children);
   useEffect(() => {
@@ -859,7 +866,7 @@ export default function MarkdownTextRenderer({
       )}
     >
       {/* Repair follows generation, independently of the preserved layout mode. */}
-      {streaming ? remend(children, REMEND_OPTIONS) : children}
+      {streaming ? remend(renderedSource, REMEND_OPTIONS) : renderedSource}
     </Streamdown>
     </MarkdownCodeContext.Provider>
   );

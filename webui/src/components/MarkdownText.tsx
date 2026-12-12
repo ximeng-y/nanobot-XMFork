@@ -8,12 +8,14 @@ import {
 } from "react";
 
 import { cn } from "@/lib/utils";
+import { projectAnswerBadgeText } from "@/lib/answer-badge-markdown";
 
 interface MarkdownTextProps {
   children: string;
   className?: string;
   streaming?: boolean;
   preserveStreamingLayout?: boolean;
+  answerBadges?: boolean;
   onOpenFilePreview?: (path: string) => void;
   documentPath?: string;
 }
@@ -27,6 +29,7 @@ const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
   highlightCode,
   streaming,
   preserveStreamingLayout,
+  answerBadges,
   onOpenFilePreview,
   documentPath,
 }: {
@@ -35,6 +38,7 @@ const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
   highlightCode: boolean;
   streaming: boolean;
   preserveStreamingLayout: boolean;
+  answerBadges: boolean;
   onOpenFilePreview?: (path: string) => void;
   documentPath?: string;
 }) {
@@ -44,6 +48,7 @@ const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
       highlightCode={highlightCode}
       streaming={streaming}
       preserveStreamingLayout={preserveStreamingLayout}
+      answerBadges={answerBadges}
       onOpenFilePreview={onOpenFilePreview}
       documentPath={documentPath}
     >
@@ -82,6 +87,7 @@ export function MarkdownText({
   className,
   streaming = false,
   preserveStreamingLayout = false,
+  answerBadges = false,
   onOpenFilePreview,
   documentPath,
 }: MarkdownTextProps) {
@@ -102,7 +108,7 @@ export function MarkdownText({
         className,
       )}
     >
-      {renderedSource}
+      {answerBadges ? projectAnswerBadgeText(renderedSource, streaming) : renderedSource}
     </div>
   );
 
@@ -115,6 +121,7 @@ export function MarkdownText({
           highlightCode={highlightCode}
           streaming={streaming}
           preserveStreamingLayout={preserveStreamingLayout}
+          answerBadges={answerBadges}
           onOpenFilePreview={onOpenFilePreview}
           documentPath={documentPath}
         />

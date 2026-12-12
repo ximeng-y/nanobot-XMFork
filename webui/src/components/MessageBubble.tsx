@@ -32,6 +32,7 @@ import { HoverHint } from "@/components/ui/tooltip";
 import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { stripAnswerBadgeMarkers } from "@/lib/answer-badge-markdown";
 import { InteractiveUiActionsContext, InteractiveUiMessageContext } from "@/components/markdown-ui/context";
 import { stripInteractiveUiForCopy } from "@/components/markdown-ui/static-check";
 import type { TFunction } from "i18next";
@@ -129,7 +130,7 @@ function messageCopyContent(message: UIMessage, t: (key: string) => string) {
 export function assistantClipboardContent(message: UIMessage, t: TFunction): string {
   const content = messageCopyContent(message, t);
   return message.role === "assistant" && message.renderAs !== "text"
-    ? stripInteractiveUiForCopy(content, (title) => title
+    ? stripInteractiveUiForCopy(stripAnswerBadgeMarkers(content), (title) => title
       ? t("interactiveUi.copyPlaceholder", { title }) : t("interactiveUi.copyPlaceholderUntitled"))
     : content;
 }
@@ -596,6 +597,7 @@ export function MessageBubble({
               <InteractiveUiMessageContext.Provider value={messageMeta}><MarkdownText
                 streaming={!!message.isStreaming}
                 preserveStreamingLayout
+                answerBadges
                 onOpenFilePreview={onOpenFilePreview}
               >
                 {assistantContent}

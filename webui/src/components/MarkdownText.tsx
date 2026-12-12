@@ -96,7 +96,7 @@ export function MarkdownText({
   const highlightCode = !streaming;
 
   useEffect(() => {
-    if (streaming) void preloadMarkdownText();
+    if (streaming) void preloadMarkdownText().catch(() => undefined);
   }, [streaming]);
 
   const plainFallback = (
@@ -109,9 +109,11 @@ export function MarkdownText({
       )}
     >
       {answerBadges && renderedSource.includes("<") ? (
-        <Suspense fallback={null}>
-          <LazyAnswerBadgeTextFallback source={renderedSource} streaming={streaming} />
-        </Suspense>
+        <MarkdownRendererBoundary resetKey={renderPhase} fallback={renderedSource}>
+          <Suspense fallback={null}>
+            <LazyAnswerBadgeTextFallback source={renderedSource} streaming={streaming} />
+          </Suspense>
+        </MarkdownRendererBoundary>
       ) : renderedSource}
     </div>
   );

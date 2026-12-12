@@ -16,6 +16,28 @@ Reuse host theme variables `--nb-bg`, `--nb-surface`, `--nb-surface-alt`, `--nb-
 
 Use `data-nb-tab="panelId"` with `data-nb-panel="panelId"` for local tabs, `data-nb-copy="text"` to copy, and `data-nb-fill="text"` or `window.nanobot.fill(text)` to fill the composer without sending. Only an explicitly labeled confirmation button with `data-nb-submit="text"` sends; for dynamic text, use an empty `data-nb-submit` marker and synchronously call `window.nanobot.submit(text)` in that button's click handler. Never submit on load, a timer, a slider, or an ordinary selection. `saveState(object)` / `loadState()` on `window.nanobot` preserve optional local inputs; no external files.
 
+## Answer badges
+
+For versions, dates, statuses, or important notices that benefit from quick scanning, use `**Label text**<!--nb-badge:semantic-->` directly in the normal Markdown answer. Badges are selectable inline text, not cards, buttons, links, or HTML blocks. They can sit within a sentence, next to each other, or in a separate paragraph; do not open a `ui-html` block for them. Use nonempty single-line plain text inside `**`, without nested Markdown, links, or HTML, and place the comment immediately after the closing `**` without spaces.
+
+Choose `neutral` (gray) for a category such as “Experimental”; `info` (blue) for additional information such as a release date; `success` (green) for a positive status such as “Latest”; `warning` (orange) for something needing attention; or `danger` (red) for a clear risk or serious consequence. Orange attention and red warning are distinct: keep ordinary notices orange, and use explicit warning text for red badges. Color does not replace the words or an explanation of the consequence.
+
+```markdown
+**Latest**<!--nb-badge:success--> **2026 年 12 月 7 日发布**<!--nb-badge:info-->
+
+**重要注意事项**<!--nb-badge:warning-->
+
+编辑并重新发送会改写后续对话。
+
+**警告：不可撤销**<!--nb-badge:danger-->
+
+删除后无法恢复原文件。
+```
+
+Use badges sparingly, not as decoration for every paragraph or a substitute for the explanation. This generation guidance follows this Skill's existing channel and enablement settings; disabling the Skill stops the guidance, not recognition of badges already present in an answer. Card badges keep their existing `nb-badge` styles.
+
+## Card examples
+
 ```ui-html
 <!-- title: Two approaches -->
 <div class="nb-stack">

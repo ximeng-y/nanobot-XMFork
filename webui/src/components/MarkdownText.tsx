@@ -14,12 +14,14 @@ interface MarkdownTextProps {
   className?: string;
   streaming?: boolean;
   preserveStreamingLayout?: boolean;
+  answerBadges?: boolean;
   onOpenFilePreview?: (path: string) => void;
   documentPath?: string;
 }
 
 const loadMarkdownRenderer = () => import("@/components/MarkdownTextRenderer");
 const LazyMarkdownRenderer = lazy(loadMarkdownRenderer);
+const LazyAnswerBadgeTextFallback = lazy(() => import("@/components/AnswerBadgeTextFallback"));
 
 const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
   source,
@@ -27,6 +29,7 @@ const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
   highlightCode,
   streaming,
   preserveStreamingLayout,
+  answerBadges,
   onOpenFilePreview,
   documentPath,
 }: {
@@ -35,6 +38,7 @@ const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
   highlightCode: boolean;
   streaming: boolean;
   preserveStreamingLayout: boolean;
+  answerBadges: boolean;
   onOpenFilePreview?: (path: string) => void;
   documentPath?: string;
 }) {
@@ -44,6 +48,7 @@ const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
       highlightCode={highlightCode}
       streaming={streaming}
       preserveStreamingLayout={preserveStreamingLayout}
+      answerBadges={answerBadges}
       onOpenFilePreview={onOpenFilePreview}
       documentPath={documentPath}
     >
@@ -82,6 +87,7 @@ export function MarkdownText({
   className,
   streaming = false,
   preserveStreamingLayout = false,
+  answerBadges = false,
   onOpenFilePreview,
   documentPath,
 }: MarkdownTextProps) {
@@ -90,7 +96,7 @@ export function MarkdownText({
   const highlightCode = !streaming;
 
   useEffect(() => {
-    if (streaming) void preloadMarkdownText();
+    if (streaming) void preloadMarkdownText().catch(() => undefined);
   }, [streaming]);
 
   const plainFallback = (
@@ -102,7 +108,13 @@ export function MarkdownText({
         className,
       )}
     >
-      {renderedSource}
+      {answerBadges && renderedSource.includes("<") ? (
+        <MarkdownRendererBoundary resetKey={renderPhase} fallback={renderedSource}>
+          <Suspense fallback={null}>
+            <LazyAnswerBadgeTextFallback source={renderedSource} streaming={streaming} />
+          </Suspense>
+        </MarkdownRendererBoundary>
+      ) : renderedSource}
     </div>
   );
 
@@ -115,6 +127,7 @@ export function MarkdownText({
           highlightCode={highlightCode}
           streaming={streaming}
           preserveStreamingLayout={preserveStreamingLayout}
+          answerBadges={answerBadges}
           onOpenFilePreview={onOpenFilePreview}
           documentPath={documentPath}
         />

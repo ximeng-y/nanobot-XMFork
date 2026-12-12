@@ -82,7 +82,7 @@ function ForkArrowIcon({ className }: { className?: string }) {
   );
 }
 
-function useMessageCopy(content: string) {
+function useMessageCopy(message: UIMessage) {
   const { t } = useTranslation();
   const showToast = useToast();
   const [copied, setCopied] = useState(false);
@@ -97,7 +97,9 @@ function useMessageCopy(content: string) {
   }, []);
 
   const onCopy = useCallback(() => {
-    void copyTextToClipboard(content).then((ok) => {
+    const content = assistantClipboardContent(message, t);
+    const copy = typeof content === "string" ? copyTextToClipboard(content) : content.then(copyTextToClipboard);
+    void copy.catch(() => false).then((ok) => {
       if (!ok) {
         showToast?.({ message: t("fileActions.failed"), tone: "error", dedupeKey: "copy-failed" });
         return;
@@ -111,7 +113,7 @@ function useMessageCopy(content: string) {
         copyResetRef.current = null;
       }, 1_500);
     });
-  }, [content, showToast, t]);
+  }, [message, showToast, t]);
 
   const label = copied ? t("message.copiedReply") : t("message.copyReply");
   return { copied, label, onCopy };
@@ -126,18 +128,21 @@ function messageCopyContent(message: UIMessage, t: (key: string) => string) {
       : message.content;
 }
 
-export function assistantClipboardContent(message: UIMessage, t: TFunction): string {
+export function assistantClipboardContent(message: UIMessage, t: TFunction): string | Promise<string> {
   const content = messageCopyContent(message, t);
-  return message.role === "assistant" && message.renderAs !== "text"
-    ? stripInteractiveUiForCopy(content, (title) => title
-      ? t("interactiveUi.copyPlaceholder", { title }) : t("interactiveUi.copyPlaceholderUntitled"))
-    : content;
+  if (message.role !== "assistant" || message.renderAs === "text") return content;
+  const projectCards = (source: string) => stripInteractiveUiForCopy(source, (title) => title
+    ? t("interactiveUi.copyPlaceholder", { title }) : t("interactiveUi.copyPlaceholderUntitled"));
+  // 只在复制含标签的回答时加载解析器，保持消息工具栏和代码高亮的懒加载边界。
+  return content.includes("<!--nb-badge:")
+    ? import("@/lib/answer-badge-markdown").then(({ stripAnswerBadgeMarkers }) => projectCards(stripAnswerBadgeMarkers(content)))
+    : projectCards(content);
 }
 
 export function MessageCopyButton({ message, className }: { message: UIMessage; className?: string }) {
   const { t } = useTranslation();
-  const content = assistantClipboardContent(message, t);
-  const { copied, label, onCopy } = useMessageCopy(content);
+  const content = messageCopyContent(message, t);
+  const { copied, label, onCopy } = useMessageCopy(message);
   if (!content.trim()) return null;
   return <HoverHint content={label} side="top" align="center"><button type="button" data-message-block-copy-action
     data-assistant-copy-action={message.role === "assistant" || undefined}
@@ -176,7 +181,7 @@ export function MessageBlockMenuActions({
   sheet = false,
 }: MessageBlockMenuActionsProps) {
   const { t } = useTranslation();
-  const content = assistantClipboardContent(message, t);
+  const content = messageCopyContent(message, t);
   const hasText = content.trim().length > 0;
   const showFork = message.role === "assistant"
     && !message.isStreaming
@@ -596,6 +601,7 @@ export function MessageBubble({
               <InteractiveUiMessageContext.Provider value={messageMeta}><MarkdownText
                 streaming={!!message.isStreaming}
                 preserveStreamingLayout
+                answerBadges
                 onOpenFilePreview={onOpenFilePreview}
               >
                 {assistantContent}

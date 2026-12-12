@@ -260,6 +260,8 @@ const SUB: Readonly<Record<string, string>> = {
 
 const MAX_MATH_LENGTH = 20_000
 const MAX_GROUP_DEPTH = 64
+const BADGE_COMMENT_PREFIX = "<!--nb-badge:"
+const BADGE_COMMENT_END = "-->"
 
 /** Converts supported LaTeX math spans without changing the stored Markdown source. */
 export function renderLatexAsUnicode(markdown: string): string {
@@ -331,6 +333,225 @@ export function renderLatexAsUnicode(markdown: string): string {
   }
 
   return rendered
+}
+
+/** 先投影助手正文标签，再沿用原有 Markdown 数学展示转换。 */
+export function renderAssistantMarkdownAsUnicode(markdown: string, streaming = false): string {
+  return renderLatexAsUnicode(projectAssistantBadgeMarkers(markdown, streaming))
+}
+
+function projectAssistantBadgeMarkers(markdown: string, streaming: boolean): string {
+  if (!markdown.includes("**")) return markdown
+
+  let rendered = ""
+  let cursor = 0
+  const missingClosers = new Set<string>()
+  const inlineCodeEnds = markdown.includes("`") ? markdownInlineCodeEnds(markdown) : null
+  const linkDestinationEnds = markdown.includes("](")
+    ? markdownLinkDestinationEnds(markdown)
+    : null
+  const referenceLabels = markdown.includes("]:") ? markdownReferenceLabels(markdown) : null
+
+  while (cursor < markdown.length) {
+    const fencedEnd = fencedCodeEnd(markdown, cursor)
+    if (fencedEnd !== null) {
+      rendered += markdown.slice(cursor, fencedEnd)
+      cursor = fencedEnd
+      continue
+    }
+
+    if (markdown[cursor] === "`") {
+      const delimiterLength = repeatedCharacterCount(markdown, cursor, "`")
+      const inlineEnd = inlineCodeEnds?.get(cursor)
+      if (inlineEnd !== undefined) {
+        rendered += markdown.slice(cursor, inlineEnd)
+        cursor = inlineEnd
+        continue
+      }
+      rendered += markdown.slice(cursor, cursor + delimiterLength)
+      cursor += delimiterLength
+      continue
+    }
+
+    const indentedEnd = indentedCodeLineEnd(markdown, cursor)
+    if (indentedEnd !== null) {
+      rendered += markdown.slice(cursor, indentedEnd)
+      cursor = indentedEnd
+      continue
+    }
+
+    const definition = markdownReferenceDefinitionAt(markdown, cursor)
+    if (definition !== null) {
+      rendered += markdown.slice(cursor, definition.end)
+      cursor = definition.end
+      continue
+    }
+
+    const linkEnd = markdownLinkEndAt(
+      markdown,
+      cursor,
+      inlineCodeEnds,
+      linkDestinationEnds,
+      referenceLabels,
+    )
+    if (linkEnd !== null) {
+      rendered += markdown.slice(cursor, linkEnd)
+      cursor = linkEnd
+      continue
+    }
+
+    const destinationEnd = markdownDestinationEnd(markdown, cursor, linkDestinationEnds)
+    if (destinationEnd !== null) {
+      rendered += markdown.slice(cursor, destinationEnd)
+      cursor = destinationEnd
+      continue
+    }
+
+    const commentEnd = htmlCommentEnd(markdown, cursor)
+    if (commentEnd !== null) {
+      rendered += markdown.slice(cursor, commentEnd)
+      cursor = commentEnd
+      continue
+    }
+
+    // 数学内容仍交给原有转换，标签清理不进入公式内部。
+    const explicitOpening = explicitMathOpeningAt(markdown, cursor)
+    const math = mathSpanAt(markdown, cursor, explicitOpening, missingClosers)
+    if (math) {
+      rendered += markdown.slice(cursor, math.end)
+      cursor = math.end
+      continue
+    }
+
+    if (markdown.startsWith("**", cursor)) {
+      const boldEnd = badgeBoldEndAt(markdown, cursor, referenceLabels)
+      if (boldEnd !== null) {
+        const markerEnd = badgeMarkerEndAt(markdown, boldEnd)
+        if (markerEnd !== null) {
+          rendered += markdown.slice(cursor, boldEnd)
+          cursor = markerEnd
+          continue
+        }
+        if (streaming && isPotentialBadgeMarker(markdown.slice(boldEnd))) {
+          rendered += markdown.slice(cursor, boldEnd)
+          cursor = markdown.length
+          continue
+        }
+      }
+    }
+
+    rendered += markdown[cursor]
+    cursor += 1
+  }
+
+  return rendered
+}
+
+function badgeBoldEndAt(
+  source: string,
+  start: number,
+  referenceLabels: ReadonlySet<string> | null,
+): number | null {
+  if (
+    !source.startsWith("**", start)
+    || isEscaped(source, start)
+    || source[start - 1] === "*"
+    || source[start + 2] === "*"
+  ) return null
+
+  const lineEnd = source.indexOf("\n", start + 2)
+  const boundary = lineEnd < 0 ? source.length : lineEnd
+  for (let close = start + 2; close + 1 < boundary; close += 1) {
+    if (source[close] !== "*" || source[close + 1] !== "*") continue
+    if (isEscaped(source, close) || source[close - 1] === "*" || source[close + 2] === "*") continue
+    const label = source.slice(start + 2, close)
+    if (!isPlainBadgeLabel(label, referenceLabels)) return null
+    return close + 2
+  }
+  return null
+}
+
+function isPlainBadgeLabel(
+  source: string,
+  referenceLabels: ReadonlySet<string> | null,
+): boolean {
+  if (!source || source !== source.trim()) return false
+  if (/[\u0000-\u0008\u000b-\u001f\u007f]/u.test(source)) return false
+  return !containsInlineMarkdownStructure(source, referenceLabels)
+}
+
+// 只识别会形成内联 Markdown 或 HTML 节点的结构，其余字符仍按普通文字处理。
+function containsInlineMarkdownStructure(
+  source: string,
+  referenceLabels: ReadonlySet<string> | null,
+): boolean {
+  if (source.includes("<!--") || /<\/?[A-Za-z][^>\n]*>/u.test(source)) return true
+  if (/(?:https?:\/\/|www\.)\S+/iu.test(source)) return true
+  if (/!?\[[^\]\n]*\](?:\([^)\n]*\)|\[[^\]\n]*\])/u.test(source)) return true
+  if (containsShortcutReference(source, referenceLabels)) return true
+  const codeDelimiters = new Set<number>()
+  for (const match of source.matchAll(/`+/gu)) {
+    if (codeDelimiters.has(match[0].length)) return true
+    codeDelimiters.add(match[0].length)
+  }
+
+  if (/~~[^~\n]+~~/u.test(source)) return true
+  if (/(^|[^\\])\*\*(?!\s)[^*\n]*[^\s*]\*\*/u.test(source)) return true
+  if (/(^|[^\\])\*(?!\s)[^*\n]*[^\s*]\*/u.test(source)) return true
+  if (
+    /(^|[^\p{L}\p{N}_])__(?!\s)[^_\n]*[^\s_]__(?=$|[^\p{L}\p{N}_])/u.test(source)
+  ) return true
+  return /(^|[^\p{L}\p{N}_])_(?!\s)[^_\n]*[^\s\n]_(?=$|[^\p{L}\p{N}_])/u.test(source)
+}
+
+function containsShortcutReference(
+  source: string,
+  referenceLabels: ReadonlySet<string> | null,
+): boolean {
+  if (!referenceLabels?.size) return false
+  let cursor = 0
+  while (cursor < source.length) {
+    if (source[cursor] !== "[" || isEscaped(source, cursor)) {
+      cursor += 1
+      continue
+    }
+    const end = markdownBracketEnd(source, cursor, null)
+    if (end === null) {
+      cursor += 1
+      continue
+    }
+    if (referenceLabels.has(normalizeReferenceLabel(source.slice(cursor + 1, end)))) return true
+    cursor = end + 1
+  }
+  return false
+}
+
+function badgeMarkerEndAt(source: string, start: number): number | null {
+  if (!source.startsWith(BADGE_COMMENT_PREFIX, start)) return null
+  let cursor = start + BADGE_COMMENT_PREFIX.length
+  if (!/[a-z]/u.test(source[cursor] ?? "")) return null
+
+  while (cursor < source.length) {
+    if (source.startsWith(BADGE_COMMENT_END, cursor)) return cursor + BADGE_COMMENT_END.length
+    if (!/[a-z0-9-]/u.test(source[cursor] ?? "")) return null
+    cursor += 1
+  }
+  return null
+}
+
+function isPotentialBadgeMarker(source: string): boolean {
+  if (!source || /[\r\n]/u.test(source)) return false
+  if (BADGE_COMMENT_PREFIX.startsWith(source)) return true
+  if (!source.startsWith(BADGE_COMMENT_PREFIX)) return false
+
+  let cursor = BADGE_COMMENT_PREFIX.length
+  if (!/[a-z]/u.test(source[cursor] ?? "")) return false
+  while (cursor < source.length) {
+    if (source.startsWith(BADGE_COMMENT_END, cursor)) return false
+    if (!/[a-z0-9-]/u.test(source[cursor] ?? "")) return false
+    cursor += 1
+  }
+  return true
 }
 
 interface MathSpan {
@@ -492,6 +713,28 @@ function fencedCodeEnd(source: string, start: number): number | null {
   return source.length
 }
 
+function indentedCodeLineEnd(source: string, start: number): number | null {
+  if (start > 0 && source[start - 1] !== "\n") return null
+  const lineEnd = source.indexOf("\n", start)
+  const boundary = lineEnd < 0 ? source.length : lineEnd
+  let contentStart = start
+
+  while (contentStart < boundary) {
+    const quote = source.slice(contentStart, boundary).match(/^[ \t]{0,3}>[ \t]?/u)?.[0]
+    if (!quote) break
+    contentStart += quote.length
+  }
+
+  const list = source.slice(contentStart, boundary)
+    .match(/^[ \t]{0,3}(?:[-+*]|[0-9]{1,9}[.)])([ \t]+)/u)
+  if (list) return (list[1]?.length ?? 0) >= 5 ? boundary : null
+
+  if (!source.startsWith("\t", contentStart) && !source.startsWith("    ", contentStart)) {
+    return null
+  }
+  return boundary
+}
+
 interface FenceContext {
   quoteDepth: number
   maxIndent: number
@@ -540,6 +783,136 @@ function markdownInlineCodeEnds(source: string): ReadonlyMap<number, number> {
     cursor += count
   }
   return ends
+}
+
+interface MarkdownReferenceDefinition {
+  end: number
+  label: string
+}
+
+function markdownReferenceLabels(source: string): ReadonlySet<string> {
+  const labels = new Set<string>()
+  let cursor = 0
+  while (cursor < source.length) {
+    const lineEnd = source.indexOf("\n", cursor)
+    const boundary = lineEnd < 0 ? source.length : lineEnd
+    const fencedEnd = fencedCodeEndOnLine(source, cursor, boundary)
+    if (fencedEnd !== null) {
+      cursor = fencedEnd
+      continue
+    }
+
+    const indentedEnd = indentedCodeLineEnd(source, cursor)
+    if (indentedEnd !== null) {
+      cursor = indentedEnd < source.length ? indentedEnd + 1 : source.length
+      continue
+    }
+
+    const definition = markdownReferenceDefinitionAt(source, cursor)
+    if (definition !== null) labels.add(normalizeReferenceLabel(definition.label))
+    cursor = lineEnd < 0 ? source.length : lineEnd + 1
+  }
+  return labels
+}
+
+function fencedCodeEndOnLine(source: string, start: number, boundary: number): number | null {
+  for (let cursor = start; cursor < boundary; cursor += 1) {
+    const marker = source[cursor]
+    if (marker !== "`" && marker !== "~") continue
+    const fencedEnd = fencedCodeEnd(source, cursor)
+    if (fencedEnd !== null) return fencedEnd
+    cursor += repeatedCharacterCount(source, cursor, marker) - 1
+  }
+  return null
+}
+
+function markdownReferenceDefinitionAt(
+  source: string,
+  start: number,
+): MarkdownReferenceDefinition | null {
+  if (start > 0 && source[start - 1] !== "\n") return null
+  const lineEnd = source.indexOf("\n", start)
+  const boundary = lineEnd < 0 ? source.length : lineEnd
+  const indent = source.slice(start, boundary).match(/^ {0,3}/u)?.[0].length ?? 0
+  const labelStart = start + indent
+  if (source[labelStart] !== "[") return null
+
+  const labelEnd = markdownBracketEnd(source, labelStart, null)
+  if (
+    labelEnd === null
+    || labelEnd === labelStart + 1
+    || source[labelEnd + 1] !== ":"
+    || !source.slice(labelEnd + 2, boundary).trim()
+  ) return null
+
+  return { end: boundary, label: source.slice(labelStart + 1, labelEnd) }
+}
+
+function normalizeReferenceLabel(source: string): string {
+  return source.trim().replace(/\s+/gu, " ").toLowerCase()
+}
+
+function markdownLinkEndAt(
+  source: string,
+  start: number,
+  inlineCodeEnds: ReadonlyMap<number, number> | null,
+  linkDestinationEnds: ReadonlyMap<number, number> | null,
+  referenceLabels: ReadonlySet<string> | null,
+): number | null {
+  let labelStart: number | null = null
+  if (source[start] === "[" && !isEscaped(source, start)) {
+    labelStart = start
+  } else if (
+    source[start] === "!"
+    && source[start + 1] === "["
+    && !isEscaped(source, start)
+    && !isEscaped(source, start + 1)
+  ) {
+    labelStart = start + 1
+  }
+  if (labelStart === null) return null
+
+  const labelEnd = markdownBracketEnd(source, labelStart, inlineCodeEnds)
+  if (labelEnd === null) return null
+  const destinationStart = labelEnd + 1
+  if (source[destinationStart] === "(") {
+    return linkDestinationEnds?.get(destinationStart) ?? null
+  }
+  if (source[destinationStart] === "[") {
+    const referenceEnd = markdownBracketEnd(source, destinationStart, inlineCodeEnds)
+    return referenceEnd === null ? null : referenceEnd + 1
+  }
+  if (referenceLabels?.has(normalizeReferenceLabel(source.slice(labelStart + 1, labelEnd)))) {
+    return labelEnd + 1
+  }
+  return null
+}
+
+function markdownBracketEnd(
+  source: string,
+  start: number,
+  inlineCodeEnds: ReadonlyMap<number, number> | null,
+): number | null {
+  let depth = 0
+  let cursor = start + 1
+  while (cursor < source.length) {
+    const inlineEnd = inlineCodeEnds?.get(cursor)
+    if (inlineEnd !== undefined) {
+      cursor = inlineEnd
+      continue
+    }
+    if (source[cursor] === "\\") {
+      cursor += Math.min(2, source.length - cursor)
+      continue
+    }
+    if (source[cursor] === "[") depth += 1
+    else if (source[cursor] === "]") {
+      if (depth === 0) return cursor
+      depth -= 1
+    }
+    cursor += 1
+  }
+  return null
 }
 
 function markdownLinkDestinationEnds(source: string): ReadonlyMap<number, number> {
@@ -593,6 +966,12 @@ function markdownDestinationEnd(
     return end
   }
   return null
+}
+
+function htmlCommentEnd(source: string, start: number): number | null {
+  if (!source.startsWith("<!--", start)) return null
+  const close = source.indexOf(BADGE_COMMENT_END, start + 4)
+  return close < 0 ? null : close + BADGE_COMMENT_END.length
 }
 
 function repeatedCharacterCount(source: string, start: number, value: string): number {

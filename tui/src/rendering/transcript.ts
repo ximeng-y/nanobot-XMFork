@@ -23,7 +23,7 @@ import type {
   MediaAttachment,
   ToolProgressEvent,
 } from "../client"
-import { renderLatexAsUnicode } from "./latex"
+import { renderAssistantMarkdownAsUnicode } from "./latex"
 import { TranscriptDiagrams } from "./mermaid/controller"
 import type { DiagramInput } from "./mermaid/types"
 import { hideScrollbars } from "./scrollbox"
@@ -372,7 +372,7 @@ export class Transcript {
     }
     if (!this.live.content && !this.pendingStream) {
       this.live.content = delta
-      this.live.markdown.content = renderLatexAsUnicode(delta)
+      this.live.markdown.content = renderAssistantMarkdownAsUnicode(delta, true)
       return
     }
     this.pendingStream += delta
@@ -386,7 +386,7 @@ export class Transcript {
       const content = fallback || this.live.content
       // Finalize the retained Markdown node in place. This preserves scroll
       // anchors and avoids the one-frame jump caused by replacing the row.
-      this.live.markdown.content = renderLatexAsUnicode(content)
+      this.live.markdown.content = renderAssistantMarkdownAsUnicode(content)
       this.live.markdown.streaming = false
       const state = this.diagramStates.get(this.live.markdown)
       if (state) state.settled = true
@@ -402,7 +402,7 @@ export class Transcript {
     this.clearStreamTimer()
     this.pendingStream = ""
     this.live.content = content
-    this.live.markdown.content = renderLatexAsUnicode(content)
+    this.live.markdown.content = renderAssistantMarkdownAsUnicode(content, true)
   }
 
   progress(content: string, events: ToolProgressEvent[] = []): string {
@@ -465,7 +465,7 @@ export class Transcript {
     if (!this.live || !this.pendingStream) return
     this.live.content += this.pendingStream
     this.pendingStream = ""
-    this.live.markdown.content = renderLatexAsUnicode(this.live.content)
+    this.live.markdown.content = renderAssistantMarkdownAsUnicode(this.live.content, true)
   }
 
   private clearStreamTimer(): void {
@@ -723,7 +723,7 @@ export class Transcript {
     const state = { settled: !streaming }
     const markdown = new MarkdownRenderable(this.renderer, {
       id: this.id(id),
-      content: renderLatexAsUnicode(content),
+      content: renderAssistantMarkdownAsUnicode(content, streaming),
       width: "auto",
       minWidth: 0,
       flexGrow: 1,

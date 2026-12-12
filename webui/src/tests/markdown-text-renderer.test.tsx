@@ -14,6 +14,44 @@ beforeAll(async () => {
 });
 
 describe("MarkdownTextRenderer", () => {
+  it("renders all five answer badge semantics while preserving ordinary bold", () => {
+    const semantics = ["neutral", "info", "success", "warning", "danger"];
+    const source = semantics.map((semantic) => `**${semantic}**<!--nb-badge:${semantic}-->`).join(" ")
+      + " **ordinary** **future**<!--nb-badge:future-->";
+    const { container, unmount } = render(<MarkdownTextRenderer answerBadges>{source}</MarkdownTextRenderer>);
+
+    for (const semantic of semantics) {
+      const badge = container.querySelector(`span.nb-answer-badge-${semantic}`);
+      expect(badge).toHaveTextContent(semantic);
+      expect(badge).toHaveClass("nb-answer-badge");
+    }
+    expect(container.querySelectorAll(".nb-answer-badge")).toHaveLength(5);
+    expect(screen.getByText("ordinary").tagName).toBe("STRONG");
+    expect(screen.getByText("future").tagName).toBe("STRONG");
+
+    unmount();
+    const defaultView = render(<MarkdownTextRenderer>{source}</MarkdownTextRenderer>);
+    expect(defaultView.container.querySelector(".nb-answer-badge")).toBeNull();
+    expect(screen.getByText("danger").tagName).toBe("STRONG");
+  });
+
+  it("turns a streaming marker into a badge when it completes and preserves history rendering", () => {
+    const text = "**警告：不可撤销**";
+    const marker = "<!--nb-badge:danger-->";
+    const { container, rerender } = render(<MarkdownTextRenderer answerBadges streaming>{text}</MarkdownTextRenderer>);
+
+    for (let end = 1; end < marker.length; end++) {
+      rerender(<MarkdownTextRenderer answerBadges streaming>{text + marker.slice(0, end)}</MarkdownTextRenderer>);
+      expect(container).toHaveTextContent("警告：不可撤销");
+      expect(container.textContent).not.toContain("<");
+      expect(container.querySelector(".nb-answer-badge")).toBeNull();
+    }
+    rerender(<MarkdownTextRenderer answerBadges streaming>{text + marker}</MarkdownTextRenderer>);
+    expect(container.querySelector(".nb-answer-badge-danger")).toHaveTextContent("警告：不可撤销");
+    rerender(<MarkdownTextRenderer answerBadges>{text + marker}</MarkdownTextRenderer>);
+    expect(container.querySelector(".nb-answer-badge-danger")).toHaveTextContent("警告：不可撤销");
+  });
+
   it("renders clickable markdown links in blue", () => {
     render(<MarkdownTextRenderer>[local server](http://127.0.0.1:7891/)</MarkdownTextRenderer>);
 

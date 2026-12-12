@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 
-import { renderLatexAsUnicode } from "./latex"
+import { renderAssistantMarkdownAsUnicode, renderLatexAsUnicode } from "./latex"
 
 describe("terminal LaTeX rendering", () => {
   test("renders the cache-rate example as readable Unicode text", () => {
@@ -153,6 +153,59 @@ describe("terminal LaTeX rendering", () => {
       "bare https://example.test/$z$ remains intact",
       "<span title=\"$raw$\">HTML</span>",
       "if a < x > b",
+    ].join("\n"))
+  })
+})
+
+describe("assistant Markdown badge projection", () => {
+  test("hides all five badge markers while keeping their bold labels", () => {
+    const source = [
+      "**Experimental**<!--nb-badge:neutral--> **Release date**<!--nb-badge:info-->",
+      "**Latest**<!--nb-badge:success--> **Needs attention**<!--nb-badge:warning--> **Do not delete**<!--nb-badge:danger-->",
+    ].join("\n")
+
+    expect(renderAssistantMarkdownAsUnicode(source)).toBe([
+      "**Experimental** **Release date**",
+      "**Latest** **Needs attention** **Do not delete**",
+    ].join("\n"))
+  })
+
+  test("keeps streaming output stable while a badge marker arrives and leaves code examples intact", () => {
+    const marker = "<!--nb-badge:danger-->"
+    const prefix = [
+      "```markdown",
+      `**Example**${marker}`,
+      "```",
+      "",
+      "Inline code: `**Example**<!--nb-badge:info-->`",
+      "",
+      "The operation is **permanent**",
+    ].join("\n")
+    const expected = prefix
+
+    for (let end = 0; end <= marker.length; end += 1) {
+      expect(renderAssistantMarkdownAsUnicode(prefix + marker.slice(0, end), true))
+        .toBe(expected)
+    }
+  })
+
+  test("preserves ordinary Markdown while projecting badges and converting math", () => {
+    const source = [
+      "# Release **status**<!--nb-badge:warning-->",
+      "",
+      "- Formula \\(x^2\\) and [link](https://example.test/$x$)",
+      "- `**Example**<!--nb-badge:danger-->`",
+      "",
+      "**Keep bold** and plain text remain unchanged.",
+    ].join("\n")
+
+    expect(renderAssistantMarkdownAsUnicode(source)).toBe([
+      "# Release **status**",
+      "",
+      "- Formula x² and [link](https://example.test/$x$)",
+      "- `**Example**<!--nb-badge:danger-->`",
+      "",
+      "**Keep bold** and plain text remain unchanged.",
     ].join("\n"))
   })
 })

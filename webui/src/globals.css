@@ -117,6 +117,16 @@
     --ring: 0 0% 3.9%;
     --inline-token-highlight: #ad450b;
     --inline-reference-highlight: rgb(244 169 73);
+    --answer-badge-neutral-bg: #f0f0f3;
+    --answer-badge-neutral-fg: #52525b;
+    --answer-badge-info-bg: #e0f2fe;
+    --answer-badge-info-fg: #075985;
+    --answer-badge-success-bg: #dcfce7;
+    --answer-badge-success-fg: #166534;
+    --answer-badge-warning-bg: #ffedd5;
+    --answer-badge-warning-fg: #9a3412;
+    --answer-badge-danger-bg: #fee2e2;
+    --answer-badge-danger-fg: #991b1b;
     --code-comment: #62626b;
     --code-string: #166534;
     --code-keyword: #7e22ce;
@@ -200,6 +210,16 @@
     --ring: 0 0% 83.1%;
     --inline-token-highlight: #ef8e30;
     --inline-reference-highlight: rgb(244 169 73);
+    --answer-badge-neutral-bg: #38383f;
+    --answer-badge-neutral-fg: #e4e4e7;
+    --answer-badge-info-bg: #163d53;
+    --answer-badge-info-fg: #bae6fd;
+    --answer-badge-success-bg: #1c4030;
+    --answer-badge-success-fg: #bbf7d0;
+    --answer-badge-warning-bg: #51321f;
+    --answer-badge-warning-fg: #fed7aa;
+    --answer-badge-danger-bg: #54282b;
+    --answer-badge-danger-fg: #fecaca;
     --code-comment: #c8c8d0;
     --code-string: #b5d99c;
     --code-keyword: #e3a5f7;
@@ -498,6 +518,38 @@
   .markdown-content li { margin-block: 0.25em; }
   .markdown-content :is(li > ul, li > ol) { margin-block: 0; }
   .markdown-content strong { font-weight: 600; }
+  .markdown-content .nb-answer-badge {
+    padding: 0.12em 0.55em;
+    border-radius: 0.75em;
+    font-size: 0.85em;
+    font-weight: 600;
+    line-height: inherit;
+    vertical-align: baseline;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+  }
+  .markdown-content .nb-answer-badge-neutral {
+    background: var(--answer-badge-neutral-bg);
+    color: var(--answer-badge-neutral-fg);
+  }
+  .markdown-content .nb-answer-badge-info {
+    background: var(--answer-badge-info-bg);
+    color: var(--answer-badge-info-fg);
+  }
+  .markdown-content .nb-answer-badge-success {
+    background: var(--answer-badge-success-bg);
+    color: var(--answer-badge-success-fg);
+  }
+  .markdown-content .nb-answer-badge-warning {
+    background: var(--answer-badge-warning-bg);
+    color: var(--answer-badge-warning-fg);
+  }
+  .markdown-content .nb-answer-badge-danger {
+    background: var(--answer-badge-danger-bg);
+    color: var(--answer-badge-danger-fg);
+  }
   .markdown-content :is(th, td) {
     font-size: inherit;
     line-height: inherit;

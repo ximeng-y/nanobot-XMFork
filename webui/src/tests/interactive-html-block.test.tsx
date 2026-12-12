@@ -210,12 +210,14 @@ describe("interactive HTML cards", () => {
   });
 
   it("collapses runtime failure and remounts a repaired candidate without losing the budget", async () => {
+    const next = "<!-- title: Demo --><p>Fixed data</p>";
+    let resolveRepair!: (result: InteractiveUiRepairResponse) => void;
+    const repairResult = new Promise<InteractiveUiRepairResponse>((resolve) => { resolveRepair = resolve; });
     function Harness() {
       const [source, setSource] = useState(html);
       const [repairCard] = useState(() => vi.fn(async () => {
-        const next = "<!-- title: Demo --><p>Fixed data</p>";
         setSource(next);
-        return { ...failure(2), html: next, content: markdown(next), failure_reason: null };
+        return repairResult;
       }));
       actions.repairCard = repairCard;
       return <Card source={source} />;
@@ -224,9 +226,21 @@ describe("interactive HTML cards", () => {
     const frame = await frameIn(container);
     emit(frame, { type: "ui:error", kind: "error", message: "runtime broken" });
     await waitFor(() => expect(container.querySelector("iframe")?.srcdoc).toContain("Fixed data"));
+    expect(actions.repairCard).toHaveBeenCalledTimes(1);
+    expect(actions.repairCard).toHaveBeenLastCalledWith(expect.objectContaining({ attempt: 1 }));
+    const pendingInstance = details(container.querySelector("iframe")!).instanceId;
+    // 父消息更新先于修复请求结算；等预算入账及最终挂载完成后，再模拟下一次运行错误。
+    await act(async () => {
+      resolveRepair({ ...failure(2), html: next, content: markdown(next), failure_reason: null });
+      await repairResult;
+    });
+    await waitFor(() => expect(details(container.querySelector("iframe")!).instanceId).not.toBe(pendingInstance));
     const repaired = container.querySelector("iframe")!;
     emit(repaired, { type: "ui:error", kind: "error", message: "still broken" });
-    await waitFor(() => expect(actions.repairCard).toHaveBeenLastCalledWith(expect.objectContaining({ attempt: 3 })));
+    await waitFor(() => {
+      expect(actions.repairCard).toHaveBeenCalledTimes(2);
+      expect(actions.repairCard).toHaveBeenLastCalledWith(expect.objectContaining({ attempt: 3 }));
+    });
   });
 
   it("keeps archived and document cards readonly and suppresses repair buttons", async () => {

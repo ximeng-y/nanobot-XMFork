@@ -2,6 +2,7 @@ import { useState } from "react";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import InteractiveHtmlBlock from "@/components/markdown-ui/InteractiveHtmlBlock";
+import { buildInteractiveHtmlDocument } from "@/components/markdown-ui/host-template";
 import { InteractiveUiActionsContext, InteractiveUiMessageContext } from "@/components/markdown-ui/context";
 import { MarkdownCodeContext } from "@/components/markdown-diagrams/context";
 import { MarkdownCodeBlock } from "@/components/markdown-diagrams/MarkdownCodeBlock";
@@ -86,21 +87,20 @@ describe("interactive HTML cards", () => {
     expect(container.textContent).not.toContain("<p>");
   });
 
-  it("mounts a strict sandbox and supports source, raw copy and enlargement", async () => {
-    const copy = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(true);
+  it("mounts inline content in a strict sandbox with an accessible title and natural height", async () => {
     const { container } = render(<Card />);
     const frame = await frameIn(container);
     expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
     expect(frame.getAttribute("srcdoc")).toContain("connect-src 'none'");
-    emit(frame, { type: "ui:ready", height: 144 });
+    expect(frame).toHaveAccessibleName("Demo");
+    emit(frame, { type: "ui:ready", height: 32 });
     await waitFor(() => expect(container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready"));
-    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    expect(frame).toHaveStyle({ height: "32px" });
+    expect(container.textContent).toBe("");
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    emit(frame, { type: "ui:resize", height: window.innerHeight * 2 });
+    expect(frame).toHaveStyle({ height: `${window.innerHeight * 2}px` });
     expect(container.querySelector("iframe")).toBe(frame);
-    fireEvent.click(screen.getByRole("button", { name: "Copy HTML" }));
-    expect(copy).toHaveBeenCalledWith(html);
-    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
-    fireEvent.click(screen.getByRole("button", { name: "Expand card" }));
-    expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 
   it("validates sender, instance and private submit proof and enforces cooldown", async () => {
@@ -128,6 +128,39 @@ describe("interactive HTML cards", () => {
     await waitFor(() => expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: "host:theme", dark: true }), "*"));
     expect(frame.srcdoc).toBe(doc);
     document.documentElement.classList.remove("dark");
+  });
+
+  it.each([false, true])("synchronizes the trusted document and nested iframe theme (initial dark: %s)", (dark) => {
+    const source = buildInteractiveHtmlDocument({
+      html, instanceId: "theme-card", submitProof: "test-proof", palette: {}, dark, initialState: null,
+    });
+    const doc = new DOMParser().parseFromString(source, "text/html");
+    const script = doc.querySelector("script")!;
+    vi.spyOn(doc, "currentScript", "get").mockReturnValue(script);
+    const host = { postMessage: vi.fn() };
+    const events = { addEventListener: vi.fn() };
+    new Function("document", "window", "parent", script.textContent!)(doc, events, host);
+    const frame = doc.querySelector("iframe")!;
+    const child = { postMessage: vi.fn() };
+    Object.defineProperty(frame, "contentWindow", { value: child });
+    const receive = events.addEventListener.mock.calls.find(([type]) => type === "message")![1];
+    const cardDocument = frame.srcdoc;
+    const expectScheme = (value: boolean) => {
+      expect(doc.documentElement.style.colorScheme).toBe(value ? "dark" : "light");
+      expect(frame.style.colorScheme).toBe(value ? "dark" : "light");
+      expect(frame.srcdoc).toBe(cardDocument);
+    };
+    expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+    expectScheme(dark);
+    const update = { channel: "nanobot-ui-html", instanceId: "theme-card", type: "host:theme", palette: {}, dark: !dark };
+    receive({ source: child, data: update });
+    receive({ source: host, data: { ...update, instanceId: "other" } });
+    expectScheme(dark);
+    receive({ source: host, data: update });
+    expectScheme(!dark);
+    expect(child.postMessage).toHaveBeenLastCalledWith(update, "*");
+    receive({ source: host, data: { ...update, dark } });
+    expectScheme(dark);
   });
 
   it("repairs empty sources and counts backend attempts, then does one manual request", async () => {
@@ -177,22 +210,37 @@ describe("interactive HTML cards", () => {
   });
 
   it("collapses runtime failure and remounts a repaired candidate without losing the budget", async () => {
+    const next = "<!-- title: Demo --><p>Fixed data</p>";
+    let resolveRepair!: (result: InteractiveUiRepairResponse) => void;
+    const repairResult = new Promise<InteractiveUiRepairResponse>((resolve) => { resolveRepair = resolve; });
     function Harness() {
       const [source, setSource] = useState(html);
-      actions.repairCard = vi.fn(async () => {
-        const next = "<!-- title: Demo --><p>Fixed data</p>";
+      const [repairCard] = useState(() => vi.fn(async () => {
         setSource(next);
-        return { ...failure(2), html: next, content: markdown(next), failure_reason: null };
-      });
+        return repairResult;
+      }));
+      actions.repairCard = repairCard;
       return <Card source={source} />;
     }
     const { container } = render(<Harness />);
     const frame = await frameIn(container);
     emit(frame, { type: "ui:error", kind: "error", message: "runtime broken" });
     await waitFor(() => expect(container.querySelector("iframe")?.srcdoc).toContain("Fixed data"));
+    expect(actions.repairCard).toHaveBeenCalledTimes(1);
+    expect(actions.repairCard).toHaveBeenLastCalledWith(expect.objectContaining({ attempt: 1 }));
+    const pendingInstance = details(container.querySelector("iframe")!).instanceId;
+    // 父消息更新先于修复请求结算；等预算入账及最终挂载完成后，再模拟下一次运行错误。
+    await act(async () => {
+      resolveRepair({ ...failure(2), html: next, content: markdown(next), failure_reason: null });
+      await repairResult;
+    });
+    await waitFor(() => expect(details(container.querySelector("iframe")!).instanceId).not.toBe(pendingInstance));
     const repaired = container.querySelector("iframe")!;
     emit(repaired, { type: "ui:error", kind: "error", message: "still broken" });
-    await waitFor(() => expect(actions.repairCard).toHaveBeenLastCalledWith(expect.objectContaining({ attempt: 3 })));
+    await waitFor(() => {
+      expect(actions.repairCard).toHaveBeenCalledTimes(2);
+      expect(actions.repairCard).toHaveBeenLastCalledWith(expect.objectContaining({ attempt: 3 }));
+    });
   });
 
   it("keeps archived and document cards readonly and suppresses repair buttons", async () => {

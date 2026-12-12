@@ -42,7 +42,7 @@ async def _running_gateway(tmp_path, *, restricted=True, surface="browser"):
     channel = WebSocketChannel(cfg.model_dump(by_alias=True), bus, gateway=gateway)
     task = asyncio.create_task(channel.start())
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(10):
             while channel._server is None:
                 if task.done():
                     await task

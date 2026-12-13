@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CodeBlock } from "@/components/CodeBlock";
+import { parseWebLink } from "@/components/WebLink";
 import { useToast } from "@/components/ui/toast";
 import { MarkdownCodeContext, useDiagramScope } from "@/components/markdown-diagrams/context";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -9,7 +10,7 @@ import { buildInteractiveHtmlDocument, readInteractiveUiPalette } from "./host-t
 import { extractUiHtmlTitle, hashUiHtmlBlock, MAX_AUTO_REPAIR_ATTEMPTS, validateUiHtmlClient } from "./static-check";
 import type { IframeToHostMessage } from "./types";
 
-const EXHAUSTED_PREFIX = "nanobot:ui-html:repair-exhausted:";
+const EXHAUSTED_PREFIX = "nanobot:ui-html:repair-exhausted:v2:";
 const STATE_PREFIX = "nanobot:ui-html:state:";
 
 function readStorage(key: string): unknown {
@@ -162,6 +163,7 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
     const saved = readStorage(stateKey) as { value?: unknown } | null;
     const html = buildInteractiveHtmlDocument({
       html: source, instanceId: id, submitProof: proof,
+      imageLoadFailed: t("interactiveUi.imageLoadFailed"),
       ...readInteractiveUiPalette(element), initialState: saved?.value ?? null,
     });
     setState("mounting");
@@ -202,6 +204,10 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
       } else if (data.type === "ui:copy") {
         if (typeof data.text === "string" && data.text.length <= 32000) void copyTextToClipboard(data.text).then((ok) =>
           toast?.({ message: t(ok ? "message.copiedReply" : "fileActions.failed"), tone: ok ? "success" : "error" }));
+      } else if (data.type === "ui:openExternal") {
+        if (data.proof !== documentInput.proof || typeof data.url !== "string" || !navigator.userActivation.isActive) return;
+        const url = parseWebLink(data.url);
+        if (url) window.open(url.href, "_blank", "noopener,noreferrer");
       } else if (data.type === "ui:fill" || data.type === "ui:submit") {
         const { actions: host, meta: message, codeContext: code } = current.current;
         if (!host || host.readonly || message?.readonly || code.documentReadOnly || code.streaming

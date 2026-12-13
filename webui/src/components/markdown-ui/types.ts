@@ -29,5 +29,6 @@ export type IframeToHostMessage = { channel: "nanobot-ui-html"; instanceId: stri
   | { type: "ui:error"; kind: string; message: string; line?: number; column?: number }
   | { type: "ui:fill" | "ui:copy"; text: string }
   | { type: "ui:submit"; text: string; proof: string }
+  | { type: "ui:openExternal"; url: string; proof: string }
   | { type: "ui:saveState"; state: unknown }
 );

@@ -1,5 +1,6 @@
 {
   "interactiveUi": {
+    "imageLoadFailed": "图片加载失败",
     "defaultTitle": "交互卡片", "preview": "预览", "source": "源码", "copy": "复制 HTML", "enlarge": "放大查看",
     "generating": "正在生成卡片…", "generatingLines": "正在生成卡片（已生成 {{lines}} 行）…",
     "repairing": "正在修复卡片（第 {{attempt}}/{{max}} 次）…", "repairingManually": "正在重新修复卡片…", "retryRepair": "重新修复",

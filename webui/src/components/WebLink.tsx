@@ -1,6 +1,6 @@
 import type { ComponentPropsWithoutRef } from "react";
 
-function parseWebLink(value: string): URL | null {
+export function parseWebLink(value: string): URL | null {
   if (value.length > 8192 || value.includes("\\")
     || Array.from(value).some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)) return null;
   try {

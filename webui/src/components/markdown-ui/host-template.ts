@@ -1,6 +1,6 @@
 import type { InteractiveUiPalette } from "./types";
 
-export const INTERACTIVE_UI_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none';";
+export const INTERACTIVE_UI_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none';";
 
 const THEME = {
   "--nb-bg": "--card", "--nb-surface": "--muted", "--nb-surface-alt": "--secondary",
@@ -33,6 +33,8 @@ th,td { padding: 8px 10px; border-bottom: 1px solid var(--nb-border); text-align
 th { background: var(--nb-surface-alt); font-weight: 600; }
 button,input,select,textarea { font: inherit; }
 button { cursor: pointer; } button:disabled { opacity: .5; cursor: default; }
+a[href] { color: var(--nb-link); text-decoration: underline; text-underline-offset: 2px; }
+a[href]:focus-visible { outline: 2px solid var(--nb-link); outline-offset: 2px; }
 input:not([type=range]):not([type=checkbox]):not([type=radio]),select,textarea { max-width: 100%; padding: 6px 9px; border: 1px solid var(--nb-border); border-radius: 6px; color: var(--nb-fg); background: var(--nb-bg); }
 input[type=range] { width: 100%; accent-color: var(--nb-accent); }
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible { outline: 2px solid var(--nb-accent); outline-offset: 2px; }
@@ -42,6 +44,7 @@ details { padding: 8px 0; } summary { cursor: pointer; font-weight: 600; }
 hr,.nb-divider { border: 0; height: 1px; background: var(--nb-border); margin: 12px 0; }
 code { font-family: var(--nb-font-mono); font-size: .9em; padding: 1px 4px; background: var(--nb-surface); border-radius: 4px; }
 svg,img,canvas { max-width: 100%; }
+.nb-image-failed { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; max-width: 100%; min-height: 80px; padding: 12px; vertical-align: middle; color: var(--nb-muted); background: var(--nb-surface); border-radius: var(--nb-radius); text-align: center; }
 [hidden] { display: none !important; }
 .nb-stack { display: flex; flex-direction: column; gap: 12px; }
 .nb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -68,16 +71,47 @@ function scriptJson(value: unknown): string {
   return JSON.stringify(value ?? null).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 }
 
+function normalizeImageSources(html: string): string {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const cssImages = (css: string) => css.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, (match, double, single, unquoted) => {
+    const value = (double ?? single ?? unquoted).trim();
+    if (!value.startsWith("//")) return match;
+    const quote = double !== undefined ? '"' : single !== undefined ? "'" : "";
+    return `url(${quote}https:${value}${quote})`;
+  });
+  const visit = (fragment: DocumentFragment) => {
+    for (const element of fragment.querySelectorAll("*")) {
+      const tag = element.localName.toLowerCase();
+      if (element instanceof HTMLTemplateElement) visit(element.content);
+      for (const attribute of element.attributes) {
+        const name = attribute.name.toLowerCase();
+        if ((tag === "img" && name === "src")
+          || (tag === "image" && ["href", "xlink:href"].includes(name)) || name === "poster") {
+          const value = attribute.value.trim();
+          if (value.startsWith("//")) element.setAttribute(attribute.name, "https:" + value);
+        } else if (name === "style") element.setAttribute(attribute.name, cssImages(attribute.value));
+      }
+      if (tag === "style") element.textContent = cssImages(element.textContent ?? "");
+    }
+  };
+  // 只规范化渲染文档中的图像地址；inert template 不加载资源，也不改写原始回答。
+  visit(template.content);
+  return template.innerHTML;
+}
+
 export function buildInteractiveHtmlDocument(params: {
-  html: string; instanceId: string; submitProof: string; palette: InteractiveUiPalette; dark: boolean; initialState: unknown;
+  html: string; instanceId: string; submitProof: string; palette: InteractiveUiPalette; dark: boolean; initialState: unknown; imageLoadFailed: string;
 }): string {
-  const { html, palette, dark, initialState, instanceId, submitProof } = params;
+  const { html, palette, dark, initialState, instanceId, submitProof, imageLoadFailed } = params;
+  const cardHtml = normalizeImageSources(html);
   // 先安装桥接，随即移除携带私有凭据的节点；卡片只能使用公开 API。
   const bridge = `
 (() => {
   const channel = "nanobot-ui-html", instanceId = ${scriptJson(instanceId)}, proof = ${scriptJson(submitProof)};
   const send = parent.postMessage.bind(parent);
   const initial = ${scriptJson(initialState)};
+  const imageLoadFailed = ${scriptJson(imageLoadFailed)};
   document.currentScript.remove();
   let activeClick = null, submitted = false;
   const post = (type, extra) => send({ channel, instanceId, type, ...extra }, "*");
@@ -94,7 +128,31 @@ export function buildInteractiveHtmlDocument(params: {
   });
   Object.defineProperty(window, "nanobot", { value: api, writable: false, configurable: false });
   window.__NANOBOT_INITIAL_STATE__ = initial;
+  const linkClick = event => {
+    const link = event.target instanceof Element ? event.target.closest("a[href],a[xlink\\\\:href]") : null;
+    if (!link) return false;
+    event.preventDefault();
+    if (!event.isTrusted || (event.type === "auxclick" ? event.button !== 1 : event.button !== 0)) return true;
+    let value = (link.getAttribute("href") ?? link.getAttribute("xlink:href") ?? "").trim();
+    if (value.length > 8192 || value.includes("\\\\") || /[\\u0000-\\u0020\\u007f]/.test(value)) return true;
+    if (value.startsWith("#")) {
+      try {
+        const id = decodeURIComponent(value.slice(1));
+        const target = document.getElementById(id);
+        if (target) target.scrollIntoView();
+      } catch {}
+      return true;
+    }
+    if (value.startsWith("//")) value = "https:" + value;
+    try {
+      const url = new URL(value);
+      if (/^https?:$/.test(url.protocol) && !url.username && !url.password) post("ui:openExternal", { url: url.href, proof });
+    } catch {}
+    return true;
+  };
+  document.addEventListener("auxclick", linkClick, true);
   document.addEventListener("click", event => {
+    if (linkClick(event)) { activeClick = null; submitted = false; return; }
     const target = event.target instanceof Element ? event.target.closest("button") : null;
     activeClick = event.isTrusted && target && target.hasAttribute("data-nb-submit") ? event : null;
     submitted = false;
@@ -121,12 +179,50 @@ export function buildInteractiveHtmlDocument(params: {
     const data = event.data;
     if (event.source === parent && data && data.channel === channel && data.instanceId === instanceId && data.type === "host:theme") theme(data.palette, data.dark);
   });
-  window.addEventListener("error", event => post("ui:error", { kind: "error", message: event.message || "Resource failed to load", line: event.lineno, column: event.colno }));
+  const failedImages = new WeakMap();
+  const failImage = image => {
+    if (failedImages.has(image)) return;
+    const box = image.getBoundingClientRect();
+    const placeholder = document.createElement("span");
+    placeholder.className = "nb-image-failed";
+    placeholder.hidden = image.hidden;
+    if (box.width || image.width) placeholder.style.width = Math.ceil(box.width || image.width) + "px";
+    if (box.height || image.height) placeholder.style.minHeight = Math.ceil(box.height || image.height) + "px";
+    if (image.alt) {
+      const alt = document.createElement("span");
+      alt.textContent = image.alt;
+      placeholder.append(alt);
+    }
+    const label = document.createElement("span");
+    label.textContent = imageLoadFailed;
+    placeholder.append(label);
+    failedImages.set(image, { placeholder, display: image.style.getPropertyValue("display"), priority: image.style.getPropertyPriority("display") });
+    image.after(placeholder);
+    image.style.setProperty("display", "none", "important");
+  };
+  window.addEventListener("error", event => {
+    if (event.target instanceof HTMLImageElement) { failImage(event.target); return; }
+    if (event.target instanceof SVGImageElement) return;
+    post("ui:error", { kind: "error", message: event.message || "Resource failed to load", line: event.lineno, column: event.colno });
+  }, true);
+  document.addEventListener("load", event => {
+    if (!(event.target instanceof HTMLImageElement)) return;
+    const failed = failedImages.get(event.target);
+    if (!failed) return;
+    failed.placeholder.remove();
+    if (failed.display) event.target.style.setProperty("display", failed.display, failed.priority);
+    else event.target.style.removeProperty("display");
+    failedImages.delete(event.target);
+  }, true);
   window.addEventListener("unhandledrejection", event => post("ui:error", { kind: "rejection", message: String(event.reason) }));
-  document.addEventListener("securitypolicyviolation", event => post("ui:error", { kind: "csp", message: "Blocked by CSP: " + event.violatedDirective }));
+  document.addEventListener("securitypolicyviolation", event => {
+    if (event.effectiveDirective === "img-src") return;
+    post("ui:error", { kind: "csp", message: "Blocked by CSP: " + event.violatedDirective });
+  });
   document.addEventListener("DOMContentLoaded", () => {
     const root = document.getElementById("nb-root");
     if (!root) return post("ui:error", { kind: "blank", message: "Card root is missing" });
+    root.querySelectorAll("img").forEach(image => { if (image.complete && !image.naturalWidth) failImage(image); });
     const height = () => Math.ceil(Math.max(root.getBoundingClientRect().height, root.scrollHeight));
     new ResizeObserver(() => post("ui:resize", { height: height() })).observe(root);
     requestAnimationFrame(() => {
@@ -135,7 +231,7 @@ export function buildInteractiveHtmlDocument(params: {
     });
   });
 })();`;
-  const cardDocument = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${INTERACTIVE_UI_CSP}"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${CSS}</style><script>${bridge}</script></head><body><div id="nb-root">${html}</div></body></html>`;
+  const cardDocument = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${INTERACTIVE_UI_CSP}"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${CSS}</style><script>${bridge}</script></head><body><div id="nb-root">${cardHtml}</div></body></html>`;
   // srcdoc 可在 frame-src 'none' 下加载；后续文档导航由可信父框架的 CSP 阻止。
   // 两层均使用不透明来源，卡片不能修改父框架的策略或读取桥接私有凭据。
   return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${INTERACTIVE_UI_CSP} frame-src 'none';"><style>html,body{margin:0;width:100%;height:100%;overflow:hidden}iframe{display:block;border:0;width:100%;height:100%}</style></head><body><script>

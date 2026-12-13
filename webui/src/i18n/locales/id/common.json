@@ -1,5 +1,6 @@
 {
   "interactiveUi": {
+    "imageLoadFailed": "Gambar gagal dimuat",
     "defaultTitle": "Kartu interaktif", "preview": "Pratinjau", "source": "Kode sumber", "copy": "Salin HTML", "enlarge": "Perbesar kartu",
     "generating": "Membuat kartu…", "generatingLines": "Membuat kartu ({{lines}} baris)…",
     "repairing": "Memperbaiki kartu (percobaan {{attempt}}/{{max}})…", "repairingManually": "Mencoba memperbaiki kartu lagi…", "retryRepair": "Coba perbaiki lagi",

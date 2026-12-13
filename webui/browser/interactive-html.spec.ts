@@ -49,9 +49,17 @@ test("card scripts cannot read the parent DOM or submit using instanceId as proo
 });
 
 for (const navigation of ["script", "refresh", "link"]) {
-  test(`host policy blocks card ${navigation} document navigation before any network request`, async ({ page }) => {
+  const title = navigation === "link"
+    ? "a real card link click opens a host tab without navigating, repairing or submitting the card"
+    : `host policy blocks card ${navigation} document navigation before any network request`;
+  test(title, async ({ page, context }) => {
+    const externalUrl = "https://card-exfil.invalid/?data=private-card-data";
     const requests: string[] = [];
     page.on("request", (request) => { if (request.url().startsWith("https://card-exfil.invalid/")) requests.push(request.url()); });
+    // 新标签页的首个请求也由 context 路由接管，不依赖外部站点。
+    await context.route("https://card-exfil.invalid/**", (route) => route.fulfill({
+      contentType: "text/html", body: "<!doctype html><title>External link</title><p>Intercepted external link</p>",
+    }));
     await page.goto("/browser/interactive-html.html");
     const inner = page.frameLocator("iframe").frameLocator("iframe");
     await expect(inner.getByText("First panel", { exact: true })).toBeVisible();
@@ -68,7 +76,30 @@ for (const navigation of ["script", "refresh", "link"]) {
         body.append(link);
       }
     }, navigation);
-    if (navigation === "link") await inner.getByRole("link", { name: "Navigate" }).click();
+    if (navigation === "link") {
+      const hostUrl = page.url();
+      const cardUrl = await inner.locator("body").evaluate(() => location.href);
+      const navigations: string[] = [];
+      page.on("framenavigated", (frame) => { if (frame !== page.mainFrame()) navigations.push(frame.url()); });
+      const externalPagePromise = context.waitForEvent("page");
+      await inner.getByRole("link", { name: "Navigate" }).click();
+      const externalPage = await externalPagePromise;
+      expect(externalPage).not.toBe(page);
+      await expect(externalPage).toHaveURL(externalUrl);
+      await expect(externalPage.getByText("Intercepted external link", { exact: true })).toBeVisible();
+      await page.waitForTimeout(300);
+      expect(requests).toEqual([]);
+      expect(navigations).toEqual([]);
+      expect(page.url()).toBe(hostUrl);
+      expect(await inner.locator("body").evaluate(() => location.href)).toBe(cardUrl);
+      await expect(page.getByLabel("Repair requests")).toHaveText("0");
+      await expect(page.getByLabel("Sent messages")).toHaveText("[]");
+      await expect(page.locator("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready");
+      await expect(inner.getByText("First panel", { exact: true })).toBeVisible();
+      await expect(inner.getByRole("link", { name: "Navigate" })).toBeVisible();
+      await externalPage.close();
+      return;
+    }
     await page.waitForTimeout(300);
     expect(requests).toEqual([]);
     await expect(page.getByLabel("Repair requests")).toHaveText("1");

@@ -1,5 +1,6 @@
 {
   "interactiveUi": {
+    "imageLoadFailed": "Không thể tải ảnh",
     "defaultTitle": "Thẻ tương tác", "preview": "Xem trước", "source": "Mã nguồn", "copy": "Sao chép HTML", "enlarge": "Phóng to thẻ",
     "generating": "Đang tạo thẻ…", "generatingLines": "Đang tạo thẻ ({{lines}} dòng)…",
     "repairing": "Đang sửa thẻ (lần {{attempt}}/{{max}})…", "repairingManually": "Đang thử sửa lại thẻ…", "retryRepair": "Thử sửa lại",

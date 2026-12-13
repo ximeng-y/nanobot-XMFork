@@ -1,5 +1,6 @@
 {
   "interactiveUi": {
+    "imageLoadFailed": "画像を読み込めませんでした",
     "defaultTitle": "インタラクティブカード", "preview": "プレビュー", "source": "ソース", "copy": "HTML をコピー", "enlarge": "カードを拡大",
     "generating": "カードを生成中…", "generatingLines": "カードを生成中（{{lines}} 行）…",
     "repairing": "カードを修復中（{{attempt}}/{{max}} 回目）…", "repairingManually": "カードの修復を再試行中…", "retryRepair": "修復を再試行",

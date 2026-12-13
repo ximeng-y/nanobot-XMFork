@@ -1,5 +1,6 @@
 {
   "interactiveUi": {
+    "imageLoadFailed": "Image failed to load",
     "defaultTitle": "Interactive card", "preview": "Preview", "source": "Source", "copy": "Copy HTML", "enlarge": "Expand card",
     "generating": "Generating card…", "generatingLines": "Generating card ({{lines}} lines)…",
     "repairing": "Fixing card (attempt {{attempt}}/{{max}})…", "repairingManually": "Trying to fix card…", "retryRepair": "Retry fix",

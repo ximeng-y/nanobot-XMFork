@@ -1,3 +1,5 @@
+import { parseWebLink } from "@/components/WebLink";
+
 export const MAX_INTERACTIVE_HTML_BYTES = 262_144;
 export const MAX_AUTO_REPAIR_ATTEMPTS = 3;
 
@@ -76,6 +78,55 @@ export function hashUiHtmlBlock(input: string): string {
   return hash.toString(16).padStart(8, "0");
 }
 
+function normalizeResourceUrl(value: string): string {
+  const trimmed = value.trim();
+  return trimmed.startsWith("//") ? "https:" + trimmed : trimmed;
+}
+
+function isLocalResource(value: string): boolean {
+  return value.startsWith("#") && !value.includes("\\") && !/[\u0000-\u0020\u007f]/.test(value);
+}
+
+function isImageResource(value: string): boolean {
+  if (/^(?:data|blob):/i.test(value)) return true;
+  return parseWebLink(value)?.protocol === "https:";
+}
+
+function hasForbiddenCssResource(css: string): boolean {
+  const source = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  if (/@import\b/i.test(source)) return true;
+  return [...source.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)].some((match) => {
+    const value = normalizeResourceUrl(match[1] ?? match[2] ?? match[3]);
+    return !isLocalResource(value) && !isImageResource(value);
+  });
+}
+
+function hasForbiddenResources(fragment: DocumentFragment): boolean {
+  for (const element of fragment.querySelectorAll("*")) {
+    const tag = element.localName.toLowerCase();
+    if (element instanceof HTMLTemplateElement && hasForbiddenResources(element.content)) return true;
+    if (hasForbiddenCssResource(element.getAttribute("style") ?? "")
+      || (tag === "style" && hasForbiddenCssResource(element.textContent ?? ""))) return true;
+    if (tag === "script") {
+      const script = (element.textContent ?? "").replace(/\/\*[\s\S]*?\*\/|^\s*\/\/[^\n]*/gm, "");
+      if (/\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/.test(script)) return true;
+    }
+    for (const attribute of element.attributes) {
+      const name = attribute.name.toLowerCase();
+      if (!["src", "href", "xlink:href", "action", "formaction", "poster"].includes(name)) continue;
+      const value = normalizeResourceUrl(attribute.value);
+      if (tag === "a" && ["href", "xlink:href"].includes(name)) {
+        if (isLocalResource(value) || parseWebLink(value)) continue;
+      } else if ((tag === "img" && name === "src")
+        || (tag === "image" && ["href", "xlink:href"].includes(name)) || name === "poster") {
+        if (isImageResource(value)) continue;
+      } else if (isLocalResource(value)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 export function validateUiHtmlClient(html: string): Array<{ code: string; message: string }> {
   const issues: Array<{ code: string; message: string }> = [];
   if (!html.trim()) issues.push({ code: "empty", message: "Card source is empty." });
@@ -86,11 +137,11 @@ export function validateUiHtmlClient(html: string): Array<{ code: string; messag
     issues.push({ code: "forbidden_wrapper", message: "Use inner HTML without document wrappers." });
   }
   if (/<(?:iframe|object|embed|applet)\b/i.test(source)) issues.push({ code: "forbidden_tag", message: "Embedded frames and plugins are not allowed." });
-  const scripts = [...source.matchAll(/<script\b[^>]*>([\s\S]*?)(?:<\/script>|$)/gi)]
-    .map((match) => match[1]).join("\n").replace(/\/\*[\s\S]*?\*\/|^\s*\/\/[^\n]*/gm, "");
-  if (/(?:src|href)\s*=\s*["']\s*(?:https?:|\/\/)|url\(\s*["']?\s*(?:https?:|\/\/)|@import\s+/i.test(source)
-    || /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/.test(scripts)) {
-    issues.push({ code: "external_resource", message: "External resources and network APIs are not allowed." });
+  // template 的内容保持 inert，静态检查不会在宿主中执行脚本或加载图片。
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  if (hasForbiddenResources(template.content)) {
+    issues.push({ code: "external_resource", message: "Only HTTP/HTTPS links and HTTPS, data: or blob: images are allowed; external scripts, styles and network APIs are blocked." });
   }
   if (["script", "style"].some((tag) =>
     (source.match(new RegExp(`<${tag}\\b`, "gi"))?.length ?? 0)

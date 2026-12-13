@@ -1,5 +1,6 @@
 {
   "interactiveUi": {
+    "imageLoadFailed": "Impossible de charger l’image",
     "defaultTitle": "Carte interactive", "preview": "Aperçu", "source": "Source", "copy": "Copier le HTML", "enlarge": "Agrandir la carte",
     "generating": "Création de la carte…", "generatingLines": "Création de la carte ({{lines}} lignes)…",
     "repairing": "Réparation de la carte (essai {{attempt}}/{{max}})…", "repairingManually": "Nouvelle tentative de réparation…", "retryRepair": "Réessayer",

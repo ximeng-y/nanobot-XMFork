@@ -1,5 +1,6 @@
 {
   "interactiveUi": {
+    "imageLoadFailed": "이미지를 불러오지 못했습니다",
     "defaultTitle": "대화형 카드", "preview": "미리보기", "source": "소스", "copy": "HTML 복사", "enlarge": "카드 확대",
     "generating": "카드 생성 중…", "generatingLines": "카드 생성 중 ({{lines}}줄)…",
     "repairing": "카드 수정 중 ({{attempt}}/{{max}}회)…", "repairingManually": "카드 수정 재시도 중…", "retryRepair": "수정 재시도",

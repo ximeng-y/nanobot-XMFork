@@ -2,7 +2,7 @@
 
 This reference shows how a complete WebUI answer can combine normal prose, answer badges, and one or more local HTML fragments. Each section starts from a reading problem or a representative user request, then shows how the visual and explanatory parts work together; the examples are expandable patterns rather than fixed templates.
 
-Use the numbers, versions, dates, and activity details below as clearly labeled sample data, not as real product facts. In an actual answer, replace them with user-provided or verified information. Keep answer badges in normal Markdown and use only the local HTML capabilities described in the HTML contract.
+Use the numbers, versions, dates, activity details, and URLs below as clearly labeled sample data, not as real product facts or guaranteed image sources. In an actual answer, replace them with user-provided or verified information. Keep answer badges in normal Markdown as supporting information lines, usually below ordinary headings, with consecutive badges separated by spaces on one source line and a blank line before the prose. Use only the HTML capabilities described in the HTML contract, including supported links and images; do not move Markdown badge markers into HTML.
 
 ## Data presentation and comparison
 
@@ -10,7 +10,9 @@ Reading problem: the reader needs the overall trend first, then a compact view o
 
 示例请求：用户提供了近四周的接口性能数据，想知道哪一周最值得排查。以下数字均为示例数据。
 
-**异常集中在第 3 周**<!--nb-badge:warning--> 第 4 周已经回落，但还没有恢复到第 2 周的水平，所以排查重点应先放在第 3 周的发布记录、流量和数据库指标上。
+**异常集中在第 3 周**<!--nb-badge:warning-->
+
+第 4 周已经回落，但还没有恢复到第 2 周的水平，所以排查重点应先放在第 3 周的发布记录、流量和数据库指标上。
 
 ```ui-html
 <!-- title: Four-week response time sample -->
@@ -39,7 +41,9 @@ Reading problem: a multi-stage answer needs a readable sequence, detail without 
 
 示例请求：把一个每天运行的 Python 脚本从 Windows 迁到 Ubuntu 服务器，按阶段说明，并给出上线前和回滚检查。以下环境与文件名为示例。
 
-**目标是先保证可回滚，再逐步自动化**<!--nb-badge:info--> 现有脚本 `sync_report.py` 读取 `C:\reports`，每天把汇总文件写到共享目录；迁移时保留原来的输出约定，先把运行入口换掉，再处理定时和监控。
+**目标是先保证可回滚，再逐步自动化**<!--nb-badge:info-->
+
+现有脚本 `sync_report.py` 读取 `C:\reports`，每天把汇总文件写到共享目录；迁移时保留原来的输出约定，先把运行入口换掉，再处理定时和监控。
 
 ```ui-html
 <!-- title: Migration phases -->
@@ -93,7 +97,11 @@ Reading problem: a multi-stage answer needs a readable sequence, detail without 
 </div>
 ```
 
-上线前检查确认的是新路径能否独立完成工作，回滚检查确认的是旧路径仍然可用。**旧任务计划先不要删除**<!--nb-badge:warning-->：至少保留一个完整运行周期，确认服务器产物、日志和告警都正常后，再移除旧配置。
+上线前检查确认的是新路径能否独立完成工作，回滚检查确认的是旧路径仍然可用。
+
+**旧任务计划先不要删除**<!--nb-badge:warning-->
+
+至少保留一个完整运行周期，确认服务器产物、日志和告警都正常后，再移除旧配置。
 
 ## Theory and concept explanation
 
@@ -148,7 +156,9 @@ Reading problem: the reader needs to understand the responsibilities and informa
 
 检索负责找到可能相关的材料，并保留来源；上下文组装负责把问题、候选材料和必要约束整理成可用的输入；生成负责组织语言和结论；引用校验则检查回答是否真的得到这些材料支持。
 
-**检索结果不是答案本身**<!--nb-badge:info-->：如果检索到的材料过时、互相矛盾，或者与问题只有表面相关，生成阶段也不会自动修正来源问题。因此，回答里需要区分“材料明确支持的内容”和“根据材料作出的推断”。
+**检索结果不是答案本身**<!--nb-badge:info-->
+
+如果检索到的材料过时、互相矛盾，或者与问题只有表面相关，生成阶段也不会自动修正来源问题。因此，回答里需要区分“材料明确支持的内容”和“根据材料作出的推断”。
 
 ## Update highlights summary
 
@@ -156,7 +166,13 @@ Reading problem: the reader wants to know what changed, whether to upgrade, and 
 
 示例请求：总结 v2.4.0 更新对现有部署的影响。以下版本号、日期和性能数字均为示例数据。
 
-**示例更新 v2.4.0**<!--nb-badge:info--> **建议评估后升级**<!--nb-badge:success--> 本次主要影响导出性能、失败任务恢复和一项配置键名，部署方式没有变化。
+### 一、更新概览
+
+**示例更新 v2.4.0**<!--nb-badge:info--> **建议评估后升级**<!--nb-badge:success-->
+
+本次主要影响导出性能、失败任务恢复和一项配置键名，部署方式没有变化。
+
+### 二、主要变化
 
 ```ui-html
 <!-- title: Example release highlights -->
@@ -181,7 +197,17 @@ Reading problem: the reader wants to know what changed, whether to upgrade, and 
 
 导出速度和失败恢复属于直接收益，适合在升级后优先验证。配置键名变化不会立即阻止启动，但如果准备长期维护，应在发布窗口内把旧键名替换为新键名，并从备份中保留一份旧配置用于回滚。
 
-**上线前先确认自定义配置**<!--nb-badge:warning-->：示例中的兼容读取只是一层过渡，真正需要检查的是当前部署是否覆盖了默认配置、启动参数是否引用旧键名，以及回滚包能否读取新配置。三项都确认后，再安排升级。
+### 三、上线前检查
+
+**上线前先确认自定义配置**<!--nb-badge:warning-->
+
+示例中的兼容读取只是一层过渡，真正需要检查的是当前部署是否覆盖了默认配置、启动参数是否引用旧键名，以及回滚包能否读取新配置。三项都确认后，再安排升级。
+
+### 四、我的升级建议
+
+**建议升级至 v2.4.0**<!--nb-badge:success--> **优先检查配置兼容性**<!--nb-badge:warning-->
+
+本次升级的主要收益是导出性能和失败任务恢复。升级前先检查配置键名是否变化，并保留当前版本的配置备份；确认兼容后，再切换到新版本。
 
 ## Recommendation in a prose-only answer
 
@@ -189,11 +215,35 @@ Reading problem: the user wants a practical recommendation in a small-team scena
 
 示例场景：一个 6 人团队要做内部知识库，当前主要是文档检索和少量后台写入。下面是示例回答。
 
-**推荐先选 SQLite**<!--nb-badge:success--> 只要服务部署在单台机器上、写入量不大，SQLite 就足够支撑内部知识库，部署和备份也更简单。把数据库文件放在持久化目录，并定期做一致性备份即可。
+**推荐先选 SQLite**<!--nb-badge:success-->
 
-**出现多实例或持续并发写入时改选 PostgreSQL**<!--nb-badge:warning-->：这时继续用 SQLite 会引入跨进程写锁、共享存储和故障切换问题，维护成本反而更高。判断点不是团队人数，而是是否真的需要多个实例同时写入。
+只要服务部署在单台机器上、写入量不大，SQLite 就足够支撑内部知识库，部署和备份也更简单。把数据库文件放在持久化目录，并定期做一致性备份即可。
 
-**迁移条件**<!--nb-badge:info-->：先保持数据访问层简单，不把 SQLite 特有语法散落到业务代码里。等并发写入或多实例部署成为明确需求，再迁移到 PostgreSQL，通常比一开始就承担额外运维更合适。
+**出现多实例或持续并发写入时改选 PostgreSQL**<!--nb-badge:warning-->
+
+这时继续用 SQLite 会引入跨进程写锁、共享存储和故障切换问题，维护成本反而更高。判断点不是团队人数，而是是否真的需要多个实例同时写入。
+
+### 迁移条件
+
+**需求明确后再迁移**<!--nb-badge:info-->
+
+先保持数据访问层简单，不把 SQLite 特有语法散落到业务代码里。等并发写入或多实例部署成为明确需求，再迁移到 PostgreSQL，通常比一开始就承担额外运维更合适。
+
+## Quota protection with a grouped information line
+
+Reading problem: a mechanism explanation needs its focus, version, and deployment scope at a glance without turning each badge into a heading. The section below is part of a complete prose-only reply; the version and conditions are illustrative.
+
+示例请求：说明多个实例共享额度时，额度保护机制需要注意什么。以下版本和部署条件均为示例。
+
+共享额度时，关键是让各个实例按同一套规则判断请求能否放行。下面单独说明额度保护这一节；实际处理方式应以当前部署的约定为准。
+
+### 4. 额度保护机制
+
+**重点关注**<!--nb-badge:warning--> **v2.3.1**<!--nb-badge:info--> **适用于多实例共享额度**<!--nb-badge:neutral-->
+
+多个实例共享同一份额度时，需要统一检查可用额度，并明确查询失败时的处理方式。这一节重点关注额度检查与请求放行之间的关系。
+
+梳理时先确认额度由谁维护、各实例在什么位置检查，以及查询失败时按什么规则处理，再核对请求放行是否遵循这些约定。
 
 ## Cover-style visual composition
 
@@ -239,7 +289,39 @@ Reading problem: the user needs a compact activity cover that combines a local v
 </figure>
 ```
 
-封面适合用于活动介绍的开场，突出活动名、时间、地点和主题；路线细节、装备建议等信息继续在正文中展开。**报名链接不要放进 HTML**<!--nb-badge:warning-->：当前片段不支持外链，需要时把链接放在正常 Markdown 正文里，并说明报名截止时间和名额规则。
+封面适合用于活动介绍的开场，突出活动名、时间、地点和主题；路线细节、装备建议等信息继续在正文中展开。
+
+**报名信息需核实**<!--nb-badge:warning-->
+
+报名链接可以放在 HTML 的原生 `<a>` 中，也可以放在正常 Markdown 正文里；用户点击后由宿主在新标签页打开。实际回答使用用户提供或已核实的链接，并说明报名截止时间和名额规则。
+
+## Remote image cover with source links
+
+Reading problem: the user has an event page and a cover image, and needs a readable activity introduction with a text source link and a clickable image. Keep prose before and after the fragment, provide meaningful `alt` text and reserved image space, and let the host handle link opening and local image failure.
+
+示例请求：根据活动页面和封面图片，介绍一场城市夜跑活动。以下活动名、时间、地点、报名规则和 `example.com` 地址均为演示内容，图片地址不保证能加载；实际回答应替换为用户提供或已核实的信息。
+
+### 城市夜跑活动
+
+**示例活动**<!--nb-badge:neutral--> **报名规则需核实**<!--nb-badge:warning-->
+
+这场示例活动计划于 12 月 20 日 19:30 从滨江广场出发，沿江完成 5 公里夜跑。下面把封面与来源放在一起，点击封面或文字链接都可以查看活动页面；图片暂时无法加载时，活动说明和来源链接仍可阅读。
+
+```ui-html
+<!-- title: Example linked city night run cover -->
+<figure style="margin:0;display:grid;gap:10px">
+  <a href="https://example.com/events/city-night-run" style="display:block;color:var(--nb-link)">
+    <img src="https://example.com/images/city-night-run-cover.jpg" alt="示例城市夜跑封面：滨江夜景与 5 公里跑步路线，点击查看活动页面" width="720" height="360" style="width:100%;height:auto;aspect-ratio:2 / 1;object-fit:cover;display:block;border-radius:14px">
+  </a>
+  <figcaption style="display:grid;gap:6px">
+    <strong style="color:var(--nb-fg)">城市夜跑 · 示例活动</strong>
+    <span class="nb-muted">12 月 20 日 19:30 · 滨江广场出发 · 全程 5 公里</span>
+    <a href="https://example.com/events/city-night-run" style="color:var(--nb-link)">查看活动来源与报名说明（示例链接）</a>
+  </figcaption>
+</figure>
+```
+
+示例报名截止时间为 12 月 18 日 18:00，名额为 100 人，报满即止。参加前应查看活动页中的路线、装备建议和天气安排；真实活动的报名截止时间与名额规则以已核实的来源为准。封面只补充视觉信息，不能替代这些正文说明。
 
 ## Coordinate plot for option trade-offs
 

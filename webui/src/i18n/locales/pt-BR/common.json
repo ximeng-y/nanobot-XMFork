@@ -1,5 +1,6 @@
 {
   "interactiveUi": {
+    "imageLoadFailed": "Não foi possível carregar a imagem",
     "defaultTitle": "Cartão interativo", "preview": "Prévia", "source": "Código-fonte", "copy": "Copiar HTML", "enlarge": "Ampliar cartão",
     "generating": "Gerando cartão…", "generatingLines": "Gerando cartão ({{lines}} linhas)…",
     "repairing": "Corrigindo cartão (tentativa {{attempt}}/{{max}})…", "repairingManually": "Tentando corrigir o cartão…", "retryRepair": "Tentar corrigir novamente",

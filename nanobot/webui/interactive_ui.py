@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 from nanobot.session.manager import Session, SessionManager
 from nanobot.session.message_content import message_text
@@ -156,6 +157,124 @@ class _StructureCheck(HTMLParser):
         pass
 
 
+def _normalize_resource_url(value: str) -> str:
+    # 与前端 String.trim 的边缘空白集合保持一致，不使用宿主 URL 作为 base。
+    value = value.strip(
+        " \t\n\r\f\v\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+        "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+    )
+    return "https:" + value if value.startswith("//") else value
+
+
+def _is_local_resource(value: str) -> bool:
+    return value.startswith("#") and "\\" not in value and not any(
+        ord(char) <= 32 or ord(char) == 127 for char in value
+    )
+
+
+def _is_web_resource(value: str, *, image: bool = False) -> bool:
+    # JS 的字符串长度按 UTF-16 code units 计数，HTTPS 图片也复用此上限。
+    if (
+        sum(2 if ord(char) > 0xFFFF else 1 for char in value) > 8192
+        or "\\" in value
+        or any(ord(char) <= 32 or ord(char) == 127 for char in value)
+        or not re.match(r"^https?:", value, re.I)
+    ):
+        return False
+    try:
+        # 仅统一 HTTP(S) scheme 后的斜杠，覆盖无 base 的 https:host、https:/host。
+        url = urlsplit(re.sub(r"^(https?):/*", r"\1://", value, count=1, flags=re.I))
+        if not url.hostname or url.username or url.password:
+            return False
+        _ = url.port  # 读取属性时检查端口格式与范围。
+        if re.search(r"[<>^|]", url.hostname):
+            return False
+    except ValueError:
+        return False
+    return url.scheme == "https" if image else url.scheme in {"http", "https"}
+
+
+def _is_image_resource(value: str) -> bool:
+    return value.lower().startswith(("data:", "blob:")) or _is_web_resource(value, image=True)
+
+
+def _has_forbidden_css_resource(css: str) -> bool:
+    source = re.sub(r"/\*[\s\S]*?\*/", "", css)
+    if re.search(r"@import\b", source, re.I):
+        return True
+    for match in re.finditer(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)""", source, re.I):
+        value = _normalize_resource_url(next(group for group in match.groups() if group is not None))
+        if not _is_local_resource(value) and not _is_image_resource(value):
+            return True
+    return False
+
+
+class _ResourceCheck(HTMLParser):
+    # textarea/title 中的标签字面量是文本，不是待加载的资源元素。
+    CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, "textarea", "title")
+    _ATTRIBUTES = frozenset({"src", "href", "xlink:href", "action", "formaction", "poster"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.invalid = False
+        self._text_tag: str | None = None
+        self._text: list[str] = []
+
+    def _check_attributes(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # HTMLParser 已解码属性中的实体；重复属性采用浏览器保留的第一个值。
+        for name, raw in dict(reversed(attrs)).items():
+            if name == "style":
+                self.invalid |= _has_forbidden_css_resource(raw or "")
+            if name not in self._ATTRIBUTES:
+                continue
+            value = _normalize_resource_url(raw or "")
+            if tag == "a" and name in {"href", "xlink:href"}:
+                allowed = _is_local_resource(value) or _is_web_resource(value)
+            elif (
+                (tag == "img" and name == "src")
+                or (tag == "image" and name in {"href", "xlink:href"})
+                or name == "poster"
+            ):
+                allowed = _is_image_resource(value)
+            else:
+                allowed = _is_local_resource(value)
+            self.invalid |= not allowed
+
+    def _check_text(self) -> None:
+        text = "".join(self._text)
+        if self._text_tag == "style":
+            self.invalid |= _has_forbidden_css_resource(text)
+        elif self._text_tag == "script":
+            script = re.sub(r"/\*[\s\S]*?\*/|(?m:^\s*//[^\n]*)", "", text)
+            self.invalid |= bool(re.search(r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b", script))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._check_attributes(tag, attrs)
+        if tag in {"script", "style"}:
+            self._text_tag = tag
+            self._text = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._check_attributes(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == self._text_tag:
+            self._check_text()
+            self._text_tag = None
+            self._text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._text_tag is not None:
+            self._text.append(data)
+
+    def close(self) -> None:
+        super().close()
+        # 未闭合 script/style 的尾部可能仍在 rawdata 中，EOF 时也要检查资源。
+        if self._text_tag is not None and self.rawdata:
+            self._text.append(self.rawdata)
+        self._check_text()
+
+
 def validate_interactive_html_fragment(html: str) -> tuple[StaticValidationIssue, ...]:
     issues: list[StaticValidationIssue] = []
     if not html.strip():
@@ -168,13 +287,14 @@ def validate_interactive_html_fragment(html: str) -> tuple[StaticValidationIssue
         issues.append(StaticValidationIssue("forbidden_wrapper", "Use inner HTML without document wrappers."))
     if re.search(r"<(?:iframe|object|embed|applet)\b", source, re.I):
         issues.append(StaticValidationIssue("forbidden_tag", "Embedded frames and plugins are not allowed."))
-    scripts = "\n".join(re.findall(r"<script\b[^>]*>([\s\S]*?)(?:</script>|$)", source, re.I))
-    scripts = re.sub(r"/\*[\s\S]*?\*/|(?m:^\s*//[^\n]*)", "", scripts)
-    if (
-        re.search(r"""(?:src|href)\s*=\s*["']\s*(?:https?:|//)|url\(\s*["']?\s*(?:https?:|//)|@import\s+""", source, re.I)
-        or re.search(r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b", scripts)
-    ):
-        issues.append(StaticValidationIssue("external_resource", "External resources and network APIs are not allowed."))
+    resources = _ResourceCheck()
+    resources.feed(html)
+    resources.close()
+    if resources.invalid:
+        issues.append(StaticValidationIssue(
+            "external_resource",
+            "Only HTTP/HTTPS links and HTTPS, data: or blob: images are allowed; external scripts, styles and network APIs are blocked.",
+        ))
     if any(
         len(re.findall(rf"<{tag}\b", source, re.I)) != len(re.findall(rf"</{tag}\s*>", source, re.I))
         for tag in ("script", "style")

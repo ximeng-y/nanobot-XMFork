@@ -132,7 +132,7 @@ describe("interactive HTML cards", () => {
 
   it.each([false, true])("synchronizes the trusted document and nested iframe theme (initial dark: %s)", (dark) => {
     const source = buildInteractiveHtmlDocument({
-      html, instanceId: "theme-card", submitProof: "test-proof", palette: {}, dark, initialState: null,
+      html, instanceId: "theme-card", submitProof: "test-proof", palette: {}, dark, initialState: null, imageLoadFailed: "Image failed to load",
     });
     const doc = new DOMParser().parseFromString(source, "text/html");
     const script = doc.querySelector("script")!;

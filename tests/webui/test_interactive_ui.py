@@ -71,7 +71,15 @@ def test_nested_example_crlf_and_unclosed_fence():
     ("x" * (MAX_INTERACTIVE_HTML_BYTES + 1), "too_large"),
     ("<!DOCTYPE html><html><body>content</body></html>", "forbidden_wrapper"),
     ("<iframe src='data:text/html,a'></iframe>", "forbidden_tag"),
-    ("<img src='https://cdn.example/image.png'>", "external_resource"),
+    ("<script src='https://cdn.example/script.js'></script>", "external_resource"),
+    ("<link rel='stylesheet' href='https://cdn.example/style.css'>", "external_resource"),
+    ("<img src='http://cdn.example/image.png'>", "external_resource"),
+    ("<img src='/image.png'>", "external_resource"),
+    ("<a href='https://user:password@example.com'>source</a>", "external_resource"),
+    ("<a href='javascript:alert(1)'>source</a>", "external_resource"),
+    ("<a href='#bad&#10;target'>source</a>", "external_resource"),
+    ("<form action='/submit'><button formaction='https://example.com'>send</button></form>", "external_resource"),
+    ("<style>.cover { background: url('/image.png'); }</style>", "external_resource"),
     ("<script>fetch('/secret')</script>", "external_resource"),
     ("<style>@import 'anything';</style>", "external_resource"),
     ("<script>const a = 1", "unclosed_critical_tag"),
@@ -83,6 +91,26 @@ def test_static_failures(html, code):
 
 def test_static_valid_exact_utf8_limit_and_all_diagnostics():
     assert validate_interactive_html_fragment("<section><p>展示</p><svg></svg></section>") == ()
+    for html in [
+        "<a href=' http://example.com/source?x=1&amp;y=2 '><img src='https://cdn.example/image.png'></a>",
+        "<a href=' //example.com/source '><img src='//cdn.example/image.png'></a>",
+        "<a href='https:example.com'>source</a><a href='https:/example.com'>source</a>",
+        "<a href='#details'>details</a><svg><a xlink:href='https://example.com'>source</a><use xlink:href='#icon'></use></svg>",
+        "<img src='data:image/png;base64,AAAA'><img src='blob:https://example.com/image'>",
+        "<svg><image href='https://cdn.example/image.svg'></image><image xlink:href='data:image/svg+xml,a'></image></svg>",
+        "<video poster='https://cdn.example/cover.png'></video>",
+        "<div style='background-image: url(https://cdn.example/image.png)'>cover</div>",
+        "<style>.icon { fill: url(#icon); } .cover { background: url(\"https://cdn.example/image.png\"); }</style>",
+        "<div data-note=\"src='https://example.com'\">href='https://example.com'</div>",
+        "<textarea><script src='https://cdn.example/example.js'></script></textarea>",
+        "<template><a href='https://example.com'>source</a><img src='https://cdn.example/image.png'></template>",
+    ]:
+        assert validate_interactive_html_fragment(html) == ()
+    web_url = "https://example.com/" + "😀" * 4086  # 恰好 8192 个 UTF-16 code units。
+    assert validate_interactive_html_fragment(f"<a href='{web_url}'>source</a>") == ()
+    assert "external_resource" in {
+        issue.code for issue in validate_interactive_html_fragment(f"<a href='{web_url}x'>source</a>")
+    }
     assert validate_interactive_html_fragment("中" * 87381 + "x") == ()
     assert len(("中" * 87381 + "x").encode()) == MAX_INTERACTIVE_HTML_BYTES
     assert {"forbidden_wrapper", "forbidden_tag", "external_resource"} <= {
@@ -162,8 +190,8 @@ async def test_repair_rechecks_candidate_and_updates_both_stores_without_new_tur
     original = "<div>broken</div>"
     session, node, content = await prepare_message(env, original)
     env.provider.chat_stream_with_retry.side_effect = [
-        LLMResponse(json.dumps({"html": "<div><img src='https://cdn.example/x'>broken</div>"})),
-        LLMResponse(json.dumps({"edits": [{"old": "<img src='https://cdn.example/x'>", "new": ""}]})),
+        LLMResponse(json.dumps({"html": "<div><script src='https://cdn.example/x.js'></script>broken</div>"})),
+        LLMResponse(json.dumps({"edits": [{"old": "<script src='https://cdn.example/x.js'></script>", "new": ""}]})),
     ]
     result = await repair(env, original, node)
     assert result.html == original and result.attempts_used == 2

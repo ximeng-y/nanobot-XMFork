@@ -351,6 +351,9 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
     onTaskNotice = () => () => {};
     status = "idle" as const;
     defaultChatId = mockDefaultChatId;
+    // App reads this host scope for browser preferences; it must match the real client's
+    // normalization of the `deriveWsUrl` fixture above.
+    preferenceScope = "ws://test/";
     sendSystemCommand = sendSystemCommandSpy;
     connect = connectSpy;
     onStatus = (handler: (status: ConnectionStatus) => void) => {

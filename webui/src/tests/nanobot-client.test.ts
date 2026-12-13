@@ -111,7 +111,7 @@ describe("NanobotClient", () => {
     client.close();
   });
 
-  it("omits model options for Temporary Chats and shell commands", async () => {
+  it("sends model options for Temporary Chats and omits them for shell commands", async () => {
     const client = new NanobotClient({ url: "ws://test", reconnect: false,
       socketFactory: (url) => new FakeSocket(url) as unknown as WebSocket });
     client.connect();
@@ -122,7 +122,7 @@ describe("NanobotClient", () => {
     await created;
     const modelOptions = { reasoning_effort: "high", codex_fast_mode: true };
     client.sendMessage("temporary-options", "temporary message", undefined, { modelOptions });
-    expect(JSON.parse(socket.sent.at(-1)!)).not.toHaveProperty("model_options");
+    expect(JSON.parse(socket.sent.at(-1)!)).toMatchObject({ type: "message", model_options: modelOptions });
     client.sendMessage("regular", "pwd", undefined, { modelOptions, userShell: true });
     expect(JSON.parse(socket.sent.at(-1)!)).toMatchObject({ user_shell: true });
     expect(JSON.parse(socket.sent.at(-1)!)).not.toHaveProperty("model_options");

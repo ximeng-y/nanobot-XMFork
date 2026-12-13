@@ -1120,7 +1120,7 @@ export class NanobotClient {
       ...(options?.quotedContext?.trim() ? { quoted_context: options.quotedContext.trim() } : {}),
       ...(options?.intent === "create_automation" ? { intent: options.intent } : {}),
       ...(options?.userShell ? { user_shell: true } : {}),
-      ...(!temporary && !options?.userShell && options?.modelOptions
+      ...(!options?.userShell && options?.modelOptions
         ? { model_options: options.modelOptions } : {}),
       ...(options?.workspaceScope ? { workspace_scope: options.workspaceScope } : {}),
       ...(!options?.userShell && options?.sessionMemory

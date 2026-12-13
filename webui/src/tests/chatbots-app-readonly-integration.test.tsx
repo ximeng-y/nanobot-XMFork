@@ -140,6 +140,8 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
     );
     status = "open" as const;
     defaultChatId = null;
+    // Delegate to the real client so the App-level preference scope cannot drift from it.
+    get preferenceScope() { return this.eventClient.preferenceScope; }
     onTaskNotice = () => () => {};
     onStatus = (handler: (status: ConnectionStatus) => void) => {
       statusHandlers.add(handler);

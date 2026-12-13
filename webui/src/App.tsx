@@ -108,6 +108,7 @@ import { HoverHint } from "@/components/ui/hover-hint";
 import { claimSessionCleanupNotice, fetchSessionCleanup, fetchSettings, fetchWorkspaces } from "@/lib/api";
 import { isNativeRuntime } from "@/lib/runtime";
 import { projectNameFromPath, scopeWithAccessMode } from "@/lib/workspace";
+import { preferenceKey, type ModelOptionsEntries } from "@/hooks/useSessionModelOptions";
 import {
   createTemporaryChatSession,
   deriveTemporaryChatTitle,
@@ -624,6 +625,23 @@ function Shell({
   const activeChatIdRef = useRef<string | null>(null);
   const pendingCreatedSessionKeyRef = useRef<string | null>(null);
   const temporarySessionsRef = useRef<Record<string, ChatSummary>>({});
+  // Temporary model choices live only in this app session, scoped to the current host.
+  const temporaryModelOptionsRef = useRef<{ scope: string; entries: ModelOptionsEntries } | null>(null);
+  if (temporaryModelOptionsRef.current?.scope !== client.preferenceScope) {
+    temporaryModelOptionsRef.current = { scope: client.preferenceScope, entries: new Map() };
+  }
+  const temporaryModelOptions = temporaryModelOptionsRef.current.entries;
+  const clearTemporaryModelOptions = useCallback((sessionKey: string | null) => {
+    temporaryModelOptions.delete(preferenceKey(client.preferenceScope, sessionKey));
+  }, [client, temporaryModelOptions]);
+  // The summary preset only feeds navigation; the `/model` command still runs the choice.
+  const onTemporaryModelPresetChange = useCallback((sessionKey: string, preset: string) => {
+    const session = temporarySessionsRef.current[sessionKey];
+    if (!session || session.modelPreset === preset) return;
+    const nextSessions = { ...temporarySessionsRef.current, [sessionKey]: { ...session, modelPreset: preset } };
+    temporarySessionsRef.current = nextSessions;
+    setTemporarySessions(nextSessions);
+  }, []);
   const effectiveRuntimeSurface =
     settingsSnapshot?.surface ?? settingsSnapshot?.runtime_surface ?? runtimeSurface;
   const showHostChrome = isNativeRuntime(effectiveRuntimeSurface);
@@ -665,10 +683,11 @@ function Shell({
         threadMessageCache.delete(chatId);
         filePreviewStore.delete(`websocket:${chatId}`);
         draftStore.delete(`websocket:${chatId}`);
+        clearTemporaryModelOptions(`websocket:${chatId}`);
       }
     }
     retainedTemporaryChatIdsRef.current = retained;
-  }, [temporaryChatIds, threadMessageCache, filePreviewStore, draftStore]);
+  }, [temporaryChatIds, threadMessageCache, filePreviewStore, draftStore, clearTemporaryModelOptions]);
 
   const commitNavigation = useCallback((route: ShellRoute, options?: { replace?: boolean }) => {
     // The visible sidebar always belongs to its existing host. Navigation
@@ -1184,14 +1203,16 @@ function Shell({
     setWorkspaceError(null);
     setSessionSearchOpen(false);
     setMobileSidebarOpen(false);
-  }, [navigate]);
+    clearTemporaryModelOptions(null);
+  }, [clearTemporaryModelOptions, navigate]);
 
   const onTemporaryChatEnabledChange = useCallback((enabled: boolean) => {
     if (view !== "chat" || activeKey) return;
     setTemporaryChatEnabled(enabled);
     setDraftWorkspaceScope(null);
     setWorkspaceError(null);
-  }, [activeKey, view]);
+    clearTemporaryModelOptions(null);
+  }, [activeKey, clearTemporaryModelOptions, view]);
 
   const onNewChatInProject = useCallback(
     (projectPath: string, projectName: string) => {
@@ -1204,6 +1225,7 @@ function Shell({
       setTemporaryChatEnabled(false);
       setDraftBotSelection(null);
       navigate(defaultShellRoute());
+      clearTemporaryModelOptions(null);
       setDraftWorkspaceScope(normalizeWorkspaceScope({
         project_path: trimmed,
         project_name: projectName || projectNameFromPath(trimmed),
@@ -1213,7 +1235,7 @@ function Shell({
       setWorkspaceError(null);
       setMobileSidebarOpen(false);
     },
-    [activeWorkspaceScope, navigate, onNewChat, workspaces?.default_scope],
+    [activeWorkspaceScope, clearTemporaryModelOptions, navigate, onNewChat, workspaces?.default_scope],
   );
 
   const onNewChatWithBot = useCallback((botId: string) => {
@@ -1266,6 +1288,7 @@ function Shell({
     temporarySessionsRef.current = nextSessions;
     setTemporarySessions(nextSessions);
     client.discardTemporaryChat(session.chatId);
+    clearTemporaryModelOptions(key);
     if (activeKey === key) {
       if (remaining.length === 0) setDraftWorkspaceScope(null);
       setWorkspaceError(null);
@@ -1280,7 +1303,7 @@ function Shell({
       }, { replace: true, animate: false });
     }
     setMobileSidebarOpen(false);
-  }, [activeKey, client, navigate, temporarySessionList]);
+  }, [activeKey, clearTemporaryModelOptions, client, navigate, temporarySessionList]);
 
   const onTogglePin = useCallback(
     (key: string) => {
@@ -1788,6 +1811,8 @@ function Shell({
       if (!wasOpen) return;
       wasOpen = false;
       filePreviewStore.clear();
+      // Clear draft choices too: a temporary chat may never have been created.
+      temporaryModelOptions.clear();
       if (Object.keys(temporarySessionsRef.current).length === 0) return;
       temporarySessionsRef.current = {};
       setTemporarySessions({});
@@ -1795,7 +1820,7 @@ function Shell({
         navigate(defaultShellRoute(), { replace: true });
       }
     });
-  }, [client, navigate, filePreviewStore]);
+  }, [client, navigate, filePreviewStore, temporaryModelOptions]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2625,6 +2650,8 @@ function Shell({
                             title={headerTitle}
                             temporary={temporaryChatRequested}
                             temporaryChatIds={temporaryChatIds}
+                            temporaryModelOptions={temporaryModelOptions}
+                            onTemporaryModelPresetChange={onTemporaryModelPresetChange}
                             messageCache={threadMessageCache}
                             filePreviewStore={filePreviewStore}
                             draftStore={draftStore}

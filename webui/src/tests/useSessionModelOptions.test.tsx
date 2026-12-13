@@ -2,7 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { useSessionModelOptions } from "@/hooks/useSessionModelOptions";
+import { useSessionModelOptions, type ModelOptionsPreference } from "@/hooks/useSessionModelOptions";
 import * as api from "@/lib/api";
 import { NanobotClient } from "@/lib/nanobot-client";
 import { reasoningEffortValues } from "@/lib/provider-model-catalog";
@@ -24,7 +24,7 @@ function props() {
   settings.model_presets[0].model_options = {
     reasoning_effort: { default: "low", values: ["low", "high"] }, codex_fast_mode: { default: true },
   };
-  return { sessionKey: "websocket:a" as string | null, preset: "primary", settings, open: false, disabled: false,
+  return { sessionKey: "websocket:a" as string | null, preset: "primary", settings, open: false, temporary: false,
     storedValue: undefined as SessionModelOptions | undefined };
 }
 function wrapper(connection = { client: new NanobotClient({ url: "ws://host-a/ws?token=old", reconnect: false }), token: "old" }, enabled = true) {
@@ -187,12 +187,26 @@ it("preserves newer target choices made while draft creation was pending", () =>
   expect(view.result.current.sendValue()).toEqual(newer);
 });
 
-it.each(["temporary", "unsupported"])("hides and omits options for %s chats", (mode) => {
-  const view = renderHook(useSessionModelOptions, { wrapper: wrapper(undefined, mode !== "unsupported"),
-    initialProps: { ...props(), disabled: mode === "temporary" } });
-  act(() => view.result.current.select(chosen));
-  expect(view.result.current.data).toBeNull();
-  expect(view.result.current.sendValue()).toBeUndefined();
+it("keeps Temporary Chat choices in memory only and hides them when the gateway lacks the capability", () => {
+  vi.useFakeTimers();
+  const entries = new Map<string, ModelOptionsPreference | null>();
+  const temporary = renderHook(useSessionModelOptions, {
+    wrapper: wrapper(), initialProps: { ...props(), temporary: true, temporaryEntries: entries },
+  });
+  expect(temporary.result.current.data?.value).toEqual(inherit);
+  act(() => temporary.result.current.select(chosen));
+  expect(temporary.result.current.sendValue()).toEqual(chosen);
+  act(() => vi.advanceTimersByTime(250));
+  expect([...entries.values()]).toEqual([{ preset: "primary", options: chosen }]);
+  expect(localStorage.length).toBe(0);
+  temporary.unmount();
+
+  const unsupported = renderHook(useSessionModelOptions, {
+    wrapper: wrapper(undefined, false), initialProps: { ...props(), temporary: true },
+  });
+  act(() => unsupported.result.current.select(chosen));
+  expect(unsupported.result.current.data).toBeNull();
+  expect(unsupported.result.current.sendValue()).toBeUndefined();
   expect(localStorage.length).toBe(0);
   expect(api.fetchProviderModels).not.toHaveBeenCalled();
 });

@@ -8,8 +8,10 @@ import { useClient } from "@/providers/ClientProvider";
 const NO_PROVIDER = {};
 const PREFIX = "nanobot.model-options.v1.";
 const INHERIT: SessionModelOptions = { reasoning_effort: null, codex_fast_mode: null };
-type Preference = { preset: string; options: SessionModelOptions };
-const preferenceKey = (host: string, session: string | null) => `${PREFIX}${JSON.stringify([host, session])}`;
+export type ModelOptionsPreference = { preset: string; options: SessionModelOptions };
+/** App-level choices for temporary chats; they never reach browser storage. */
+export type ModelOptionsEntries = Map<string, ModelOptionsPreference | null>;
+export const preferenceKey = (host: string, session: string | null) => `${PREFIX}${JSON.stringify([host, session])}`;
 
 function normalizeOptions(
   options: SessionModelOptions,
@@ -22,7 +24,7 @@ function normalizeOptions(
     : options;
 }
 
-function readPreference(key: string): Preference | null {
+function readPreference(key: string): ModelOptionsPreference | null {
   try {
     const value = JSON.parse(localStorage.getItem(key) ?? "null");
     const options = value?.options;
@@ -33,7 +35,7 @@ function readPreference(key: string): Preference | null {
   } catch { return null; }
 }
 
-function storePreference(key: string, value: Preference | null) {
+function storePreference(key: string, value: ModelOptionsPreference | null) {
   try {
     if (value) localStorage.setItem(key, JSON.stringify(value));
     else localStorage.removeItem(key);
@@ -41,29 +43,34 @@ function storePreference(key: string, value: Preference | null) {
 }
 
 /** Browser-only choices; the ordinary send is the only gateway persistence boundary. */
-export function useSessionModelOptions({ sessionKey, preset, settings, open, disabled, storedValue }: {
+export function useSessionModelOptions({
+  sessionKey, preset, settings, open, temporary = false, temporaryEntries, storedValue,
+}: {
   sessionKey: string | null;
   preset: string;
   settings: SettingsPayload | null;
   open: boolean;
-  disabled: boolean;
+  temporary?: boolean;
+  temporaryEntries?: ModelOptionsEntries;
   storedValue?: SessionModelOptions;
 }) {
   const { client, token, webuiCapabilities } = useClient();
-  const enabled = !disabled && settings !== null && webuiCapabilities.includes("webui.model-options.v1");
+  const enabled = settings !== null && webuiCapabilities.includes("webui.model-options.v1");
   const host = client.preferenceScope;
   const key = preferenceKey(host, sessionKey);
-  const entries = useRef(new Map<string, Preference | null>());
-  const [, redraw] = useState(0);
-  if (!entries.current.has(key)) entries.current.set(key, readPreference(key));
-  const saved = entries.current.get(key);
+  const persisted = useRef(new Map<string, ModelOptionsPreference | null>());
+  const localTemporary = useRef<ModelOptionsEntries>(new Map());
+  // Temporary choices live in an app-level map so navigation keeps them, but never in storage.
+  const entries = temporary ? (temporaryEntries ?? localTemporary.current) : persisted.current;
+  if (!temporary && !entries.has(key)) entries.set(key, readPreference(key));
+  const saved = entries.get(key) ?? null;
   const localOptions = saved?.preset === preset ? saved.options : undefined;
   const configuration = settings?.model_presets.find((entry) => entry.name === preset);
   const capability = configuration?.model_options;
   const allowedEfforts = configuration?.allowed_reasoning_efforts;
   const hasExplicitEfforts = allowedEfforts !== undefined && allowedEfforts !== null;
   const value = normalizeOptions(localOptions ?? storedValue ?? INHERIT, allowedEfforts);
-  const pending = useRef(new Map<string, Preference | null>());
+  const pending = useRef(new Map<string, ModelOptionsPreference | null>());
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flush = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
@@ -71,13 +78,16 @@ export function useSessionModelOptions({ sessionKey, preset, settings, open, dis
     pending.current.forEach((entry, entryKey) => storePreference(entryKey, entry));
     pending.current.clear();
   }, []);
-  const remember = useCallback((entryKey: string, entry: Preference | null) => {
-    entries.current.set(entryKey, entry);
-    pending.current.set(entryKey, entry);
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(flush, 250);
+  const [, redraw] = useState(0);
+  const remember = useCallback((entryKey: string, entry: ModelOptionsPreference | null) => {
+    entries.set(entryKey, entry);
+    if (!temporary) {
+      pending.current.set(entryKey, entry);
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(flush, 250);
+    }
     redraw((revision) => revision + 1);
-  }, [flush]);
+  }, [entries, flush, temporary]);
   useEffect(() => {
     if (enabled && saved && saved.preset !== preset) remember(key, null);
   }, [enabled, key, preset, remember, saved]);
@@ -111,12 +121,13 @@ export function useSessionModelOptions({ sessionKey, preset, settings, open, dis
   const moveToSession = useCallback((target: string, sentValue: SessionModelOptions | undefined) => {
     if (!enabled || sessionKey || !sentValue) return;
     const targetKey = preferenceKey(host, target);
-    const targetChoice = entries.current.get(targetKey) ?? readPreference(targetKey);
+    const targetChoice = entries.get(targetKey)
+      ?? (temporary ? null : readPreference(targetKey));
     if (!targetChoice) remember(targetKey, { preset, options: sentValue });
     remember(key, null);
     // A completed draft must not be resurrected by a reload before the debounce fires.
-    flush();
-  }, [enabled, flush, host, key, preset, remember, sessionKey]);
+    if (!temporary) flush();
+  }, [enabled, entries, flush, host, key, preset, remember, sessionKey, temporary]);
 
   // The Gateway owns persisted options. Omission preserves them; null fields explicitly clear them.
   const sendValue = useCallback(

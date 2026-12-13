@@ -115,12 +115,13 @@ test("a long preset list scrolls without moving the model controls in a short vi
   await expect(page.getByRole("button", { name: "Example 12", exact: true })).toBeVisible();
 });
 
-test("Temporary Chats do not expose model option controls", async ({ page }) => {
+test("Temporary Chats expose the same model option controls as ordinary chats", async ({ page }) => {
   await page.goto("/browser/fixture.html?case=model-options&temporary");
   await page.getByRole("button", { name: "Default", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: "Switch model", exact: true })).toBeVisible();
-  await expect(page.getByRole("slider", { name: "Reasoning effort" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Fast", exact: true })).toHaveCount(0);
+  const dialog = page.getByRole("dialog", { name: "Switch model", exact: true });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("slider", { name: "Reasoning effort" })).toHaveAttribute("aria-valuetext", "medium");
+  await expect(dialog.getByRole("button", { name: "Fast", exact: true })).toBeVisible();
 });
 
 test("reselecting medium and choosing Ultrafast sends and remembers both concrete values", async ({ page }, testInfo) => {

@@ -11,7 +11,7 @@ import { FileActionsProvider } from "@/components/FileActions";
 import { createFilePreviewResource } from "@/lib/file-preview-resource";
 import { SessionHandleLabel } from "@/components/SessionHandleLabel";
 import { PromptNavigator } from "@/components/thread/PromptNavigator";
-import { useSessionModelOptions } from "@/hooks/useSessionModelOptions";
+import { useSessionModelOptions, type ModelOptionsEntries } from "@/hooks/useSessionModelOptions";
 import { usePromptHistory } from "@/hooks/usePromptHistory";
 import { ModelFallbackNotice } from "@/components/thread/ModelFallbackNotice";
 import { SandboxNotice } from "@/components/thread/SandboxNotice";
@@ -231,6 +231,8 @@ interface ThreadShellProps {
   title: string;
   temporary?: boolean;
   temporaryChatIds?: readonly string[];
+  temporaryModelOptions?: ModelOptionsEntries;
+  onTemporaryModelPresetChange?: (sessionKey: string, preset: string) => void;
   messageCache?: ThreadMessageCache;
   filePreviewStore?: FilePreviewStore;
   draftStore?: ComposerDraftStore;
@@ -391,6 +393,8 @@ export function ThreadShell({
   title,
   temporary = false,
   temporaryChatIds = [],
+  temporaryModelOptions,
+  onTemporaryModelPresetChange,
   messageCache,
   filePreviewStore,
   draftStore,
@@ -1023,15 +1027,18 @@ export function ThreadShell({
   const { data: modelOptionsData, select: selectModelOptions, reset: resetModelOptions,
     sendValue: selectedModelOptions, moveToSession: moveModelOptionsToSession } = useSessionModelOptions({
     sessionKey: session?.key ?? null, preset: activeModelPreset, settings,
-    open: modelMenuOpen, disabled: temporary, storedValue: session?.modelOptions,
+    open: modelMenuOpen, temporary, temporaryEntries: temporaryModelOptions,
+    storedValue: session?.modelOptions,
   });
   const handleModelPresetChange = useCallback((name: string) => {
     resetModelOptions(name);
     setLocalModelPreset(name);
+    // Keep the temporary summary on the chosen preset so returning restores these options.
+    if (temporary && session) onTemporaryModelPresetChange?.(session.key, name);
     if (chatId) {
       void client.sendSystemCommand(chatId, `/model ${name}`).catch(() => {});
     }
-  }, [chatId, client, resetModelOptions]);
+  }, [chatId, client, onTemporaryModelPresetChange, resetModelOptions, session, temporary]);
   const modelPresetOptions = useMemo(
     () => modelPresetOptionsFromSettings(settings),
     [settings],

@@ -210,8 +210,6 @@ def _has_forbidden_css_resource(css: str) -> bool:
 
 
 class _ResourceCheck(HTMLParser):
-    # textarea/title 中的标签字面量是文本，不是待加载的资源元素。
-    CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, "textarea", "title")
     _ATTRIBUTES = frozenset({"src", "href", "xlink:href", "action", "formaction", "poster"})
 
     def __init__(self) -> None:
@@ -250,7 +248,10 @@ class _ResourceCheck(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._check_attributes(tag, attrs)
-        if tag in {"script", "style"}:
+        if tag in {"textarea", "title"}:
+            # 标签内的标签字面量按文本处理，不参与资源检查。
+            self.set_cdata_mode(tag)
+        elif tag in {"script", "style"}:
             self._text_tag = tag
             self._text = []
 

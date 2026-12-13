@@ -84,7 +84,8 @@ function normalizeResourceUrl(value: string): string {
 }
 
 function isLocalResource(value: string): boolean {
-  return value.startsWith("#") && !value.includes("\\") && !/[\u0000-\u0020\u007f]/.test(value);
+  return value.startsWith("#") && !value.includes("\\")
+    && !Array.from(value).some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127);
 }
 
 function isImageResource(value: string): boolean {

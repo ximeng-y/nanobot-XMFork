@@ -72,6 +72,8 @@ def test_nested_example_crlf_and_unclosed_fence():
     ("<!DOCTYPE html><html><body>content</body></html>", "forbidden_wrapper"),
     ("<iframe src='data:text/html,a'></iframe>", "forbidden_tag"),
     ("<script src='https://cdn.example/script.js'></script>", "external_resource"),
+    ("<textarea>example</textarea><script src='https://cdn.example/script.js'></script>", "external_resource"),
+    ("<title>example</title><script src='https://cdn.example/script.js'></script>", "external_resource"),
     ("<link rel='stylesheet' href='https://cdn.example/style.css'>", "external_resource"),
     ("<img src='http://cdn.example/image.png'>", "external_resource"),
     ("<img src='/image.png'>", "external_resource"),
@@ -103,6 +105,7 @@ def test_static_valid_exact_utf8_limit_and_all_diagnostics():
         "<style>.icon { fill: url(#icon); } .cover { background: url(\"https://cdn.example/image.png\"); }</style>",
         "<div data-note=\"src='https://example.com'\">href='https://example.com'</div>",
         "<textarea><script src='https://cdn.example/example.js'></script></textarea>",
+        "<title><script src='https://cdn.example/example.js'></script></title>",
         "<template><a href='https://example.com'>source</a><img src='https://cdn.example/image.png'></template>",
     ]:
         assert validate_interactive_html_fragment(html) == ()

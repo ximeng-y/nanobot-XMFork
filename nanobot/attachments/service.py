@@ -59,6 +59,38 @@ class AttachmentPolicy:
         }
 
 
+@dataclass
+class _ReferenceIndex:
+    """只在本轮盘点中解析一次会话路径，供所有附件共用引用索引。"""
+
+    paths: dict[str, set[AttachmentReference]]
+    managed_ids: dict[str, set[AttachmentReference]]
+
+    @classmethod
+    def from_scan(cls, scan: AttachmentReferenceScan) -> _ReferenceIndex:
+        index = cls({}, {})
+        canonical_paths: dict[str, str] = {}
+        for session in scan.sessions.values():
+            reference = AttachmentReference(session.key, session.title)
+            for path in session.paths:
+                if path not in canonical_paths:
+                    canonical_paths[path] = _canonical_path(path)
+                index.paths.setdefault(canonical_paths[path], set()).add(reference)
+            for attachment_id in session.managed_ids:
+                index.managed_ids.setdefault(attachment_id, set()).add(reference)
+        return index
+
+    def references(
+        self, paths: set[str], managed_ids: set[str],
+    ) -> set[AttachmentReference]:
+        references: set[AttachmentReference] = set()
+        for path in paths:
+            references.update(self.paths.get(path, ()))
+        for attachment_id in managed_ids:
+            references.update(self.managed_ids.get(attachment_id, ()))
+        return references
+
+
 class AttachmentService:
     """组合引用盘点、文件归属和管理操作，不依赖 WebUI 或渠道运行时。"""
 
@@ -385,11 +417,12 @@ class AttachmentService:
     def reconcile(self) -> AttachmentReferenceScan:
         """登记可确认来源的旧文件并重算所有会话引用。"""
         scan = scan_session_references(self.sessions_root, data_dir=self.data_dir)
-        self._register_inventory(scan)
+        index = _ReferenceIndex.from_scan(scan)
+        self._register_inventory(scan, index)
         if not scan.complete:
             self._last_inventory = scan
             return scan
-        reference_map = self._reference_map(scan)
+        reference_map = self._reference_map(index)
         self.store.replace_references(reference_map)
         self.store.reconcile_statuses()
         self._last_inventory = scan
@@ -494,11 +527,13 @@ class AttachmentService:
                 return record
         return None
 
-    def _register_inventory(self, scan: AttachmentReferenceScan) -> None:
+    def _register_inventory(
+        self, scan: AttachmentReferenceScan, index: _ReferenceIndex,
+    ) -> None:
         self.protect_borrowed_sources([Path(path) for path in scan.borrowed_paths])
         protected = self.store.protected_paths()
         temporary = self._temporary_path_snapshot()
-        referenced_paths = {_canonical_path(path) for path in scan.paths}
+        referenced_paths = index.paths.keys()
         for path in self._candidate_files():
             canonical = _canonical_path(path)
             relative = self.store.relative_path(path, require_file=True)
@@ -510,9 +545,7 @@ class AttachmentService:
             source, name, kind, attachment_id = _classify_path(relative)
             if source is None:
                 continue
-            references = self._reference_values(
-                scan, {canonical}, set(),
-            )
+            references = index.references({canonical}, set())
             self.store.register(
                 name=name,
                 kind=kind,
@@ -523,9 +556,9 @@ class AttachmentService:
                 attachment_id=attachment_id,
                 initially_referenced=canonical in referenced_paths,
             )
-        self._register_generated_metadata(scan)
+        self._register_generated_metadata(index)
 
-    def _register_generated_metadata(self, scan: AttachmentReferenceScan) -> None:
+    def _register_generated_metadata(self, index: _ReferenceIndex) -> None:
         media_root = self.data_dir / "media"
         if not media_root.is_dir() or media_root.is_symlink():
             return
@@ -564,7 +597,7 @@ class AttachmentService:
             if existing is not None and existing.status != "deleted":
                 continue
             canonical = _canonical_path(image_path)
-            references = self._reference_values(scan, {canonical}, set())
+            references = index.references({canonical}, set())
             self.store.register(
                 name=image_path.name,
                 kind="image",
@@ -576,7 +609,7 @@ class AttachmentService:
                 metadata={**data, "inventory": True},
                 references=references,
                 attachment_id=f"gen_{artifact_id}",
-                initially_referenced=canonical in {_canonical_path(path) for path in scan.paths},
+                initially_referenced=canonical in index.paths,
             )
 
     def _candidate_files(self) -> list[Path]:
@@ -615,35 +648,21 @@ class AttachmentService:
         return any(file.relative_path in temporary for file in record.files)
 
     def _reference_map(
-        self, scan: AttachmentReferenceScan,
+        self, index: _ReferenceIndex,
     ) -> dict[str, set[AttachmentReference]]:
         mapping: dict[str, set[AttachmentReference]] = {}
-        for record in self.store.list_active():
-            references: set[AttachmentReference] = set()
+        records = self.store.list_active()
+        for record in records:
+            paths: set[str] = set()
             source_path = record.metadata.get("source_path")
-            source_canonical = (
-                _canonical_path(source_path)
-                if isinstance(source_path, str)
-                else None
-            )
+            if isinstance(source_path, str):
+                paths.add(_canonical_path(source_path))
             for file in record.files:
                 absolute = self.store.resolve_relative(file.relative_path)
-                canonical = _canonical_path(absolute)
-                for session in scan.sessions.values():
-                    if canonical in {_canonical_path(path) for path in session.paths}:
-                        references.add(AttachmentReference(session.key, session.title))
-            for session in scan.sessions.values():
-                if (
-                    record.id in session.managed_ids
-                    or (
-                        source_canonical is not None
-                        and source_canonical in {_canonical_path(path) for path in session.paths}
-                    )
-                ):
-                    references.add(AttachmentReference(session.key, session.title))
-            mapping[record.id] = references
+                paths.add(_canonical_path(absolute))
+            mapping[record.id] = index.references(paths, {record.id})
 
-        for record in self.store.list_active():
+        for record in records:
             source_paths = record.metadata.get("source_images")
             if record.source != "generated" or not isinstance(source_paths, list):
                 continue
@@ -655,19 +674,6 @@ class AttachmentService:
                 if source is not None:
                     mapping.setdefault(source.id, set()).update(session_refs)
         return mapping
-
-    def _reference_values(
-        self,
-        scan: AttachmentReferenceScan,
-        paths: set[str],
-        managed_ids: set[str],
-    ) -> list[AttachmentReference]:
-        references: list[AttachmentReference] = []
-        for session in scan.sessions.values():
-            session_paths = {_canonical_path(path) for path in session.paths}
-            if paths & session_paths or managed_ids & set(session.managed_ids):
-                references.append(AttachmentReference(session.key, session.title))
-        return references
 
     def _include_dependents(self, attachment_ids: list[str]) -> list[str]:
         expanded = list(dict.fromkeys(attachment_ids))

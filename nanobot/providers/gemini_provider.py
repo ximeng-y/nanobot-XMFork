@@ -12,7 +12,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -60,6 +60,13 @@ _FILTER_REASONS = frozenset({
     "IMAGE_SAFETY",
     "LANGUAGE",
 })
+
+_USAGE_COUNT_FIELDS = (
+    "promptTokenCount",
+    "candidatesTokenCount",
+    "cachedContentTokenCount",
+    "totalTokenCount",
+)
 
 
 class UnsupportedReasoningEffortError(ValueError):
@@ -125,7 +132,9 @@ def _inline_image(block: Mapping[str, Any]) -> dict[str, Any] | None:
     if block.get("type") != "image_url":
         return None
     container = block.get("image_url")
-    url = container.get("url") if isinstance(container, Mapping) else None
+    if not isinstance(container, Mapping):
+        return None
+    url = cast(Mapping[str, Any], container).get("url")
     if not isinstance(url, str):
         return None
     match = re.match(r"data:([^;,]+);base64,(.+)", url, re.DOTALL)
@@ -437,9 +446,7 @@ class GeminiProvider(LLMProvider):
             body["systemInstruction"] = {"parts": system_parts}
         body["contents"] = self._convert_contents(messages, model)
 
-        generation: dict[str, Any] = {}
-        if temperature is not None:
-            generation["temperature"] = temperature
+        generation: dict[str, Any] = {"temperature": temperature}
         if max_tokens:
             generation["maxOutputTokens"] = max(1, int(max_tokens))
         explicit_generation = explicit.pop("generationConfig", None)
@@ -506,22 +513,33 @@ class GeminiProvider(LLMProvider):
         return ("".join(texts) or None, "".join(thoughts) or None, tool_calls)
 
     @staticmethod
-    def _usage(metadata: Any) -> LLMUsage | None:
+    def _merge_usage_counts(counts: dict[str, int], metadata: Any) -> None:
+        """按字段覆盖累计值；缺失或无效字段保留之前已收到的计数。"""
         if not isinstance(metadata, Mapping):
-            return None
+            return
         data = cast(Mapping[str, Any], metadata)
-        prompt = data.get("promptTokenCount")
-        candidates = data.get("candidatesTokenCount")
-        if not _is_count(prompt) or not _is_count(candidates):
+        for key in _USAGE_COUNT_FIELDS:
+            value = data.get(key)
+            if _is_count(value):
+                counts[key] = cast(int, value)
+
+    @classmethod
+    def _usage(cls, metadata: Any) -> LLMUsage | None:
+        counts: dict[str, int] = {}
+        cls._merge_usage_counts(counts, metadata)
+        return cls._usage_from_counts(counts)
+
+    @staticmethod
+    def _usage_from_counts(counts: Mapping[str, int]) -> LLMUsage | None:
+        prompt = counts.get("promptTokenCount")
+        candidates = counts.get("candidatesTokenCount")
+        if prompt is None or candidates is None:
             return None
-        cached = data.get("cachedContentTokenCount")
-        total = data.get("totalTokenCount")
-        cache_read = cached if _is_count(cached) else None
         return LLMUsage.reported(
-            input_tokens=cast(int, prompt),
-            output_tokens=cast(int, candidates),
-            total_tokens=total if _is_count(total) else None,
-            cache_read_tokens=cache_read,
+            input_tokens=prompt,
+            output_tokens=candidates,
+            total_tokens=counts.get("totalTokenCount"),
+            cache_read_tokens=counts.get("cachedContentTokenCount"),
             cache_write_tokens=None,
         )
 
@@ -711,7 +729,7 @@ class GeminiProvider(LLMProvider):
         texts: list[str] = []
         thoughts: list[str] = []
         finish_raw: str | None = None
-        usage: LLMUsage | None = None
+        usage_counts: dict[str, int] = {}
         blocked = False
         try:
             async with client.stream(
@@ -735,7 +753,7 @@ class GeminiProvider(LLMProvider):
                     )
                     metadata = payload.get("usageMetadata")
                     if isinstance(metadata, Mapping):
-                        usage = self._usage(metadata) or usage
+                        self._merge_usage_counts(usage_counts, metadata)
                     feedback = payload.get("promptFeedback")
                     if (
                         candidate is None and isinstance(feedback, Mapping)
@@ -775,8 +793,17 @@ class GeminiProvider(LLMProvider):
         except httpx.HTTPError as exc:
             return self._error_response_from_exception(exc)
 
+        usage = self._usage_from_counts(usage_counts)
         if blocked and not parts:
             return LLMResponse(content=None, finish_reason="content_filter", usage=usage)
+        if finish_raw is None:
+            return LLMResponse(
+                content="Error calling LLM: Gemini stream ended before a finish reason was received.",
+                finish_reason="error",
+                error_kind="connection",
+                error_should_retry=True,
+                usage=usage,
+            )
 
         _, _, tool_calls = self._project_parts(parts)
         finish_reason = self._finish_reason(finish_raw, tool_calls)
@@ -818,7 +845,7 @@ def _is_tool_group(content: Mapping[str, Any]) -> bool:
 
 async def _iter_sse_payloads(
     response: httpx.Response, idle_timeout_s: float,
-) -> Any:
+) -> AsyncIterator[dict[str, Any]]:
     """按空行切分 SSE 事件，只解析 data 行。
 
     空闲超时按网络读取衡量：任何一行到达都会重置等待，因此长时间但持续

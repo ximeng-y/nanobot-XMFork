@@ -86,28 +86,17 @@ def content_parts(content: Mapping[str, Any]) -> list[dict[str, Any]]:
     return _native_parts(content) or []
 
 
-def _part_is_empty(part: Mapping[str, Any]) -> bool:
-    """A signature-only or blank text block carries no answer of its own."""
-    if isinstance(part.get("functionCall"), Mapping):
-        return False
-    if isinstance(part.get("inlineData"), Mapping):
-        return False
-    text = part.get("text")
-    return not isinstance(text, str) or not text.strip()
-
-
 def replay_has_payload(value: object) -> bool:
-    """Whether a stored replay envelope carries a non-empty native answer.
+    """Whether a stored replay envelope carries native model parts to preserve.
 
-    Only the protocol this project produced is accepted: an arbitrary truthy
-    mapping must not make an otherwise empty final reply look successful.
-    Signature-only trailing blocks stay stored but do not qualify.
+    Only the protocol this project produced is accepted. A signature-only
+    trailing block is still real native output and must round-trip; whether a
+    final reply has a visible answer remains the runner's decision.
     """
     replay = ProviderReplay.from_record(value)
     if replay is None or replay.protocol != GEMINI_GENERATE_CONTENT:
         return False
-    parts = _native_parts(replay.content)
-    return parts is not None and any(not _part_is_empty(part) for part in parts)
+    return _native_parts(replay.content) is not None
 
 
 def message_has_replay(message: Mapping[str, Any]) -> bool:

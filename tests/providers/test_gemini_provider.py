@@ -264,6 +264,10 @@ def test_response_keeps_native_parts_and_usage() -> None:
     assert message_has_replay({"provider_replay": response.provider_replay.to_record()})
 
 
+def test_signature_only_native_part_still_saves_as_replay() -> None:
+    assert message_has_replay(_replay_message({"text": "", "thoughtSignature": "S"}))
+
+
 def test_missing_cache_count_stays_unreported() -> None:
     provider = _provider()
     response = provider._response_from_payload({
@@ -338,6 +342,114 @@ async def test_stream_reads_sse_events_and_keeps_signature_only_tail() -> None:
     assert json.loads(json.dumps(response.provider_replay.to_record()))["content"]["parts"][-1] == {
         "text": "", "thoughtSignature": "S",
     }
+
+
+@pytest.mark.asyncio
+async def test_stream_without_finish_reason_fails_without_replay_or_tools() -> None:
+    provider = _provider()
+    body = (
+        "data: " + json.dumps({
+            "candidates": [{"content": {"parts": [
+                {"text": "partial"},
+                {"functionCall": {"name": "read_file", "args": {"path": "a"}}},
+            ]}}],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
+        }) + "\n\n"
+    ).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider._client = client
+        response = await provider.chat_stream(
+            [{"role": "user", "content": "hi"}], model="gemini-3-pro",
+        )
+    assert response.finish_reason == "error"
+    assert response.error_kind == "connection"
+    assert response.error_should_retry is True
+    assert response.tool_calls == []
+    assert response.provider_replay is None
+    assert response.usage is not None and response.usage.input_tokens == 5
+
+
+@pytest.mark.asyncio
+async def test_stream_usage_merges_fields_across_frames() -> None:
+    provider = _provider()
+    frames = [
+        {
+            "candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 1,
+                "cachedContentTokenCount": 80,
+            },
+        },
+        {
+            "candidates": [{
+                "content": {"parts": [{"text": "!"}]}, "finishReason": "STOP",
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 101,
+                "candidatesTokenCount": 20,
+                "totalTokenCount": 121,
+            },
+        },
+        {"usageMetadata": {"cachedContentTokenCount": 90, "totalTokenCount": 130}},
+    ]
+    body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider._client = client
+        response = await provider.chat_stream(
+            [{"role": "user", "content": "hi"}], model="gemini-3-pro",
+        )
+    assert response.usage is not None
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (101, 20)
+    assert response.usage.cache_read_tokens == 90
+    assert response.usage.total_tokens == 130
+
+
+@pytest.mark.asyncio
+async def test_stream_usage_explicit_zero_overrides_cache_count() -> None:
+    provider = _provider()
+    frames = [
+        {
+            "candidates": [{
+                "content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP",
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 2,
+                "cachedContentTokenCount": 8,
+                "totalTokenCount": 12,
+            },
+        },
+        {
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 2,
+                "cachedContentTokenCount": 0,
+                "totalTokenCount": 12,
+            },
+        },
+    ]
+    body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider._client = client
+        response = await provider.chat_stream(
+            [{"role": "user", "content": "hi"}], model="gemini-3-pro",
+        )
+    assert response.usage is not None
+    assert response.usage.cache_read_tokens == 0
+    assert response.usage.total_tokens == 12
 
 
 @pytest.mark.asyncio

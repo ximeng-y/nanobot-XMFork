@@ -2135,7 +2135,7 @@ describe("App layout", () => {
       title: "Stored title", preview: "Original preview",
     }];
     const sidebarState: SidebarStatePayload = {
-      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [], bot_order: [],
       title_overrides: { [key]: "推特大战场" }, project_name_overrides: {},
       tags_by_key: {}, collapsed_groups: {}, workbench: { version: 1, tabs: {} },
       view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
@@ -3335,6 +3335,7 @@ describe("App layout", () => {
       pinned_keys: ["websocket:chat-b", "websocket:deleted"],
       archived_keys: ["websocket:deleted"],
       session_order: ["websocket:chat-a", "websocket:chat-b", "websocket:deleted"],
+      bot_order: [],
       title_overrides: {
         "websocket:chat-a": "Saved A", "websocket:chat-b": "Saved B", "websocket:deleted": "Old topic",
       },

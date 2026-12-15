@@ -1,9 +1,11 @@
-import { Globe2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Globe2 } from "lucide-react";
 import { useMemo } from "react";
 
-import { ActivityStep, type ActivityStepTone } from "@/components/thread/activity/ActivityStep";
+import { ActivityStep, type ActivityDisclosure, type ActivityStepTone } from "@/components/thread/activity/ActivityStep";
+import { formControlFocusClassName } from "@/components/ui/form-control";
 import { useLogoFallback } from "@/hooks/useLogoFallback";
 import { browserSafeFaviconUrls } from "@/lib/provider-brand";
+import { cn } from "@/lib/utils";
 
 interface WebActivityRowProps {
   title: string;
@@ -12,6 +14,8 @@ interface WebActivityRowProps {
   displayUrl: string;
   active?: boolean;
   tone?: ActivityStepTone;
+  /** The row itself stays a link, so the disclosure gets its own trailing control. */
+  disclosure?: ActivityDisclosure;
 }
 
 export function WebActivityRow({
@@ -21,6 +25,7 @@ export function WebActivityRow({
   displayUrl,
   active = false,
   tone = active ? "active" : "neutral",
+  disclosure,
 }: WebActivityRowProps) {
   return (
     <ActivityStep
@@ -45,6 +50,25 @@ export function WebActivityRow({
         </a>
       )}
       contentClassName="overflow-hidden"
+      trailing={disclosure ? (
+        <button
+          type="button"
+          data-testid="activity-details-toggle"
+          data-thread-disclosure=""
+          aria-expanded={disclosure.expanded}
+          aria-controls={disclosure.controlsId}
+          onClick={disclosure.onActivate}
+          className={cn(
+            "touch-target grid place-items-center rounded-sm text-muted-foreground/60",
+            "transition-colors media-hover:hover:text-muted-foreground",
+            formControlFocusClassName,
+          )}
+        >
+          {disclosure.expanded
+            ? <ChevronDown className="h-3.5 w-3.5" aria-hidden />
+            : <ChevronRight className="h-3.5 w-3.5" aria-hidden />}
+        </button>
+      ) : undefined}
     />
   );
 }

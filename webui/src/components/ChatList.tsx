@@ -9,12 +9,13 @@ import {
   useRef,
   useState,
 } from "react";
-import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent, ReactNode } from "react";
 import {
   Archive,
   ArchiveRestore,
   AlertTriangle,
   ChevronDown,
+  GripVertical,
   ListChecks,
   MessageCircleDashed,
   MoreHorizontal,
@@ -32,6 +33,7 @@ import {
   Unplug,
   X,
 } from "lucide-react";
+import { useBotGroupDrag } from "@/hooks/useBotGroupDrag";
 import { useSidebarGroupMotion } from "@/hooks/useSidebarGroupMotion";
 import { useTranslation } from "react-i18next";
 
@@ -71,6 +73,7 @@ import {
   shouldGroupSessionsByBot,
   visibleSessionsForGroup,
   type ChatGroupLabels,
+  type SessionGroup,
 } from "@/lib/chat-groups";
 import type { BotSummary } from "@/lib/bots-types";
 import { deriveTemporaryChatTitle } from "@/lib/temporary-chat";
@@ -82,6 +85,7 @@ import {
   writeDraggedSession,
 } from "@/lib/session-drag";
 import { cn } from "@/lib/utils";
+import { formControlFocusClassName } from "@/components/ui/form-control";
 import type { ChatSummary, SidebarDensity, SidebarSortMode } from "@/lib/types";
 
 const INITIAL_VISIBLE_SESSIONS = 160;
@@ -284,6 +288,8 @@ interface ChatListProps {
   pinnedPaneKeys?: string[];
   archivedPaneKeys?: string[];
   sessionOrder?: string[];
+  botOrder?: string[];
+  onReorderBots?: (botIds: string[]) => void;
   titleOverrides?: Record<string, string>;
   projectNameOverrides?: Record<string, string>;
   collapsedGroups?: Record<string, boolean>;
@@ -330,6 +336,8 @@ export const ChatList = memo(function ChatList({
   pinnedPaneKeys = [],
   archivedPaneKeys = [],
   sessionOrder = [],
+  botOrder = [],
+  onReorderBots,
   titleOverrides = {},
   projectNameOverrides = {},
   collapsedGroups = {},
@@ -491,6 +499,7 @@ export const ChatList = memo(function ChatList({
       titleOverrides,
       projectNameOverrides,
       sessionOrder,
+      botOrder,
       showArchived,
       sort,
       defaultWorkspacePath,
@@ -499,6 +508,7 @@ export const ChatList = memo(function ChatList({
     [
       archivedKeys,
       bots,
+      botOrder,
       labels,
       pinnedKeys,
       sessions,
@@ -514,6 +524,42 @@ export const ChatList = memo(function ChatList({
     () => limitGroups(groups, visibleLimit, activeKey, collapsedGroups),
     [activeKey, collapsedGroups, groups, visibleLimit],
   );
+  // Only live Bot groups take part in the drag order; pinned, project,
+  // archived and deleted-Bot groups keep their place.
+  const sortableBotIds = useMemo(
+    () => groups.flatMap((group) => (
+      group.kind === "bot" && group.botId && !group.botDeleted ? [group.botId] : []
+    )),
+    [groups],
+  );
+  const botDrag = useBotGroupDrag({
+    containerRef: scrollViewportRef,
+    botIds: sortableBotIds,
+    disabled: !onReorderBots || deleteSelectionMode || sortableBotIds.length < 2,
+    onReorder: (ids) => onReorderBots?.(ids),
+  });
+  const displayGroups = useMemo(() => {
+    const order = botDrag.previewOrder;
+    if (!order) return limitedGroups;
+    const rank = new Map(order.map((botId, index) => [botId, index]));
+    const slots: number[] = [];
+    const botGroups: SessionGroup[] = [];
+    limitedGroups.forEach((group, index) => {
+      if (group.kind === "bot" && group.botId && !group.botDeleted) {
+        slots.push(index);
+        botGroups.push(group);
+      }
+    });
+    if (botGroups.length < 2) return limitedGroups;
+    botGroups.sort(
+      (a, b) => (rank.get(a.botId ?? "") ?? order.length) - (rank.get(b.botId ?? "") ?? order.length),
+    );
+    const next = [...limitedGroups];
+    slots.forEach((slot, index) => {
+      next[slot] = botGroups[index];
+    });
+    return next;
+  }, [botDrag.previewOrder, limitedGroups]);
   const totalSessionCount = useMemo(
     () => groups.reduce(
       (total, group) =>
@@ -700,7 +746,11 @@ export const ChatList = memo(function ChatList({
   const allSelectedArchived = selectedArchiveKeys.length > 0
     && selectedArchiveKeys.every((key) => archivedPanes.has(key) || archived.has(key));
   return (
-    <div ref={scrollViewportRef} className="sidebar-scroll-fade sidebar-scrollbar h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain pb-2">
+    <div
+      ref={scrollViewportRef}
+      {...botDrag.listProps}
+      className="sidebar-scroll-fade sidebar-scrollbar h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain pb-2"
+    >
       {listHeader}
       <SidebarSelectionHighlight
         scope="chats"
@@ -774,7 +824,7 @@ export const ChatList = memo(function ChatList({
             onClose={onCloseTemporaryChat}
           />
         ) : null}
-        {limitedGroups.map((group, index) => {
+        {displayGroups.map((group, index) => {
           const foldableChatsGroup = isFoldableChatsGroup(group);
           const foldedChatsGroup = isFoldedChatsGroup(group, collapsedGroups);
           const visibleSessions = visibleSessionsForGroup(
@@ -819,6 +869,11 @@ export const ChatList = memo(function ChatList({
                       count={group.sessionCount ?? group.sessions.length}
                       collapsed={groupCollapsed}
                       deletedLabel={deletedBotLabel}
+                      draggable={Boolean(onReorderBots) && !deleteSelectionMode
+                        && !group.botDeleted && sortableBotIds.length > 1}
+                      dragging={group.botId === botDrag.draggingBotId}
+                      onDragStart={(event) => botDrag.start(event, group.botId ?? "")}
+                      onMoveBy={(delta) => botDrag.move(group.botId ?? "", delta)}
                       onToggle={() => toggleProjectGroup(group.id)}
                       onNewChat={
                         group.botId && !group.botDeleted && onNewChatWithBot
@@ -1868,6 +1923,10 @@ function BotGroupHeader({
   deletedLabel,
   onToggle,
   onNewChat,
+  draggable,
+  dragging,
+  onDragStart,
+  onMoveBy,
 }: {
   label: string;
   botId: string;
@@ -1884,6 +1943,12 @@ function BotGroupHeader({
   deletedLabel: string;
   onToggle: () => void;
   onNewChat?: () => void;
+  /** Whether this Bot takes part in the drag order. */
+  draggable?: boolean;
+  dragging?: boolean;
+  onDragStart?: (event: PointerEvent<HTMLElement>) => void;
+  /** Keyboard equivalent of a drag, used by the handle's arrow keys. */
+  onMoveBy?: (delta: number) => void;
 }) {
   const { t } = useTranslation();
   const disclosureLabel = `${label} (${count})`;
@@ -1892,8 +1957,33 @@ function BotGroupHeader({
       data-sidebar-bot-group-header={botId}
       data-bot-deleted={deleted ? "true" : undefined}
       data-bot-locked={locked ? "true" : undefined}
-      className="group flex min-h-8 min-w-0 items-center gap-1 rounded-control px-2 text-[13px] leading-5 text-sidebar-content"
+      data-bot-sort-surface={draggable ? botId : undefined}
+      data-bot-dragging={dragging ? "true" : undefined}
+      className={cn(
+        "group flex min-h-8 min-w-0 items-center gap-1 rounded-control px-2 text-[13px] leading-5 text-sidebar-content",
+        dragging && "relative z-10 shadow-sm ring-1 ring-sidebar-border",
+      )}
     >
+      {draggable ? (
+        <button
+          type="button"
+          aria-label={t("sidebar.botDragHandle", { bot: label })}
+          data-testid={`bot-drag-handle-${botId}`}
+          onPointerDown={onDragStart}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+            event.preventDefault();
+            onMoveBy?.(event.key === "ArrowUp" ? -1 : 1);
+          }}
+          className={cn(
+            "touch-target sidebar-action-trigger -ms-1 grid h-6 w-3.5 shrink-0 cursor-grab touch-none select-none place-items-center rounded-sm text-sidebar-muted-foreground/60 opacity-0 active:cursor-grabbing",
+            "transition-opacity media-hover:group-hover:opacity-100 focus-visible:opacity-100",
+            formControlFocusClassName,
+          )}
+        >
+          <GripVertical className="h-3.5 w-3.5" aria-hidden />
+        </button>
+      ) : null}
       <HoverHint
         side="top"
         align="start"

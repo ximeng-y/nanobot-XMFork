@@ -1,5 +1,4 @@
-import { ChevronDown, ChevronRight } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { cn } from "@/lib/utils";
@@ -9,11 +8,12 @@ import { isSensitiveShellOption, redactActivityText, redactShellCommand } from "
 
 interface ToolCallDetailsProps {
   event?: ToolProgressEvent;
+  /** Section heading when several calls expand together under one row. */
   callIndex?: number;
   callCount?: number;
   className?: string;
   expanded?: boolean;
-  onExpandedChange?: (expanded: boolean) => void;
+  id?: string;
 }
 
 interface DetailSection {
@@ -23,83 +23,65 @@ interface DetailSection {
   error?: boolean;
 }
 
+/**
+ * Expanded Arguments / Result / Error panel of one tool call.
+ *
+ * The caller owns the disclosure trigger: a tool activity row is itself the
+ * button, so this component only renders the content of the expanded state.
+ */
 export function ToolCallDetails({
   event,
   callIndex = 1,
   callCount = 1,
   className,
-  expanded: controlledExpanded,
-  onExpandedChange,
+  expanded = false,
+  id,
 }: ToolCallDetailsProps) {
   const { t } = useTranslation();
-  const detailsId = useId();
-  const [localExpanded, setLocalExpanded] = useState(false);
-  const expanded = controlledExpanded ?? localExpanded;
   const sections = useMemo(
     () => (expanded && event ? toolDetailSections(event, t) : []),
     [event, expanded, t],
   );
-  if (!event || !hasToolDetail(event)) return null;
+  if (!expanded || !event || !hasToolDetail(event)) return null;
 
   const label = callCount > 1
     ? t("message.toolCallDetails", { index: callIndex, defaultValue: "Call {{index}} details" })
-    : t("message.toolDetails", { defaultValue: "Details" });
+    : undefined;
 
   return (
     <div className={cn("ms-[1.625rem] min-w-0", className)} data-tool-call-details>
-      <button
-        type="button"
-        data-thread-disclosure=""
-        data-tool-call-details-toggle
-        data-testid="tool-call-details-toggle"
-        className="touch-target inline-flex min-h-7 items-center gap-1 rounded-sm text-[12px] text-muted-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        aria-expanded={expanded}
-        aria-controls={detailsId}
-        onClick={() => {
-          const next = !expanded;
-          if (controlledExpanded !== undefined) {
-            onExpandedChange?.(next);
-          } else {
-            setLocalExpanded(next);
-          }
-        }}
+      <div
+        id={id}
+        data-testid="tool-call-details"
+        className="mt-1 max-h-[min(16rem,50vh)] overflow-y-auto overscroll-contain rounded-md border border-border/70 bg-muted/20 px-2.5 py-2"
       >
-        {expanded
-          ? <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden />
-          : <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden />}
-        <span>{label}</span>
-      </button>
-      {expanded ? (
-        <div
-          id={detailsId}
-          data-testid="tool-call-details"
-          className="mt-1 max-h-[min(16rem,50vh)] overflow-y-auto overscroll-contain rounded-md border border-border/70 bg-muted/20 px-2.5 py-2"
-        >
-          <div className="flex min-w-0 flex-col gap-2">
-            {sections.map((section) => (
-              <section key={section.key} data-tool-detail-section={section.key}>
-                <div className={cn(
-                  "mb-0.5 text-[11px] font-medium text-muted-foreground",
-                  section.error && "text-destructive",
-                )}>
-                  {section.label}
-                </div>
-                <pre className={cn(
-                  "m-0 min-w-0 whitespace-pre-wrap break-words font-mono text-[12px] leading-5 text-foreground/85",
-                  section.error && "text-destructive",
-                )}>
-                  {section.value}
-                </pre>
-              </section>
-            ))}
-          </div>
+        <div className="flex min-w-0 flex-col gap-2">
+          {label ? (
+            <div className="text-[11px] font-medium text-muted-foreground">{label}</div>
+          ) : null}
+          {sections.map((section) => (
+            <section key={section.key} data-tool-detail-section={section.key}>
+              <div className={cn(
+                "mb-0.5 text-[11px] font-medium text-muted-foreground",
+                section.error && "text-destructive",
+              )}>
+                {section.label}
+              </div>
+              <pre className={cn(
+                "m-0 min-w-0 whitespace-pre-wrap break-words font-mono text-[12px] leading-5 text-foreground/85",
+                section.error && "text-destructive",
+              )}>
+                {section.value}
+              </pre>
+            </section>
+          ))}
         </div>
-      ) : null}
+      </div>
     </div>
   );
 }
 
-function hasToolDetail(event: ToolProgressEvent): boolean {
+export function hasToolDetail(event: ToolProgressEvent): boolean {
   return hasOwn(event, "arguments")
     || hasOwn(event, "result")
     || hasOwn(event, "error")

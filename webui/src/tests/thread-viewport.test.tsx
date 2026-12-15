@@ -390,7 +390,7 @@ describe("ThreadViewport", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
-    const disclosure = screen.getByTestId("tool-call-details-toggle");
+    const disclosure = screen.getByTestId("activity-line");
     expect(disclosure).toHaveAttribute("data-thread-disclosure", "");
     takeUserControl.mockClear();
 

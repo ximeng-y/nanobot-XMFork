@@ -19,7 +19,7 @@ import { useTranslation } from "react-i18next";
 
 import { MarkdownText } from "@/components/MarkdownText";
 import { cliAppInitials, mcpPresetInitials } from "@/components/CliAppMentionText";
-import { ActivityStep } from "@/components/thread/activity/ActivityStep";
+import { ActivityStep, type ActivityDisclosure } from "@/components/thread/activity/ActivityStep";
 import { coalesceActivityMessages } from "@/components/thread/activity/activity-message-model";
 import {
   compactActivityPath,
@@ -42,7 +42,8 @@ import { ReasoningRow } from "@/components/thread/activity/ReasoningRow";
 import { compactReasoningPreview } from "@/components/thread/activity/reasoning-preview";
 import { describeMcpActivity } from "@/components/thread/activity/mcp-activity-model";
 import { ThinkingReasoningShell } from "@/components/thread/activity/ThinkingReasoningShell";
-import { ToolCallDetails } from "@/components/thread/activity/ToolCallDetails";
+import { hasToolDetail, ToolCallDetails } from "@/components/thread/activity/ToolCallDetails";
+import { useActivityDisclosure } from "@/components/thread/activity/useActivityDisclosure";
 import { WebActivityRow } from "@/components/thread/activity/WebActivityRow";
 import {
   describeTraceLine,
@@ -670,17 +671,11 @@ function ActivityTraceList({
     if (!genericEntries.length) return;
     const first = genericEntries[0];
     items.push(
-      <Fragment key={`generic-tool:${first.item.trace.groupKey}:${first.key}`}>
-        <GenericToolRun items={genericEntries.map(({ item }) => item)} />
-        {genericEntries.map(({ entry, key }, index) => (
-          <ToolCallDetails
-            key={`details:${key}`}
-            event={entry.event}
-            callIndex={index + 1}
-            callCount={genericEntries.length}
-          />
-        ))}
-      </Fragment>,
+      <GenericToolRunGroup
+        key={`generic-tool:${first.item.trace.groupKey}:${first.key}`}
+        items={genericEntries.map(({ item }) => item)}
+        events={genericEntries.map(({ entry }) => entry.event)}
+      />,
     );
     genericEntries = [];
   };
@@ -897,10 +892,12 @@ function ActivityTraceTimeline({
     if (webSearchRun) {
       flushNormalEntries();
       items.push(
-        <Fragment key={`${message.id}:web-search:${entry.key}`}>
-          <WebSearchRun run={webSearchRun} turnActive={active} />
-          <ToolCallDetails key={`${entry.key}:details`} event={entry.event} />
-        </Fragment>,
+        <WebSearchTraceRow
+          key={`${message.id}:web-search:${entry.key}`}
+          run={webSearchRun}
+          turnActive={active}
+          event={entry.event}
+        />,
       );
       return;
     }
@@ -911,14 +908,13 @@ function ActivityTraceTimeline({
     if (cliRun) {
       flushNormalEntries();
       items.push(
-        <Fragment key={`${message.id}:cli:${entry.key}`}>
-          <CliRunGroup
-            runs={[cliRun]}
-            active={active}
-            cliAppsByName={cliAppsByName}
-          />
-          <ToolCallDetails key={`${entry.key}:details`} event={entry.event} />
-        </Fragment>,
+        <CliTraceRow
+          key={`${message.id}:cli:${entry.key}`}
+          run={cliRun}
+          active={active}
+          app={cliAppsByName.get(cliRun.name.toLowerCase())}
+          event={entry.event}
+        />,
       );
       return;
     }
@@ -929,14 +925,13 @@ function ActivityTraceTimeline({
     if (mcpRun) {
       flushNormalEntries();
       items.push(
-        <Fragment key={`${message.id}:mcp:${entry.key}`}>
-          <McpRunGroup
-            runs={[mcpRun]}
-            active={active}
-            mcpPresetsByName={mcpPresetsByName}
-          />
-          <ToolCallDetails key={`${entry.key}:details`} event={entry.event} />
-        </Fragment>,
+        <McpTraceRow
+          key={`${message.id}:mcp:${entry.key}`}
+          run={mcpRun}
+          active={active}
+          preset={mcpPresetsByName.get(mcpRun.presetName.toLowerCase())}
+          event={entry.event}
+        />,
       );
       return;
     }
@@ -1025,6 +1020,13 @@ function ExecSessionRow({
   const commands = useContext(ExecSessionCommandsContext);
   const id = toolEventArguments(event).session_id;
   const model = describeExecSession(event, turnActive, typeof id === "string" ? commands.get(id) : undefined, t);
+  const hasDetails = showDetails && hasToolDetail(event);
+  const disclosure = useActivityDisclosure(
+    hasDetails,
+    detailsExpanded === undefined
+      ? undefined
+      : { expanded: detailsExpanded, onChange: onDetailsExpandedChange ?? (() => {}) },
+  );
   return (
     <>
       <ActivityStep
@@ -1033,14 +1035,13 @@ function ExecSessionRow({
         tone={model.tone}
         label={formatActivityTarget(t, model.label, model.detail)}
         detail={[model.observation, model.aside].filter(Boolean).join(" · ")}
+        disclosure={disclosure}
       />
-      {showDetails ? (
-        <ToolCallDetails
-          event={event}
-          expanded={detailsExpanded}
-          onExpandedChange={onDetailsExpandedChange}
-        />
-      ) : null}
+      <ToolCallDetails
+        event={event}
+        expanded={disclosure?.expanded ?? false}
+        id={disclosure?.controlsId}
+      />
     </>
   );
 }
@@ -1062,6 +1063,7 @@ function ActivityTraceRow({
   const status = state?.status ?? (active ? "running" : "done");
   const trace = describeTraceLine(line, status, t, state?.result);
   const rowActive = status === "running" && active;
+  const disclosure = useActivityDisclosure(showDetails && event !== undefined && hasToolDetail(event));
   const Icon = trace.icon === "clock" ? Clock3 : (trace.kind === "search"
     ? WebSearchIcon
     : trace.kind === "done"
@@ -1079,8 +1081,13 @@ function ActivityTraceRow({
           displayUrl={trace.detail}
           active={rowActive}
           tone={status === "error" ? "error" : status === "done" ? "success" : "active"}
+          disclosure={disclosure}
         />
-        {showDetails ? <ToolCallDetails event={event} /> : null}
+        <ToolCallDetails
+          event={event}
+          expanded={disclosure?.expanded ?? false}
+          id={disclosure?.controlsId}
+        />
       </>
     );
   }
@@ -1093,8 +1100,112 @@ function ActivityTraceRow({
         label={trace.kind === "search" ? trace.label : formatActivityTarget(t, trace.label, trace.detail)}
         detail={trace.kind === "search" ? trace.detail : trace.aside}
         labelClassName={trace.kind === "search" && trace.detail ? "max-w-[50%]" : undefined}
+        disclosure={disclosure}
       />
-      {showDetails ? <ToolCallDetails event={event} /> : null}
+      <ToolCallDetails
+        event={event}
+        expanded={disclosure?.expanded ?? false}
+        id={disclosure?.controlsId}
+      />
+    </>
+  );
+}
+
+/** One aggregated generic row expands every call it stands for. */
+function GenericToolRunGroup({
+  items,
+  events,
+}: {
+  items: GenericToolRunItem[];
+  events: Array<ToolProgressEvent | undefined>;
+}) {
+  const disclosures = events.filter(
+    (event): event is ToolProgressEvent => event !== undefined && hasToolDetail(event),
+  );
+  const disclosure = useActivityDisclosure(disclosures.length > 0);
+  return (
+    <>
+      <GenericToolRun items={items} disclosure={disclosure} />
+      {disclosures.map((event, index) => (
+        <ToolCallDetails
+          key={event.call_id ?? `index:${index}`}
+          event={event}
+          expanded={disclosure?.expanded ?? false}
+          id={index === 0 ? disclosure?.controlsId : undefined}
+          callIndex={index + 1}
+          callCount={disclosures.length}
+        />
+      ))}
+    </>
+  );
+}
+
+function WebSearchTraceRow({
+  run,
+  turnActive,
+  event,
+}: {
+  run: Parameters<typeof WebSearchRun>[0]["run"];
+  turnActive: boolean;
+  event?: ToolProgressEvent;
+}) {
+  const disclosure = useActivityDisclosure(event !== undefined && hasToolDetail(event));
+  return (
+    <>
+      <WebSearchRun run={run} turnActive={turnActive} disclosure={disclosure} />
+      <ToolCallDetails
+        event={event}
+        expanded={disclosure?.expanded ?? false}
+        id={disclosure?.controlsId}
+      />
+    </>
+  );
+}
+
+function CliTraceRow({
+  run,
+  active,
+  app,
+  event,
+}: {
+  run: CliRunSummary;
+  active: boolean;
+  app?: CliAppInfo;
+  event?: ToolProgressEvent;
+}) {
+  const disclosure = useActivityDisclosure(event !== undefined && hasToolDetail(event));
+  return (
+    <>
+      <CliRunRow run={run} active={active} app={app} disclosure={disclosure} />
+      <ToolCallDetails
+        event={event}
+        expanded={disclosure?.expanded ?? false}
+        id={disclosure?.controlsId}
+      />
+    </>
+  );
+}
+
+function McpTraceRow({
+  run,
+  active,
+  preset,
+  event,
+}: {
+  run: McpRunSummary;
+  active: boolean;
+  preset?: McpPresetInfo;
+  event?: ToolProgressEvent;
+}) {
+  const disclosure = useActivityDisclosure(event !== undefined && hasToolDetail(event));
+  return (
+    <>
+      <McpRunRow run={run} active={active} preset={preset} disclosure={disclosure} />
+      <ToolCallDetails
+        event={event}
+        expanded={disclosure?.expanded ?? false}
+        id={disclosure?.controlsId}
+      />
     </>
   );
 }
@@ -1485,31 +1596,17 @@ function summarizeFileEdits(edits: UIFileEdit[], active: boolean): FileEditSumma
   });
 }
 
-function CliRunGroup({
-  runs,
+function CliRunRow({
+  run,
   active,
-  cliAppsByName,
+  app,
+  disclosure,
 }: {
-  runs: CliRunSummary[];
+  run: CliRunSummary;
   active: boolean;
-  cliAppsByName: Map<string, CliAppInfo>;
+  app?: CliAppInfo;
+  disclosure?: ActivityDisclosure;
 }) {
-  if (runs.length === 0) return null;
-  return (
-    <>
-      {runs.map((run) => (
-        <CliRunRow
-          key={run.key}
-          run={run}
-          active={active}
-          app={cliAppsByName.get(run.name.toLowerCase())}
-        />
-      ))}
-    </>
-  );
-}
-
-function CliRunRow({ run, active, app }: { run: CliRunSummary; active: boolean; app?: CliAppInfo }) {
   const { t } = useTranslation();
   const args = compactActivityPath(redactShellCommand(formatCliArgs(run)));
   const failed = run.status === "error";
@@ -1530,6 +1627,7 @@ function CliRunRow({ run, active, app }: { run: CliRunSummary; active: boolean; 
       label={label}
       detail={args}
       detailClassName="font-mono text-[12px]"
+      disclosure={disclosure}
       marker={(
         <span
           data-testid={`activity-cli-logo-${run.name.toLowerCase()}`}
@@ -1561,31 +1659,17 @@ function CliRunRow({ run, active, app }: { run: CliRunSummary; active: boolean; 
   );
 }
 
-function McpRunGroup({
-  runs,
+function McpRunRow({
+  run,
   active,
-  mcpPresetsByName,
+  preset,
+  disclosure,
 }: {
-  runs: McpRunSummary[];
+  run: McpRunSummary;
   active: boolean;
-  mcpPresetsByName: Map<string, McpPresetInfo>;
+  preset?: McpPresetInfo;
+  disclosure?: ActivityDisclosure;
 }) {
-  if (runs.length === 0) return null;
-  return (
-    <>
-      {runs.map((run) => (
-        <McpRunRow
-          key={run.key}
-          run={run}
-          active={active}
-          preset={mcpPresetsByName.get(run.presetName.toLowerCase())}
-        />
-      ))}
-    </>
-  );
-}
-
-function McpRunRow({ run, active, preset }: { run: McpRunSummary; active: boolean; preset?: McpPresetInfo }) {
   const { t } = useTranslation();
   const failed = run.status === "error";
   const rowActive = active && run.status === "running";
@@ -1607,6 +1691,7 @@ function McpRunRow({ run, active, preset }: { run: McpRunSummary; active: boolea
       tone={failed ? "error" : rowActive ? "active" : run.status === "done" ? "success" : "neutral"}
       label={label}
       detail={displayName}
+      disclosure={disclosure}
       marker={(
         <span
           data-testid={`activity-mcp-logo-${run.presetName.toLowerCase()}`}

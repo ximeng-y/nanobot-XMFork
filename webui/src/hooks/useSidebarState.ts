@@ -14,6 +14,7 @@ const DEFAULT_SIDEBAR_STATE: SidebarStatePayload = {
   pinned_keys: [],
   archived_keys: [],
   session_order: [],
+  bot_order: [],
   title_overrides: {},
   project_name_overrides: {},
   tags_by_key: {},
@@ -93,6 +94,8 @@ function normalizeSidebarState(raw: unknown): SidebarStatePayload {
     pinned_keys: uniqueStrings(value.pinned_keys),
     archived_keys: uniqueStrings(value.archived_keys),
     session_order: uniqueStrings(value.session_order),
+    // Bot ids, not session keys: pruneMissingSessions must not filter this list.
+    bot_order: uniqueStrings(value.bot_order),
     title_overrides: stringMap(value.title_overrides),
     project_name_overrides: stringMap(value.project_name_overrides),
     tags_by_key: tagsMap(value.tags_by_key),

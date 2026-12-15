@@ -4,9 +4,12 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
-RequestAPI = Literal["chat_completions", "responses", "anthropic_messages"]
+RequestAPI = Literal[
+    "chat_completions", "responses", "anthropic_messages", "gemini_generate_content",
+]
 ProviderAPI = Literal[
-    "chat_completions", "responses", "anthropic_messages", "bedrock_converse", "transcription",
+    "chat_completions", "responses", "anthropic_messages", "gemini_generate_content",
+    "bedrock_converse", "transcription",
 ]
 
 

@@ -856,7 +856,9 @@ def test_custom_preset_api_round_trip_and_reset(tmp_path, monkeypatch, protocol)
     assert providers["tenant"]["model_api_configurable"] is True
     assert providers["github_copilot"]["model_api_configurable"] is True
     assert providers["anthropic"]["model_api_configurable"] is False
-    assert providers["tenant"]["request_apis"] == ["chat_completions", "responses", "anthropic_messages"]
+    assert providers["tenant"]["request_apis"] == [
+        "chat_completions", "responses", "anthropic_messages", "gemini_generate_content",
+    ]
     assert providers["openai_codex"]["request_apis"] == ["responses"]
     assert providers["anthropic"]["request_apis"] == ["anthropic_messages"]
     assert providers["bedrock"]["request_apis"] == ["bedrock_converse"]
@@ -2968,7 +2970,9 @@ def test_custom_connection_api_create_edit_and_preset_ceiling(tmp_path, monkeypa
     assert payload["provider_api_configuration_supported"] is True
     assert row["api"] == api
     assert row["request_apis"] == [protocol]
-    assert row["adapter_request_apis"] == ["chat_completions", "responses", "anthropic_messages"]
+    assert row["adapter_request_apis"] == [
+        "chat_completions", "responses", "anthropic_messages", "gemini_generate_content",
+    ]
     assert row["provider_api_configurable"] is True
     assert row["model_api_configurable"] is False
     assert load_config(config_path).providers.model_extra[key].api.to_capabilities().preferred_api == protocol

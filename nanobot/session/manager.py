@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, TypedDict, TypeVar, ca
 from uuid import uuid4
 
 from nanobot.providers.base import ProviderConversationState
+from nanobot.providers.replay import message_has_replay
 from nanobot.runtime_context import (
     RUNTIME_CONTEXT_HISTORY_META,
     public_history_message,
@@ -336,7 +337,13 @@ class Session:
                     breadcrumbs = "\n".join(cli_lines)
                     content = f"{content}\n{breadcrumbs}" if content else breadcrumbs
             if role == "assistant" and isinstance(content, str) and not content.strip():
-                if not any(key in message for key in ("tool_calls", "reasoning_content", "thinking_blocks")):
+                if (
+                    not any(
+                        key in message
+                        for key in ("tool_calls", "reasoning_content", "thinking_blocks")
+                    )
+                    and not message_has_replay(message)
+                ):
                     continue
             entry: dict[str, Any] = {"role": message["role"], "content": content}
             if include_runtime_context and "input_id" in message and not is_hidden_history_message(message):
@@ -348,6 +355,9 @@ class Session:
             for key in ("tool_calls", "tool_call_id", "name", "reasoning_content", "thinking_blocks"):
                 if key in message:
                     entry[key] = message[key]
+            if view == "model" and "provider_replay" in message:
+                # 只有模型请求副本携带原生载荷；文本估算与归档视图不带。
+                entry["provider_replay"] = deepcopy(message["provider_replay"])
             out.append(entry)
 
         if max_tokens > 0 and out:
@@ -441,7 +451,11 @@ def fork_session(
                 found_target = True
                 break
             user_index += 1
-        copied.append(public_history_message(message))
+        public = public_history_message(message)
+        if "provider_replay" in message:
+            # 公开投影移除了原生载荷，内部新会话仍需要它继续原生重放。
+            public["provider_replay"] = deepcopy(message["provider_replay"])
+        copied.append(public)
     if user_index == before_user_index:
         found_target = True
     if not found_target:

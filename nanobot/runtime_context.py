@@ -213,6 +213,8 @@ def reattach_runtime_context(
 def public_history_message(message: Mapping[str, Any]) -> dict[str, Any]:
     """Return a user-visible copy with trusted runtime context removed exactly."""
     cleaned = deepcopy(dict(message))
+    # 原生载荷只供模型请求使用，普通公开读取不暴露；必须在所有早退之前移除。
+    cleaned.pop("provider_replay", None)
     marker = cleaned.pop(RUNTIME_CONTEXT_HISTORY_META, None)
     if not isinstance(marker, Mapping):
         return cleaned

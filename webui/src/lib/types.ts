@@ -957,7 +957,8 @@ export interface RuntimeCapabilities {
   can_export_diagnostics: boolean;
 }
 
-export type ModelRequestAPI = "chat_completions" | "responses" | "anthropic_messages";
+export type ModelRequestAPI =
+  | "chat_completions" | "responses" | "anthropic_messages" | "gemini_generate_content";
 
 export interface ModelAPIConfig {
   supported_apis: ModelRequestAPI[];
@@ -965,7 +966,12 @@ export interface ModelAPIConfig {
 }
 
 export type ProviderRequestAPI =
-  "chat_completions" | "responses" | "anthropic_messages" | "bedrock_converse" | "transcription";
+  | "chat_completions"
+  | "responses"
+  | "anthropic_messages"
+  | "gemini_generate_content"
+  | "bedrock_converse"
+  | "transcription";
 
 export interface AutomaticModelAPIPayload {
   provider: string;

@@ -485,7 +485,10 @@ class WebUIConversationService:
         replacement = {
             key: deepcopy(value)
             for key, value in original.items()
-            if key not in {"tool_calls", "tool_call_id", "reasoning_content", "thinking_blocks"}
+            if key not in {
+                "tool_calls", "tool_call_id", "reasoning_content", "thinking_blocks",
+                "provider_replay",
+            }
         }
         replacement["content"] = content
         replacement["timestamp"] = datetime.now().isoformat()

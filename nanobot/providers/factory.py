@@ -137,6 +137,20 @@ def _make_provider_core(
             extra_body=p.extra_body if p else None,
             provider_name=provider_name,
         )
+    elif backend == "gemini":
+        from nanobot.providers.gemini_provider import GeminiProvider
+
+        provider = GeminiProvider(
+            api_key=p.api_key if p else None,
+            api_base=config.get_api_base(model, preset=preset),
+            default_model=model,
+            extra_headers=_provider_extra_headers(spec, p),
+            spec=spec,
+            extra_body=p.extra_body if p else None,
+            extra_query=p.extra_query if p else None,
+            proxy=proxy,
+            provider_name=provider_name,
+        )
     else:
         from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 

@@ -34,6 +34,7 @@ from nanobot.providers.conversation_state import (
     ProviderConversationStateController,
     allows_conversation_message_merge,
 )
+from nanobot.providers.replay import message_has_replay
 from nanobot.runtime_context import (
     RUNTIME_CONTEXT_MESSAGE_META,
     detach_runtime_context,
@@ -423,6 +424,9 @@ class ContextGovernor:
     ) -> list[dict[str, Any]]:
         """Build the normalized model-facing copy of a raw transcript."""
         governed = self.prepare_for_model(config, messages)
+        if getattr(config.provider, "preserves_user_message_boundaries", False) is True:
+            # 合并会改写已发送过的输入前缀，原生协议需要保持消息边界。
+            return governed
         return self._merge_adjacent_user_messages_for_model(governed)
 
     def prepare_for_model(
@@ -914,7 +918,7 @@ class ContextGovernor:
             text = content if isinstance(content, str) else ""
             is_placeholder = text.strip() in PLACEHOLDER_TEXTS
             has_tool_calls = bool(msg.get("tool_calls"))
-            if is_placeholder and not has_tool_calls:
+            if is_placeholder and not has_tool_calls and not message_has_replay(msg):
                 if updated is None:
                     updated = list(messages[:idx])
                 logger.debug(
@@ -972,6 +976,8 @@ class ContextGovernor:
                 repaired["tool_calls"] = kept
             else:
                 repaired.pop("tool_calls", None)
+            # 原生载荷仍含被删除的调用，无法与修复后的工具列表配对。
+            repaired.pop("provider_replay", None)
             # An assistant turn with neither content nor any valid tool call is
             # itself invalid upstream; drop it entirely in that case.
             has_content = bool(repaired.get("content"))

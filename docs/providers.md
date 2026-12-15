@@ -329,6 +329,8 @@ If you use an Anthropic-compatible proxy, keep the provider as `anthropic` and o
 
 For a named custom provider serving Anthropic Messages, set `providers.<name>.api.supportedApis` to `["anthropic_messages"]`. Auto presets then use Messages with that connection's credentials and endpoint.
 
+For a named custom provider serving Gemini's native GenerateContent protocol, add `gemini_generate_content` to that connection's `supportedApis` and declare it alone in the Gemini preset. Requests reuse the connection's endpoint, token, headers, query parameters, body overrides, and proxy. The built-in `gemini` provider still defaults to its OpenAI-compatible endpoint; the native protocol is opt-in.
+
 ### OpenAI Direct
 
 <details>

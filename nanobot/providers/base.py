@@ -36,6 +36,7 @@ from nanobot.providers.compaction import (
 from nanobot.providers.generation import GenerationSettings as GenerationSettings
 from nanobot.providers.image_input import replace_replayed_images
 from nanobot.providers.model_options import ModelOptions
+from nanobot.providers.replay import ProviderReplay as ProviderReplay
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.helpers import sanitize_surrogates_deep
 
@@ -328,6 +329,9 @@ class LLMResponse:
     retry_after: float | None = None  # Provider supplied retry wait in seconds.
     reasoning_content: str | None = None
     thinking_blocks: list[dict[str, Any]] | None = None
+    # Native assistant content kept for exact replay by the provider that
+    # produced it. Display fields above stay the projection of this payload.
+    provider_replay: ProviderReplay | None = field(default=None, repr=False)
     provider_state: ProviderConversationState | None = field(default=None, repr=False)
     # True only when this response installed a new provider-native compaction
     # boundary. Replaying an older compaction item does not set this flag.
@@ -628,6 +632,15 @@ class LLMProvider(ABC):
 
     def supports_pre_request_compaction(self, model: str | None = None) -> bool:
         """Whether the provider enforces compaction_input_budget before generation."""
+        return False
+
+    @property
+    def preserves_user_message_boundaries(self) -> bool:
+        """Whether the model path must keep adjacent user turns as separate messages.
+
+        Protocols that cache a reusable input prefix benefit from never
+        rewriting earlier turns, so the governor keeps their boundaries.
+        """
         return False
 
     @staticmethod

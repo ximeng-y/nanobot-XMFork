@@ -1466,11 +1466,41 @@ In `config.json`, set `providers.<name>.api` for the built-in `custom` provider 
 
 </details>
 
-`supportedApis` must contain at least one of `chat_completions`, `responses`, or `anthropic_messages`. `preferredApi` must belong to that list and defaults to its first entry. Auto presets inherit this default; explicit presets can only use protocols in the connection's list. Before removing a protocol used by an explicit preset, update that preset first.
+`supportedApis` must contain at least one of `chat_completions`, `responses`, `anthropic_messages`, or `gemini_generate_content`. `preferredApi` must belong to that list and defaults to its first entry. Auto presets inherit this default; explicit presets can only use protocols in the connection's list. Before removing a protocol used by an explicit preset, update that preset first.
+
+`gemini_generate_content` selects the native Gemini GenerateContent protocol. It can sit next to the OpenAI-family protocols in a connection's `supportedApis`, so other presets on the same connection keep using Chat Completions or Responses, but an explicit preset must declare it alone: native requests never fall back to an OpenAI or Anthropic format, and vice versa. The adapter converts the configured address once: `.../v1beta/` stays, a bare origin gets `/v1beta`, a trailing `/v1` becomes `/v1beta`, and the built-in OpenAI-compatible default `.../v1beta/openai/` loses its `/openai`. The configured token is sent as `x-goog-api-key`; it is not taken from any Gemini account login.
+
+For example, a NewAPI named custom connection that keeps `/v1` and uses the native protocol only for Gemini presets:
+
+```json
+{
+  "providers": {
+    "newapi": {
+      "apiBase": "https://newapi.example.com/v1",
+      "apiKey": "${NEWAPI_API_KEY}",
+      "api": {
+        "supportedApis": ["chat_completions", "responses", "gemini_generate_content"],
+        "preferredApi": "chat_completions"
+      }
+    }
+  },
+  "modelPresets": {
+    "geminiNative": {
+      "provider": "newapi",
+      "model": "gemini-3-pro",
+      "api": { "supportedApis": ["gemini_generate_content"] }
+    }
+  }
+}
+```
+
+Setting the connection's `preferredApi` to `gemini_generate_content` makes Auto presets inherit it; the saved preset value stays Auto. The built-in `gemini` provider keeps its existing OpenAI-compatible default: only an explicit native declaration switches it to `GeminiProvider`.
+
+Reasoning settings use the native `generationConfig.thinkingConfig`. An explicit `extraBody.generationConfig.thinkingConfig` wins as a whole unit and is never merged with another level or budget. Without it, `minimal`, `low`, `medium`, `high`, and `xhigh` map to `thinkingLevel` (`MINIMAL`…`XHIGH`); `none`, `max`, and other values have no guaranteed native equivalent and produce an explicit parameter error instead of a guessed budget. `thinkingLevel` is intended for Gemini 3 and later; Gemini 2.5 needs an explicit `thinkingBudget`. NewAPI aliases are not used to infer the real model, so verify supported levels per model upstream.
 
 ### Preset request API
 
-Leave API selection on **Auto** unless your service requires a specific protocol. To change it, open **Settings → Models → a preset → Advanced options → API connection**. Choose **Responses**, **Chat Completions**, or **Anthropic Messages** from the available options. Hover, focus, or tap a setting label for help. Credentials and endpoint URLs stay in the provider; two presets sharing a provider can select different APIs.
+Leave API selection on **Auto** unless your service requires a specific protocol. To change it, open **Settings → Models → a preset → Advanced options → API connection**. Choose **Responses**, **Chat Completions**, **Anthropic Messages**, or **Gemini GenerateContent** from the available options. Hover, focus, or tap a setting label for help. Credentials and endpoint URLs stay in the provider; two presets sharing a provider can select different APIs.
 
 **Auto (Responses)**, for example, shows the default API for the current provider, model, and reasoning settings. Auto uses a configured connection default when present. Otherwise, custom providers use Chat Completions, built-in providers use their known model defaults, and GitHub Copilot uses available account model information. Auto does not test whether a third-party service supports an API. If no preview is available, the label shows **Auto**.
 
@@ -1507,11 +1537,13 @@ To configure presets in `config.json`:
 
 </details>
 
-`supportedApis` must contain at least one of `chat_completions`, `responses`, or `anthropic_messages`. `preferredApi` must belong to that list and defaults to its first entry. Omit `api` or set it to `null` for Auto. An explicit preset declaration overrides the OpenAI connection default; for custom connections, it must stay within the connection's supported APIs.
+`supportedApis` must contain at least one of `chat_completions`, `responses`, `anthropic_messages`, or `gemini_generate_content`. `preferredApi` must belong to that list and defaults to its first entry. Omit `api` or set it to `null` for Auto. An explicit preset declaration overrides the OpenAI connection default; for custom connections, it must stay within the connection's supported APIs.
 
 A Responses-only preset never falls back to Chat Completions. To allow Chat fallback for Responses compatibility errors, include both `responses` and `chat_completions` with `preferredApi: "responses"`. Fallback requires an explicit rejection of the Responses API, a Responses-specific parameter, or the `input_image` input type. Invalid parameter values, missing conversation state, authentication failures, rate limits, and server errors do not trigger this API fallback or count toward temporarily bypassing Responses. Provider-hosted search uses Responses when the preset allows it.
 
 Declare `anthropic_messages` alone in a preset. Requests use the same provider connection settings and go to `/v1/messages`; `apiBase` may include a trailing `/v1`. Automatic API fallback between Anthropic Messages and OpenAI formats is not supported; use separate [fallback presets](#model-fallbacks) when needed.
+
+Declare `gemini_generate_content` alone in a preset as well. Requests go to `/models/{model}:generateContent` (and `:streamGenerateContent?alt=sse`) under the connection's converted native base. It never becomes an automatic fallback target for another protocol, and it does not fall back to one.
 
 OpenAI Codex, xAI Grok subscriptions, and Azure OpenAI use Responses; Anthropic uses Messages, and Bedrock uses Converse. These connections show their protocol name instead of an editable selector. Selecting Responses for a custom service does not enable OpenAI-native [context compaction](#responses-state-and-compaction).
 

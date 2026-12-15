@@ -144,6 +144,13 @@ class ModelAPIConfig(ProviderAPIConfig):
             "anthropic_messages",
         }:
             raise ValueError("anthropic_messages cannot be combined with OpenAI request APIs")
+        if "gemini_generate_content" in self.supported_apis and set(self.supported_apis) != {
+            "gemini_generate_content",
+        }:
+            # 原生协议没有格式回退语义，必须单独声明。
+            raise ValueError(
+                "gemini_generate_content cannot be combined with other request APIs"
+            )
         return self
 
 

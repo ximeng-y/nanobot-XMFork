@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 from contextlib import suppress
+from copy import deepcopy
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
@@ -655,8 +656,13 @@ def build_assistant_message(
     tool_calls: list[dict[str, Any]] | None = None,
     reasoning_content: str | None = None,
     thinking_blocks: list[dict[str, Any]] | None = None,
+    provider_replay: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a provider-safe assistant message with optional reasoning fields."""
+    """Build a provider-safe assistant message with optional reasoning fields.
+
+    ``provider_replay`` is the isolated native response payload used by the
+    producing adapter on later requests; display fields stay the projection.
+    """
     msg: dict[str, Any] = {"role": "assistant", "content": content or ""}
     if tool_calls:
         msg["tool_calls"] = tool_calls
@@ -668,6 +674,8 @@ def build_assistant_message(
         )
     if thinking_blocks:
         msg["thinking_blocks"] = thinking_blocks
+    if provider_replay:
+        msg["provider_replay"] = deepcopy(provider_replay)
     return msg
 
 

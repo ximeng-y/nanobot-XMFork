@@ -1,0 +1,359 @@
+"""Gemini 原生 GenerateContent 适配器的请求组装与响应投影。"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from nanobot.providers.base import LLMResponse
+from nanobot.providers.gemini_provider import GeminiProvider, normalize_base_url
+from nanobot.providers.registry import create_dynamic_spec
+from nanobot.providers.replay import message_has_replay
+
+
+def _provider(**kwargs: object) -> GeminiProvider:
+    return GeminiProvider(
+        api_key="test-key",
+        api_base=kwargs.pop("api_base", "https://gateway.test/v1"),  # type: ignore[arg-type]
+        default_model="gemini-3-pro",
+        provider_name=str(kwargs.pop("provider_name", "newapi")),
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def _replay_message(*parts: dict[str, object]) -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": "shown text",
+        "provider_replay": {
+            "protocol": "gemini_generate_content",
+            "provider": "newapi",
+            "model": "gemini-3-pro",
+            "content": {"role": "model", "parts": list(parts)},
+        },
+    }
+
+
+def test_base_url_normalization_keeps_one_protocol_base() -> None:
+    assert normalize_base_url("https://generativelanguage.googleapis.com/v1beta/openai/")[0] == (
+        "https://generativelanguage.googleapis.com/v1beta"
+    )
+    assert normalize_base_url("https://host")[0] == "https://host/v1beta"
+    assert normalize_base_url("https://host/")[0] == "https://host/v1beta"
+    assert normalize_base_url("https://host/prefix/v1")[0] == "https://host/prefix/v1beta"
+    assert normalize_base_url("https://host/v1beta/")[0] == "https://host/v1beta"
+
+
+def test_request_url_keeps_configured_query_and_adds_sse() -> None:
+    provider = _provider(extra_query={"key": "value"})
+    url = provider._request_url("gemini-3-pro", "streamGenerateContent")
+    assert url.startswith("https://gateway.test/v1beta/models/gemini-3-pro:streamGenerateContent?")
+    assert "key=value" in url and "alt=sse" in url
+    assert provider._request_url("gemini-3-pro", "generateContent").endswith(
+        ":generateContent?key=value",
+    )
+
+
+def test_model_name_strips_only_connection_and_models_prefix() -> None:
+    provider = _provider(spec=create_dynamic_spec("newapi"))
+    assert provider._request_model_name("newapi/gemini-3-pro") == "gemini-3-pro"
+    assert provider._request_model_name("models/gemini-3-pro") == "gemini-3-pro"
+    assert provider._request_model_name("publishers/google/gemini-3-pro") == (
+        "publishers/google/gemini-3-pro"
+    )
+
+
+def test_replay_payload_is_reused_only_for_matching_source() -> None:
+    provider = _provider()
+    parts = [{"text": "answer", "thoughtSignature": "SIG"}]
+    contents = provider._convert_contents(
+        [{"role": "user", "content": "hi"}, _replay_message(*parts)],
+        "gemini-3-pro",
+    )
+    assert contents[1] == {"role": "model", "parts": parts}
+
+    other_model = provider._convert_contents(
+        [{"role": "user", "content": "hi"}, _replay_message(*parts)],
+        "gemini-2.5-pro",
+    )
+    assert other_model[1] == {"role": "model", "parts": [{"text": "shown text"}]}
+
+    other_provider = GeminiProvider(
+        api_key="k", api_base="https://host/v1", default_model="m", provider_name="gemini",
+    )
+    assert other_provider._convert_contents(
+        [{"role": "user", "content": "hi"}, _replay_message(*parts)],
+        "gemini-3-pro",
+    )[1] == {"role": "model", "parts": [{"text": "shown text"}]}
+
+
+def test_tool_results_reuse_native_id_and_group_parallel_calls() -> None:
+    provider = _provider()
+    assistant = _replay_message(
+        {"functionCall": {"id": "n1", "name": "read_file", "args": {"path": "a"}}},
+        {"functionCall": {"id": "n2", "name": "list_dir", "args": {"path": "."}}},
+    )
+    # 真实会话消息同时带有内部执行 ID，原生 id 通过两者对齐后回传。
+    assistant["tool_calls"] = [
+        {
+            "id": "internal-1", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"},
+        },
+        {
+            "id": "internal-2", "type": "function",
+            "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"},
+        },
+    ]
+    contents = provider._convert_contents(
+        [
+            {"role": "user", "content": "go"},
+            assistant,
+            {
+                "role": "tool", "tool_call_id": "internal-1", "name": "read_file",
+                "content": "A",
+            },
+            {
+                "role": "tool", "tool_call_id": "internal-2", "name": "list_dir",
+                "content": {"entries": ["a"]},
+            },
+        ],
+        "gemini-3-pro",
+    )
+    assert len(contents) == 3
+    assert contents[2]["role"] == "user"
+    assert contents[2]["parts"] == [
+        {"functionResponse": {"name": "read_file", "response": {"result": "A"}, "id": "n1"}},
+        {"functionResponse": {
+            "name": "list_dir", "response": {"entries": ["a"]}, "id": "n2",
+        }},
+    ]
+
+
+def test_native_call_without_id_gets_no_fabricated_native_id() -> None:
+    provider = _provider()
+    contents = provider._convert_contents(
+        [
+            {"role": "user", "content": "go"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "internal-1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"},
+                }],
+            },
+            {
+                "role": "tool", "tool_call_id": "internal-1", "name": "read_file",
+                "content": "A",
+            },
+        ],
+        "gemini-3-pro",
+    )
+    assert contents[1]["parts"] == [{"functionCall": {"name": "read_file", "args": {"path": "a"}}}]
+    assert "id" not in contents[2]["parts"][0]["functionResponse"]
+
+
+def test_request_body_maps_tools_thinking_and_images() -> None:
+    provider = _provider()
+    body = provider._build_body(
+        [
+            {"role": "system", "content": "SYS"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+                    {"type": "text", "text": "describe"},
+                ],
+            },
+        ],
+        [{
+            "type": "function",
+            "function": {
+                "name": "read_file", "description": "read",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            },
+        }],
+        "gemini-3-pro",
+        512,
+        0.2,
+        "high",
+        {"function": {"name": "read_file"}},
+    )
+    assert body["systemInstruction"] == {"parts": [{"text": "SYS"}]}
+    assert body["contents"][0]["parts"] == [
+        {"inlineData": {"mimeType": "image/png", "data": "AA"}},
+        {"text": "describe"},
+    ]
+    assert body["generationConfig"] == {
+        "temperature": 0.2,
+        "maxOutputTokens": 512,
+        "thinkingConfig": {"thinkingLevel": "HIGH"},
+    }
+    assert body["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"] == {
+        "type": "object", "properties": {"path": {"type": "string"}},
+    }
+    assert body["toolConfig"] == {
+        "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["read_file"]},
+    }
+
+
+def test_explicit_thinking_config_wins_as_a_whole_unit() -> None:
+    provider = _provider(extra_body={"generationConfig": {"thinkingConfig": {
+        "thinkingBudget": 1024, "includeThoughts": True,
+    }}})
+    body = provider._build_body(
+        [{"role": "user", "content": "hi"}], None, "gemini-2.5-pro", 256, 0.1, "high", None,
+    )
+    assert body["generationConfig"]["thinkingConfig"] == {
+        "thinkingBudget": 1024, "includeThoughts": True,
+    }
+
+
+@pytest.mark.parametrize("effort", ["none", "max", "ultra"])
+def test_unmappable_effort_fails_explicitly(effort: str) -> None:
+    provider = _provider()
+    with pytest.raises(Exception, match="no equivalent"):
+        provider._build_body(
+            [{"role": "user", "content": "hi"}], None, "gemini-3-pro", 256, 0.1, effort, None,
+        )
+
+
+def test_no_effort_omits_thinking_config() -> None:
+    provider = _provider()
+    body = provider._build_body(
+        [{"role": "user", "content": "hi"}], None, "gemini-3-pro", 256, 0.1, None, None,
+    )
+    assert "thinkingConfig" not in body["generationConfig"]
+    assert "tools" not in body and "toolConfig" not in body
+
+
+def test_response_keeps_native_parts_and_usage() -> None:
+    provider = _provider()
+    payload = {
+        "candidates": [{
+            "content": {"role": "model", "parts": [
+                {"text": "plan", "thought": True},
+                {"text": "answer", "thoughtSignature": "SIG"},
+                {"text": "", "thoughtSignature": "TAIL"},
+            ]},
+            "finishReason": "STOP",
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 100,
+            "candidatesTokenCount": 10,
+            "cachedContentTokenCount": 80,
+            "thoughtsTokenCount": 5,
+            "totalTokenCount": 115,
+        },
+    }
+    response = provider._response_from_payload(payload, "gemini-3-pro")
+    assert response.content == "answer"
+    assert response.reasoning_content == "plan"
+    assert response.finish_reason == "stop"
+    assert response.usage is not None
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (100, 10)
+    assert response.usage.cache_read_tokens == 80
+    assert response.usage.cache_write_tokens is None
+    assert response.usage.total_tokens == 115
+    assert response.provider_replay is not None
+    assert response.provider_replay.to_record()["content"]["parts"][2] == {
+        "text": "", "thoughtSignature": "TAIL",
+    }
+    assert message_has_replay({"provider_replay": response.provider_replay.to_record()})
+
+
+def test_missing_cache_count_stays_unreported() -> None:
+    provider = _provider()
+    response = provider._response_from_payload({
+        "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2},
+    }, "gemini-3-pro")
+    assert response.usage is not None
+    assert response.usage.cache_read_tokens is None
+
+
+def test_filter_and_error_finish_reasons() -> None:
+    provider = _provider()
+    blocked = provider._response_from_payload(
+        {"promptFeedback": {"blockReason": "SAFETY"}}, "gemini-3-pro",
+    )
+    assert blocked.finish_reason == "content_filter"
+    assert blocked.provider_replay is None
+
+    malformed = provider._response_from_payload({
+        "candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "MALFORMED_FUNCTION_CALL"}],
+    }, "gemini-3-pro")
+    assert malformed.finish_reason == "error"
+    assert malformed.provider_replay is None
+
+
+def test_tool_call_response_marks_tool_calls() -> None:
+    provider = _provider()
+    response = provider._response_from_payload({
+        "candidates": [{
+            "content": {"parts": [{"functionCall": {"name": "read_file", "args": {"path": "a"}}}]},
+            "finishReason": "STOP",
+        }],
+    }, "gemini-3-pro")
+    assert response.finish_reason == "tool_calls"
+    assert [call.name for call in response.tool_calls] == ["read_file"]
+
+
+@pytest.mark.asyncio
+async def test_stream_reads_sse_events_and_keeps_signature_only_tail() -> None:
+    provider = _provider()
+    body = (
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hel\"}]}}]}\n\n"
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]}}]}\n\n"
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"S\"}]},"
+        b"\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,"
+        b"\"candidatesTokenCount\":3}}\n\n"
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "alt=sse" in str(request.url)
+        assert request.headers["x-goog-api-key"] == "test-key"
+        return httpx.Response(200, content=body)
+
+    deltas: list[str] = []
+
+    async def on_delta(text: str) -> None:
+        deltas.append(text)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider._client = client
+        response = await provider.chat_stream(
+            [{"role": "user", "content": "hi"}],
+            model="gemini-3-pro",
+            on_content_delta=on_delta,
+        )
+    assert deltas == ["hel", "lo"]
+    assert response.content == "hello"
+    assert response.finish_reason == "stop"
+    assert response.usage is not None and response.usage.input_tokens == 7
+    assert response.provider_replay is not None
+    assert json.loads(json.dumps(response.provider_replay.to_record()))["content"]["parts"][-1] == {
+        "text": "", "thoughtSignature": "S",
+    }
+
+
+@pytest.mark.asyncio
+async def test_http_error_surfaces_structured_summary() -> None:
+    provider = _provider()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {
+            "code": 400, "status": "INVALID_ARGUMENT", "message": "bad signature",
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider._client = client
+        response = await provider.chat([{"role": "user", "content": "hi"}], model="gemini-3-pro")
+    assert isinstance(response, LLMResponse)
+    assert response.finish_reason == "error"
+    assert response.error_status_code == 400
+    assert response.error_type == "INVALID_ARGUMENT"
+    assert "bad signature" in (response.content or "")

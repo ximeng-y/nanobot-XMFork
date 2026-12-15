@@ -62,6 +62,7 @@ def text_change_range(old: str, new: str) -> tuple[int, int, str]:
 
 def with_message_text(record: dict[str, Any], text: str) -> dict[str, Any]:
     result = deepcopy(record)
+    original_text = message_text(record.get("content"))
     content = result.get("content")
     if isinstance(content, list):
         blocks = cast(list[object], content)
@@ -78,10 +79,15 @@ def with_message_text(record: dict[str, Any], text: str) -> dict[str, Any]:
             value = str(block["text"])
             if offset <= start <= end <= offset + len(value):
                 block["text"] = value[:start - offset] + replacement + value[end - offset:]
+                if text != original_text:
+                    # 正文真的变了，旧原生载荷不再描述这条消息。
+                    result.pop("provider_replay", None)
                 return result
             offset += len(value) + 1
         raise ValueError("assistant_text_projection_mismatch")
     result["content"] = text
+    if text != original_text:
+        result.pop("provider_replay", None)
     return result
 
 

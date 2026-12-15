@@ -113,7 +113,7 @@ const memoryPayload: MemoryPayload = {
     { path: "memory/wiki/topic?2.md" },
   ],
   imports: [pendingEntry, ...archivedEntries],
-  max_import_bytes: 262_144,
+  max_import_bytes: 4_194_304,
 };
 
 const documentContents: Record<string, string> = {
@@ -203,7 +203,7 @@ describe("memory page", () => {
         { path: "USER.md" },
       ],
       imports: [pendingEntry, archivedEntries[0]],
-      max_import_bytes: 262_144,
+      max_import_bytes: 4_194_304,
     };
     const botLoad = deferred<MemoryPayload>();
     apiMocks.fetchMemory.mockImplementation(

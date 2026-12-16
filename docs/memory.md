@@ -96,7 +96,7 @@ Open **记忆** in the WebUI sidebar to inspect the agent's resident memory and 
 
 The memory library is read-only. It lists `SOUL.md`, `USER.md`, `memory/MEMORY.md`, and Markdown files under `memory/wiki/`; relative links between Wiki pages can be opened in the page. Imported originals, chat history, skills, and unrelated workspace files are not part of the memory library.
 
-You can upload a UTF-8 Markdown file up to 256 KiB. The original bytes are kept under `memory/imports/`, separate from the Wiki and Git history. Uploading does not immediately change memory: the next Dream run reviews pending files with the same model preset and memory rules as chat summaries. Scheduled Dream waits until active chat work has finished; `/dream` starts a manual run immediately.
+You can upload a UTF-8 Markdown file up to 4 MiB. The original bytes are kept under `memory/imports/`, separate from the Wiki and Git history. Uploading does not immediately change memory: the next Dream run reviews pending files with the same model preset and memory rules as chat summaries. Scheduled Dream waits until active chat work has finished; `/dream` starts a manual run immediately.
 
 An import first appears as **待整理**. After Dream reviews the complete file, it becomes **已归档**, including when the file needs no memory changes. If processing fails or cannot be confirmed, the original remains available with a short error and is retried by a later Dream run. Deleting archived imports removes only the managed original files; it does not undo memory written from them.
 

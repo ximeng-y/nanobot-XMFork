@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-MAX_IMPORT_BYTES = 262_144
+MAX_IMPORT_BYTES = 4_194_304
 _MAX_IMPORT_BASE64_CHARS = 4 * ((MAX_IMPORT_BYTES + 2) // 3)
 _IMPORT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _ENTRY_FILE = "entry.json"

@@ -77,7 +77,7 @@ async def test_memory_list_uses_agent_workspace_and_is_never_cached(tmp_path):
         "memory/wiki/topic/note.md",
     ]
     assert payload["imports"] == []
-    assert payload["max_import_bytes"] == 262_144
+    assert payload["max_import_bytes"] == 4_194_304
 
 
 @pytest.mark.asyncio

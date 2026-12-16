@@ -484,6 +484,29 @@ def test_save_turn_keeps_multimodal_runtime_context_for_model_replay() -> None:
     assert public_history_message(session.messages[0])["content"] == []
 
 
+def test_save_turn_keeps_signature_only_replay_message() -> None:
+    loop = _mk_loop()
+    session = Session(key="test:signature-replay")
+    replay = {
+        "protocol": "gemini_generate_content",
+        "provider": "newapi",
+        "model": "gemini-3-pro",
+        "content": {
+            "role": "model", "parts": [{"text": "", "thoughtSignature": "S"}],
+        },
+    }
+
+    loop._save_turn(
+        session,
+        [{"role": "assistant", "content": "", "provider_replay": replay}],
+        skip=0,
+    )
+
+    assert len(session.messages) == 1
+    assert session.get_history()[0]["provider_replay"] == replay
+    assert session.get_history(include_runtime_context=False) == []
+
+
 def test_save_turn_commits_summary_boundary_without_rewriting_raw_history() -> None:
     loop = _mk_loop()
     session = Session(key="test:summary-checkpoint")

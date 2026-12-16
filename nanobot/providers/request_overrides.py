@@ -15,7 +15,7 @@ def isolate_request_overrides(
 
 
 def request_override_fields(backend: str) -> tuple[str, ...]:
-    if backend in {"openai_compat", "anthropic"}:
+    if backend in {"openai_compat", "anthropic", "gemini"}:
         return ("extra_headers", "extra_query", "extra_body")
     if backend in {"openai_codex", "xai_grok", "bedrock"}:
         return ("extra_body",)

@@ -42,8 +42,10 @@ export function ModelAPIControl({
         ? `${t("settings.models.apiAuto")} (${labels[automaticAPI]})`
         : t("settings.models.apiAuto"),
     },
-    ...(["responses", "chat_completions", "anthropic_messages"] as const)
-      .filter((api) => requestAPIs ? requestAPIs.includes(api) : api !== "anthropic_messages")
+    ...(["responses", "chat_completions", "anthropic_messages", "gemini_generate_content"] as const)
+      .filter((api) => requestAPIs
+        ? requestAPIs.includes(api)
+        : api === "responses" || api === "chat_completions")
       .map((api) => ({ value: api, label: labels[api] })),
   ];
   if (!configurable && !fixedLabel) return null;
@@ -60,7 +62,10 @@ export function ModelAPIControl({
           <Select value={selectedAPI} onValueChange={(api) => {
             if (api === selectedAPI) return;
             if (api === "auto") onChange(null);
-            else if (api === "responses" || api === "chat_completions" || api === "anthropic_messages") {
+            else if (
+              api === "responses" || api === "chat_completions" || api === "anthropic_messages"
+              || api === "gemini_generate_content"
+            ) {
               onChange({ supported_apis: [api], preferred_api: api });
             }
           }}>

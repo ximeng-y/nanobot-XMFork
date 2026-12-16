@@ -904,11 +904,13 @@ export function ProvidersSettings({
                   form={form}
                   onChange={(value) => onChangeProviderForm(provider.name, value)}
                 >
-                  {provider.provider_api_configurable && (provider.name === "openai" ? (
+                  {provider.provider_api_configurable && (provider.name === "openai" || provider.name === "gemini" ? (
                     <ModelAPIControl
                       provider={provider}
                       title={t("settings.providers.defaultAPI")}
-                      description={t("settings.providers.openaiDefaultAPIDescription")}
+                      description={provider.name === "openai"
+                        ? t("settings.providers.openaiDefaultAPIDescription")
+                        : t("settings.providers.defaultAPIDescription")}
                       value={form.api}
                       onChange={(api) => onChangeProviderForm(provider.name, { api })}
                     />

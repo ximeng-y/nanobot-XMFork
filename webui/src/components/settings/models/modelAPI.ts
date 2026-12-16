@@ -1,11 +1,14 @@
 import type { ModelAPIConfig, ModelRequestAPI, SettingsPayload } from "@/lib/types";
 
-export const MODEL_REQUEST_APIS = ["chat_completions", "responses", "anthropic_messages"] as const;
+export const MODEL_REQUEST_APIS = [
+  "chat_completions", "responses", "anthropic_messages", "gemini_generate_content",
+] as const;
 
 export const REQUEST_API_LABELS: Record<ModelRequestAPI, string> = {
   chat_completions: "Chat Completions",
   responses: "Responses",
   anthropic_messages: "Anthropic Messages",
+  gemini_generate_content: "Gemini GenerateContent",
 };
 
 export function modelAPIConfigurable(provider: SettingsPayload["providers"][number] | undefined): boolean {

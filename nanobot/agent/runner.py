@@ -557,6 +557,10 @@ class AgentRunner:
                     tool_calls=[tc.to_openai_tool_call() for tc in response.tool_calls],
                     reasoning_content=response.reasoning_content,
                     thinking_blocks=response.thinking_blocks,
+                    provider_replay=(
+                        response.provider_replay.to_record()
+                        if response.provider_replay is not None else None
+                    ),
                 )
                 assistant_message = conversation_state.project_response_message(
                     assistant_message,
@@ -724,6 +728,10 @@ class AgentRunner:
                             clean,
                             reasoning_content=response.reasoning_content,
                             thinking_blocks=response.thinking_blocks,
+                            provider_replay=(
+                                response.provider_replay.to_record()
+                                if response.provider_replay is not None else None
+                            ),
                         ),
                         response,
                     )))
@@ -756,6 +764,10 @@ class AgentRunner:
                     clean,
                     reasoning_content=response.reasoning_content,
                     thinking_blocks=response.thinking_blocks,
+                    provider_replay=(
+                        response.provider_replay.to_record()
+                        if response.provider_replay is not None else None
+                    ),
                 )
                 assistant_message = conversation_state.project_response_message(
                     assistant_message,
@@ -890,15 +902,18 @@ class AgentRunner:
             # closure deserves an answer, not a claim that work is unfinished.
             goal_overrun = iteration + 1 > spec.max_iterations
             terminal_content = None
+            terminal_response: LLMResponse | None = None
             if spec.finalize_on_max_iterations:
-                terminal_content, usage = await self._try_finalize_after_max_iterations(
-                    spec,
-                    hook,
-                    messages,
-                    usage,
-                    iteration=iteration + 1,
-                    request_state=request_state,
-                    round_usages=round_usages,
+                terminal_content, usage, terminal_response = (
+                    await self._try_finalize_after_max_iterations(
+                        spec,
+                        hook,
+                        messages,
+                        usage,
+                        iteration=iteration + 1,
+                        request_state=request_state,
+                        round_usages=round_usages,
+                    )
                 )
             if terminal_content is not None and goal_overrun:
                 stop_reason = "completed"
@@ -911,6 +926,7 @@ class AgentRunner:
                     pending_stream_content = terminal_content
                 else:
                     terminal_content = self._max_iterations_fallback(spec)
+                terminal_response = None
             if length_recovery_parts:
                 terminal_tail = f"\n\n{terminal_content.lstrip()}"
                 final_content = (
@@ -919,7 +935,9 @@ class AgentRunner:
                 pending_stream_content = terminal_tail
             else:
                 final_content = terminal_content
-            self._append_final_message(messages, terminal_content, response_input_ids)
+            self._append_final_message(
+                messages, terminal_content, response_input_ids, terminal_response,
+            )
 
         return AgentRunResult(
             final_content=final_content,
@@ -1280,6 +1298,8 @@ class AgentRunner:
         # Advancing it after dropping even one call would replay an unmatched
         # call without a corresponding tool output on the next request.
         response.provider_state = None
+        # A native payload would also bypass the repaired tool list.
+        response.provider_replay = None
         if not valid and original_finish_reason in ("tool_calls", "function_call"):
             response.finish_reason = "stop"
         return (dropped, not valid, original_finish_reason)
@@ -1343,7 +1363,7 @@ class AgentRunner:
         iteration: int,
         request_state: ModelRequestState,
         round_usages: list[LLMUsage],
-    ) -> tuple[str | None, LLMUsage | None]:
+    ) -> tuple[str | None, LLMUsage | None, LLMResponse | None]:
         compaction = request_state.compaction
         request_messages = await self.prepare_prompt(compaction.request_messages, messages)
         retry_messages = (
@@ -1366,7 +1386,7 @@ class AgentRunner:
                 "Budget-exhausted finalization failed for {}; using fallback",
                 spec.session_key or "default",
             )
-            return None, usage
+            return None, usage, None
 
         raw_usage = await self._record_request_usage(spec, request_state, response)
         round_usages.append(raw_usage)
@@ -1379,7 +1399,7 @@ class AgentRunner:
                 len(response.tool_calls),
                 spec.session_key or "default",
             )
-            return None, usage
+            return None, usage, None
 
         context = AgentHookContext(
             iteration=iteration,
@@ -1390,8 +1410,8 @@ class AgentRunner:
         )
         clean = hook.finalize_content(context, response.content)
         if is_blank_text(clean):
-            return None, usage
-        return clean, usage
+            return None, usage, None
+        return clean, usage, response
 
     async def _request_no_tools(
         self,
@@ -1550,10 +1570,18 @@ class AgentRunner:
 
     @staticmethod
     def _append_final_message(
-        messages: list[dict[str, Any]], content: str | None, input_ids: tuple[str, ...],
+        messages: list[dict[str, Any]],
+        content: str | None,
+        input_ids: tuple[str, ...],
+        response: LLMResponse | None = None,
     ) -> None:
         if not content:
             return
+        replay = (
+            response.provider_replay.to_record()
+            if response is not None and response.provider_replay is not None
+            else None
+        )
         if (
             messages
             and messages[-1].get("role") == "assistant"
@@ -1561,9 +1589,13 @@ class AgentRunner:
         ):
             if messages[-1].get("content") == content:
                 return
-            messages[-1] = AgentRunner._with_response_inputs(input_ids, build_assistant_message(content))
+            messages[-1] = AgentRunner._with_response_inputs(
+                input_ids, build_assistant_message(content, provider_replay=replay),
+            )
             return
-        messages.append(AgentRunner._with_response_inputs(input_ids, build_assistant_message(content)))
+        messages.append(AgentRunner._with_response_inputs(
+            input_ids, build_assistant_message(content, provider_replay=replay),
+        ))
 
     @staticmethod
     def _append_model_error_placeholder(messages: list[dict[str, Any]]) -> None:

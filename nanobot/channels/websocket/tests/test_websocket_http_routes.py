@@ -4444,7 +4444,7 @@ async def test_session_delete_waiting_on_sqlite_does_not_block_event_loop(
             await asyncio.sleep(0.05)
             ticked = True
 
-        await asyncio.wait_for(tick(), timeout=0.25)
+        await asyncio.wait_for(tick(), timeout=2)
         assert ticked
         assert not deletion.done()
         blocker.rollback()

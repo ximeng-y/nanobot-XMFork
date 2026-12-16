@@ -82,10 +82,12 @@ def resolve_model_api(
     if connection_api is None:
         return None
     # Selecting a default adapter does not authorize fallback across API families.
-    if connection_api.preferred_api == "anthropic_messages":
-        return ModelAPICapabilities(("anthropic_messages",), "anthropic_messages")
+    if connection_api.preferred_api in {"anthropic_messages", "gemini_generate_content"}:
+        preferred = connection_api.preferred_api
+        return ModelAPICapabilities((preferred,), preferred)
     supported: tuple[RequestAPI, ...] = tuple(
-        item for item in connection_api.supported_apis if item != "anthropic_messages"
+        item for item in connection_api.supported_apis
+        if item not in {"anthropic_messages", "gemini_generate_content"}
     )
     return ModelAPICapabilities(supported_apis=supported, preferred_api=connection_api.preferred_api)
 
@@ -115,6 +117,8 @@ def resolve_provider_route(
     model_api = resolve_model_api(spec, provider_config, preset.api) if spec is not None else None
     if model_api is not None and model_api.preferred_api == "anthropic_messages":
         backend = "anthropic"
+    elif model_api is not None and model_api.preferred_api == "gemini_generate_content":
+        backend = "gemini"
     for field in ("extra_headers", "extra_query", "extra_body"):
         if getattr(preset, field) and field not in request_override_fields(backend):
             raise ValueError(f"Model preset {field} is not supported by '{provider_name}'.")
@@ -124,11 +128,12 @@ def resolve_provider_route(
     if (
         provider_config
         and provider_config.use_proxy
-        and backend not in {"openai_compat", "openai_codex", "xai_grok", "anthropic"}
+        and backend not in {"openai_compat", "openai_codex", "xai_grok", "anthropic", "gemini"}
     ):
         raise ValueError(
             f"providers.{provider_name}.use_proxy is only supported for "
-            "OpenAI-compatible providers, Anthropic Messages, OpenAI Codex, and xAI Grok."
+            "OpenAI-compatible providers, Anthropic Messages, Gemini GenerateContent, "
+            "OpenAI Codex, and xAI Grok."
         )
 
     if provider_config:
@@ -138,14 +143,14 @@ def resolve_provider_route(
         if not provider_config or not provider_config.api_base:
             raise ValueError("Azure OpenAI requires api_base in config.")
     elif (
-        backend in {"openai_compat", "anthropic"}
+        backend in {"openai_compat", "anthropic", "gemini"}
         and spec
         and spec.is_direct
         and not spec.default_api_base
         and not (provider_config and provider_config.api_base)
     ):
         raise ValueError(f"Provider '{provider_name}' requires api_base in config.")
-    elif backend in {"anthropic", "openai_compat"} and not (
+    elif backend in {"anthropic", "openai_compat", "gemini"} and not (
         backend == "openai_compat" and model.startswith("bedrock/")
     ):
         needs_key = not (provider_config and provider_config.api_key)

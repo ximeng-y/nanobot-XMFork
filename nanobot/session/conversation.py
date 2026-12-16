@@ -112,6 +112,16 @@ def _message_input_id(message: Mapping[str, Any]) -> str | None:
     return None
 
 
+_REQUEST_SEMANTICS_KEYS = (
+    "content", "tool_calls", "reasoning_content", "thinking_blocks", "name",
+)
+
+
+def _request_semantics(message: Mapping[str, Any]) -> tuple[Any, ...]:
+    """请求语义字段；用于判断一条回答是否被实际改写。"""
+    return tuple(message.get(key) for key in _REQUEST_SEMANTICS_KEYS)
+
+
 def _message_matches_record(
     record: Mapping[str, Any],
     message: Mapping[str, Any],
@@ -1165,7 +1175,8 @@ class ConversationTree:
         root_id = self.root_node_id
         for node in self.selected_path():
             chunk = incoming[offset:offset + len(node.record_ids)]
-            changed = changed or chunk != current[offset:offset + len(node.record_ids)]
+            before_chunk = current[offset:offset + len(node.record_ids)]
+            changed = changed or chunk != before_chunk
             offset += len(node.record_ids)
             if not changed:
                 parent_id = node.id
@@ -1173,9 +1184,16 @@ class ConversationTree:
             if self.is_readonly(node.id):
                 raise ValueError("message is readonly")
             ids: list[str] = []
-            for message in chunk:
+            for message, before in zip(chunk, before_chunk):
                 record_id = new_conversation_id()
-                records[record_id] = MessageRecord(record_id, deepcopy(message))
+                copy = deepcopy(message)
+                if (
+                    copy.get("role") == "assistant"
+                    and _request_semantics(copy) != _request_semantics(before)
+                ):
+                    # 被实际改写的回答不能再重放旧的原生载荷。
+                    copy.pop("provider_replay", None)
+                records[record_id] = MessageRecord(record_id, copy)
                 ids.append(record_id)
             new_id = new_conversation_id()
             text = "\n".join(

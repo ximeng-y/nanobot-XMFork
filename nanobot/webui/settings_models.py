@@ -272,11 +272,11 @@ def resolve_settings_provider(
 
 def _provider_advanced_field_names(spec: ProviderSpec) -> list[str]:
     fields: list[str] = []
-    if spec.backend in {"openai_compat", "anthropic"}:
+    if spec.backend in {"openai_compat", "anthropic", "gemini"}:
         fields.append("extra_headers")
-    if spec.backend in {"openai_compat", "anthropic", "bedrock", "openai_codex", "xai_grok"}:
+    if spec.backend in {"openai_compat", "anthropic", "bedrock", "openai_codex", "xai_grok", "gemini"}:
         fields.append("extra_body")
-    if spec.backend in {"openai_compat", "anthropic"}:
+    if spec.backend in {"openai_compat", "anthropic", "gemini"}:
         fields.extend(("extra_query", "use_proxy"))
     adapter = oauth_provider_adapter(spec)
     if adapter is not None and adapter.supports_proxy and "use_proxy" not in fields:

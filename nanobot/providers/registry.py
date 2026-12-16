@@ -70,7 +70,7 @@ class ProviderSpec:
     settings_alias_for: str = ""  # compatibility alias grouped under this provider in Settings
 
     # "openai_compat" | "anthropic" | "azure_openai" | "openai_codex" | "xai_grok"
-    # | "github_copilot" | "bedrock"
+    # | "github_copilot" | "bedrock" | "gemini"
     backend: str = "openai_compat"
 
     # extra env vars / request headers supplied by the provider integration.
@@ -213,7 +213,7 @@ class ProviderSpec:
 
     @property
     def provider_api_configurable(self) -> bool:
-        return self.name == "openai" or (
+        return self.name in {"openai", "gemini"} or (
             self.is_direct and self.backend == "openai_compat" and "anthropic_messages" in self.request_apis
         )
 
@@ -241,7 +241,9 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         name="custom",
         keywords=(),
         env_key="",
-        request_apis=("chat_completions", "responses", "anthropic_messages"),
+        request_apis=(
+            "chat_completions", "responses", "anthropic_messages", "gemini_generate_content",
+        ),
         display_name="Custom",
         backend="openai_compat",
         is_direct=True,
@@ -690,7 +692,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         name="gemini",
         keywords=("gemini", "gemma"),
         env_key="GEMINI_API_KEY",
-        request_apis=("chat_completions", "responses"),
+        request_apis=("chat_completions", "responses", "gemini_generate_content"),
         display_name="Gemini",
         backend="openai_compat",
         default_api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -978,7 +980,9 @@ def create_dynamic_spec(
         name=normalized,
         keywords=(),
         env_key="",
-        request_apis=("chat_completions", "responses", "anthropic_messages"),
+        request_apis=(
+            "chat_completions", "responses", "anthropic_messages", "gemini_generate_content",
+        ),
         display_name=display_name or name.replace("-", " ").replace("_", " ").title(),
         backend="openai_compat",
         is_direct=True,

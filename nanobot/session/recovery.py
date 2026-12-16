@@ -187,6 +187,8 @@ def _checkpoint_message_key(message: Mapping[str, Any]) -> tuple[Any, ...]:
         message.get("tool_calls"),
         message.get("reasoning_content"),
         message.get("thinking_blocks"),
+        # 展示相同但签名/parts 不同的原生输出不是同一条消息。
+        message.get("provider_replay"),
     )
 
 

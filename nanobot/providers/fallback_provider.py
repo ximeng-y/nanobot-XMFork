@@ -196,6 +196,10 @@ class FallbackProvider(LLMProvider):
     def supports_pre_request_compaction(self, model: str | None = None) -> bool:
         return self._primary.supports_pre_request_compaction(model)
 
+    @property
+    def preserves_user_message_boundaries(self) -> bool:
+        return self._primary.preserves_user_message_boundaries
+
     def _primary_call_context(
         self,
         provider_context: ProviderCallContext,

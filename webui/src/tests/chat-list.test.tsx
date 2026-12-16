@@ -143,6 +143,77 @@ describe("ChatList", () => {
     expect(screen.getByText("Old notes")).toBeInTheDocument();
   });
 
+  it("orders bot groups by the manual order and moves them from the drag handle", () => {
+    const onReorderBots = vi.fn();
+    const sessions = [
+      session({ chatId: "local", title: "Local notes" }),
+      session({ chatId: "research", title: "Research notes", botId: "research", botName: "Research Bot" }),
+      session({ chatId: "design", title: "Design notes", botId: "design", botName: "Design Bot" }),
+    ];
+    const props = {
+      sessions,
+      activeKey: null,
+      onSelect: vi.fn(),
+      onRequestDelete: vi.fn(),
+      onTogglePin: vi.fn(),
+      onRequestRename: vi.fn(),
+      onToggleArchive: vi.fn(),
+      onReorderBots,
+    };
+    const { rerender } = render(<ChatList {...props} />);
+    const groupNames = () => screen.getAllByRole("region")
+      .map((region) => region.getAttribute("aria-label"));
+
+    // Without a manual order the default Bot leads and the rest use the automatic order.
+    expect(groupNames()).toEqual(["Default Bot", "Design Bot", "Research Bot"]);
+
+    rerender(<ChatList {...props} botOrder={["design", "research"]} />);
+    expect(groupNames()).toEqual(["Design Bot", "Research Bot", "Default Bot"]);
+
+    // Arrow keys on the handle are the keyboard equivalent of a drag.
+    fireEvent.keyDown(screen.getByTestId("bot-drag-handle-design"), { key: "ArrowDown" });
+    expect(onReorderBots).toHaveBeenCalledWith(["research", "design", "default"]);
+  });
+
+  it("keeps a bot group's session list and header order when only the Bot order changes", () => {
+    const sessions = [
+      session({ chatId: "research", title: "Research notes", botId: "research", botName: "Research Bot" }),
+      session({ chatId: "design", title: "Design notes", botId: "design", botName: "Design Bot" }),
+    ];
+    const { rerender } = render(
+      <ChatList
+        sessions={sessions}
+        activeKey={null}
+        onSelect={vi.fn()}
+        onRequestDelete={vi.fn()}
+        onTogglePin={vi.fn()}
+        onRequestRename={vi.fn()}
+        onToggleArchive={vi.fn()}
+        onReorderBots={vi.fn()}
+      />,
+    );
+    rerender(
+      <ChatList
+        sessions={sessions}
+        activeKey={null}
+        onSelect={vi.fn()}
+        onRequestDelete={vi.fn()}
+        onTogglePin={vi.fn()}
+        onRequestRename={vi.fn()}
+        onToggleArchive={vi.fn()}
+        onReorderBots={vi.fn()}
+        botOrder={["design", "research"]}
+      />,
+    );
+
+    expect(screen.getAllByRole("region").map((region) => region.getAttribute("aria-label")))
+      .toEqual(["Design Bot", "Research Bot"]);
+    expect(within(screen.getByRole("region", { name: "Design Bot" })).getByText("Design notes"))
+      .toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Research Bot" })).getByText("Research notes"))
+      .toBeInTheDocument();
+  });
+
   it("caps a bot group's session list and keeps its header outside the scroll area", () => {
     const sessions = Array.from({ length: 7 }, (_, index) =>
       session({

@@ -1497,6 +1497,10 @@ function Shell({
     }));
   }, [updateSidebarState]);
 
+  const onReorderBots = useCallback((botIds: string[]) => {
+    void updateSidebarState((current) => ({ ...current, bot_order: botIds }));
+  }, [updateSidebarState]);
+
   const onOpenSessionSearch = useCallback(() => {
     setMobileSidebarOpen(false);
     setSessionSearchOpen(true);
@@ -2423,6 +2427,8 @@ function Shell({
     pinnedPaneKeys: sidebarState.pinned_keys,
     archivedPaneKeys: sidebarState.archived_keys,
     sessionOrder: sidebarState.session_order,
+    botOrder: sidebarState.bot_order,
+    onReorderBots,
     titleOverrides: sidebarState.title_overrides,
     projectNameOverrides: sidebarState.project_name_overrides,
     collapsedGroups: sidebarState.collapsed_groups,

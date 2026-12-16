@@ -4,17 +4,25 @@ import {
 import { AlertCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { ActivityStep } from "@/components/thread/activity/ActivityStep";
+import { ActivityStep, type ActivityDisclosure } from "@/components/thread/activity/ActivityStep";
 import { WebActivityRow } from "@/components/thread/activity/WebActivityRow";
 import {
   presentWebSearchAction,
   type WebSearchRunModel,
 } from "@/components/thread/activity/web-search-model";
 
-export function WebSearchRun({ run, turnActive }: { run: WebSearchRunModel; turnActive: boolean }) {
+export function WebSearchRun({
+  run,
+  turnActive,
+  disclosure,
+}: {
+  run: WebSearchRunModel;
+  turnActive: boolean;
+  disclosure?: ActivityDisclosure;
+}) {
   return (
     <>
-      <WebSearchActionRow run={run} turnActive={turnActive} />
+      <WebSearchActionRow run={run} turnActive={turnActive} disclosure={disclosure} />
       {run.sources.map((source) => (
         <WebActivityRow
           key={source.href}
@@ -28,7 +36,15 @@ export function WebSearchRun({ run, turnActive }: { run: WebSearchRunModel; turn
   );
 }
 
-export function WebSearchActionRow({ run, turnActive }: { run: WebSearchRunModel; turnActive: boolean }) {
+export function WebSearchActionRow({
+  run,
+  turnActive,
+  disclosure,
+}: {
+  run: WebSearchRunModel;
+  turnActive: boolean;
+  disclosure?: ActivityDisclosure;
+}) {
   const { t } = useTranslation();
   const active = run.status === "running" && turnActive;
   const status = run.status === "running" && !turnActive ? "done" : run.status;
@@ -42,6 +58,7 @@ export function WebSearchActionRow({ run, turnActive }: { run: WebSearchRunModel
       label={presentation.label}
       detail={presentation.detail}
       labelClassName={presentation.detail ? "max-w-[50%]" : undefined}
+      disclosure={disclosure}
     />
   );
 }

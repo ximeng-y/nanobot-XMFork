@@ -132,10 +132,14 @@ test.describe("narrow tool details", () => {
     );
     await page.getByRole("button", { name: "正在处理", exact: true }).tap();
 
-    const toggles = page.getByTestId("tool-call-details-toggle");
-    const finalToggle = toggles.last();
-    await finalToggle.tap();
-    await expect(finalToggle).toHaveAttribute("aria-expanded", "true");
+    // Plain rows are the trigger themselves; URL rows keep the link and expose
+    // a trailing toggle instead, so pick whichever the last call rendered.
+    const rows = page.locator(
+      '[data-testid="activity-line"][data-thread-disclosure], [data-testid="activity-details-toggle"]',
+    );
+    const finalRow = rows.last();
+    await finalRow.tap();
+    await expect(finalRow).toHaveAttribute("aria-expanded", "true");
     const details = page.getByTestId("tool-call-details").last();
     expect(await details.evaluate((element) => (
       element.classList.contains("max-h-[min(16rem,50vh)]")

@@ -16,7 +16,7 @@ import { AlertCircle, FileSearch, type LucideIcon } from "lucide-react";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
-import { ActivityStep } from "@/components/thread/activity/ActivityStep";
+import { ActivityStep, type ActivityDisclosure } from "@/components/thread/activity/ActivityStep";
 import {
   describeGenericToolRun,
   type GenericToolRunItem,
@@ -33,7 +33,13 @@ interface GenericToolRunModel {
   icon: LucideIcon;
 }
 
-export function GenericToolRun({ items }: { items: GenericToolRunItem[] }) {
+export function GenericToolRun({
+  items,
+  disclosure,
+}: {
+  items: GenericToolRunItem[];
+  disclosure?: ActivityDisclosure;
+}) {
   const { t } = useTranslation();
   const model = useMemo(() => buildModel(items, t), [items, t]);
   const action = formatActivityTarget(t, model.label, model.detail);
@@ -45,6 +51,7 @@ export function GenericToolRun({ items }: { items: GenericToolRunItem[] }) {
       tone={model.status === "error" ? "error" : model.status === "done" ? "success" : "active"}
       label={action}
       detail={model.aside}
+      disclosure={disclosure}
     />
   );
 }

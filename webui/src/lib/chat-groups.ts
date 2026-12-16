@@ -45,6 +45,8 @@ export interface ChatGroupingOptions {
   titleOverrides: Record<string, string>;
   projectNameOverrides: Record<string, string>;
   sessionOrder: string[];
+  /** Manual Bot group order; unlisted Bots fall back to the automatic order. */
+  botOrder?: string[];
   showArchived: boolean;
   sort: SidebarSortMode;
   defaultWorkspacePath?: string | null;
@@ -387,7 +389,18 @@ function groupSessionsByBot(
     };
   });
 
+  const botOrderIndex = new Map(
+    (options.botOrder ?? []).map((botId, index) => [botId, index]),
+  );
   groups.sort((a, b) => {
+    // A manual order wins for the Bots it names; the rest keep the automatic order.
+    const aIndex = a.botId ? botOrderIndex.get(a.botId) : undefined;
+    const bIndex = b.botId ? botOrderIndex.get(b.botId) : undefined;
+    if (aIndex !== undefined && bIndex !== undefined && aIndex !== bIndex) {
+      return aIndex - bIndex;
+    }
+    if (aIndex !== undefined && bIndex === undefined) return -1;
+    if (aIndex === undefined && bIndex !== undefined) return 1;
     const defaultOrder = Number(a.botId !== DEFAULT_BOT_ID)
       - Number(b.botId !== DEFAULT_BOT_ID);
     if (defaultOrder !== 0) return defaultOrder;

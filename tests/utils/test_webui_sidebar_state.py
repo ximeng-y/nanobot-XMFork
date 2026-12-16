@@ -37,6 +37,7 @@ def test_sidebar_state_normalizes_partial_payload(tmp_path, monkeypatch) -> None
                 "pinned_keys": ["websocket:a", "websocket:a", "", 123],
                 "archived_keys": ["websocket:b"],
                 "session_order": ["websocket:b", "websocket:a", "websocket:b"],
+                "bot_order": ["research", "default", "research", ""],
                 "title_overrides": {"websocket:a": "  Release notes  ", "bad": ""},
                 "project_name_overrides": {"/repo": "  Core  ", "bad": ""},
                 "tags_by_key": {"websocket:a": ["work", "work", ""]},
@@ -76,6 +77,7 @@ def test_sidebar_state_normalizes_partial_payload(tmp_path, monkeypatch) -> None
     assert state["pinned_keys"] == ["websocket:a"]
     assert "archived_keys" not in state
     assert state["session_order"] == ["websocket:b", "websocket:a"]
+    assert state["bot_order"] == ["research", "default"]
     assert state["title_overrides"] == {"websocket:a": "Release notes"}
     assert state["project_name_overrides"] == {"/repo": "Core"}
     assert state["tags_by_key"] == {"websocket:a": ["work"]}
@@ -108,6 +110,7 @@ def test_sidebar_state_write_is_scoped_to_config_data_dir(tmp_path, monkeypatch)
             "pinned_keys": ["websocket:a"],
             "archived_keys": ["websocket:b"],
             "session_order": ["websocket:b", "websocket:a"],
+            "bot_order": ["research"],
             "title_overrides": {"websocket:a": "Release"},
             "project_name_overrides": {"/repo": "Core"},
             "view": {"density": "compact", "sort": "manual"},
@@ -117,6 +120,7 @@ def test_sidebar_state_write_is_scoped_to_config_data_dir(tmp_path, monkeypatch)
     assert state["pinned_keys"] == ["websocket:a"]
     assert "archived_keys" not in state
     assert state["session_order"] == ["websocket:b", "websocket:a"]
+    assert state["bot_order"] == ["research"]
     assert state["title_overrides"] == {"websocket:a": "Release"}
     assert state["project_name_overrides"] == {"/repo": "Core"}
     assert state["view"]["density"] == "compact"

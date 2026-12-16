@@ -832,6 +832,7 @@ export interface SidebarStatePayload {
   pinned_keys: string[];
   archived_keys: string[];
   session_order: string[];
+  bot_order: string[];
   title_overrides: Record<string, string>;
   project_name_overrides: Record<string, string>;
   tags_by_key: Record<string, string[]>;

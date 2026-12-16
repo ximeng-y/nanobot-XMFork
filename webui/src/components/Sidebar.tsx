@@ -87,6 +87,8 @@ interface SidebarProps {
   pinnedPaneKeys?: string[];
   archivedPaneKeys?: string[];
   sessionOrder?: string[];
+  botOrder?: string[];
+  onReorderBots?: (botIds: string[]) => void;
   titleOverrides?: Record<string, string>;
   projectNameOverrides?: Record<string, string>;
   collapsedGroups?: Record<string, boolean>;
@@ -326,6 +328,8 @@ export function Sidebar(props: SidebarProps) {
             pinnedPaneKeys={props.pinnedPaneKeys}
             archivedPaneKeys={props.archivedPaneKeys}
             sessionOrder={props.sessionOrder}
+            botOrder={props.botOrder}
+            onReorderBots={props.onReorderBots}
             titleOverrides={props.titleOverrides}
             projectNameOverrides={props.projectNameOverrides}
             collapsedGroups={props.collapsedGroups}

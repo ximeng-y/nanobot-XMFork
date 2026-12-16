@@ -247,7 +247,7 @@ describe("AgentActivityCluster", () => {
 
     const { rerender } = render(view(5));
     openLiveActivity();
-    const lastToggle = screen.getByTestId("tool-call-details-toggle");
+    const lastToggle = screen.getByTestId("activity-line");
     fireEvent.click(lastToggle);
     const lastDetails = screen.getByTestId("tool-call-details");
     const lastScrollContainer = lastDetails.closest<HTMLElement>(".overflow-y-auto")!;
@@ -256,7 +256,7 @@ describe("AgentActivityCluster", () => {
     lastScrollContainer.scrollTop = 48;
 
     rerender(view(6));
-    let toggles = screen.getAllByTestId("tool-call-details-toggle");
+    let toggles = screen.getAllByTestId("activity-line");
     expect(toggles).toHaveLength(2);
     expect(toggles[0]).toBe(lastToggle);
     expect(lastToggle).toHaveFocus();
@@ -271,21 +271,21 @@ describe("AgentActivityCluster", () => {
     expect(retainedDetails).not.toHaveTextContent("Elapsed: 5.0s");
 
     fireEvent.click(toggles[0]);
-    toggles = screen.getAllByTestId("tool-call-details-toggle");
+    toggles = screen.getAllByTestId("activity-line");
     expect(toggles).toHaveLength(1);
     expect(screen.queryByTestId("tool-call-details")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Show 5 earlier checks" }));
-    toggles = screen.getAllByTestId("tool-call-details-toggle");
+    toggles = screen.getAllByTestId("activity-line");
     expect(toggles).toHaveLength(6);
     fireEvent.click(toggles[4]);
     expect(screen.getAllByTestId("tool-call-details")).toHaveLength(1);
     expect(screen.getByTestId("tool-call-details")).toHaveTextContent("Elapsed: 4.0s");
 
     fireEvent.click(screen.getByRole("button", { name: "Hide 5 earlier checks" }));
-    expect(screen.getAllByTestId("tool-call-details-toggle")).toHaveLength(2);
+    expect(screen.getAllByTestId("activity-line")).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "Show 5 earlier checks" }));
-    expect(screen.getAllByTestId("tool-call-details-toggle")).toHaveLength(6);
+    expect(screen.getAllByTestId("activity-line")).toHaveLength(6);
     expect(screen.getAllByTestId("tool-call-details")).toHaveLength(1);
   });
 
@@ -598,12 +598,14 @@ describe("AgentActivityCluster", () => {
       />,
     );
 
-    const toggles = screen.getAllByTestId("tool-call-details-toggle");
-    expect(toggles).toHaveLength(2);
-    fireEvent.click(toggles[0]);
-    const firstDetails = screen.getByTestId("tool-call-details");
-    expect(firstDetails).toHaveTextContent('"path": "same.txt"');
-    expect(firstDetails).not.toHaveTextContent("second call result");
+    const row = screen.getByTestId("activity-line");
+    fireEvent.click(row);
+    let details = screen.getAllByTestId("tool-call-details");
+    expect(details).toHaveLength(2);
+    expect(details[0]).toHaveTextContent('"path": "same.txt"');
+    expect(details[0]).not.toHaveTextContent("second call result");
+    expect(details[1]).toHaveTextContent("Call 2 details");
+    expect(details[1]).toHaveTextContent("second call result");
 
     rerender(
       <AgentActivityCluster
@@ -614,13 +616,9 @@ describe("AgentActivityCluster", () => {
       />,
     );
 
-    const updatedDetails = screen.getByTestId("tool-call-details");
-    expect(updatedDetails).toBe(firstDetails);
-    expect(updatedDetails).toHaveTextContent("first call result");
-
-    fireEvent.click(screen.getAllByTestId("tool-call-details-toggle")[1]);
-    expect(screen.getAllByTestId("tool-call-details")[0]).toHaveTextContent("first call result");
-    expect(screen.getAllByTestId("tool-call-details")[1]).toHaveTextContent("second call result");
+    details = screen.getAllByTestId("tool-call-details");
+    expect(details[0]).toHaveTextContent("first call result");
+    expect(details[1]).toHaveTextContent("second call result");
   });
 
   it("formats tool details without clipping and redacts sensitive object keys", () => {
@@ -667,7 +665,7 @@ describe("AgentActivityCluster", () => {
       />,
     );
 
-    fireEvent.click(screen.getByTestId("tool-call-details-toggle"));
+    fireEvent.click(screen.getByTestId("activity-line"));
     const details = screen.getByTestId("tool-call-details");
     expect(details).toHaveClass("max-h-[min(16rem,50vh)]", "overflow-y-auto", "overscroll-contain");
     expect(details).toHaveTextContent("first line");
@@ -750,7 +748,7 @@ describe("AgentActivityCluster", () => {
       />,
     );
 
-    for (const toggle of screen.getAllByTestId("tool-call-details-toggle")) {
+    for (const toggle of screen.getAllByTestId("activity-line")) {
       fireEvent.click(toggle);
     }
     const detailNodes = screen.getAllByTestId("tool-call-details");

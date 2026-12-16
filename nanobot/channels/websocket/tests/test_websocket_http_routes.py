@@ -2512,6 +2512,7 @@ async def test_webui_sidebar_state_routes_are_config_dir_scoped(
         payload = {
             "pinned_keys": ["websocket:sidebar"],
             "session_order": ["websocket:old", "websocket:sidebar"],
+            "bot_order": ["research", "default"],
             "title_overrides": {"websocket:sidebar": "Pinned work"},
             "view": {"density": "compact", "show_archived": True},
         }
@@ -2529,6 +2530,7 @@ async def test_webui_sidebar_state_routes_are_config_dir_scoped(
         assert body["archived_keys"] == ["websocket:old"]
         assert await sm.state.archived_keys() == ["websocket:old"]
         assert body["session_order"] == ["websocket:old", "websocket:sidebar"]
+        assert body["bot_order"] == ["research", "default"]
         assert body["title_overrides"] == {"websocket:sidebar": "Pinned work"}
         assert body["view"]["density"] == "compact"
 

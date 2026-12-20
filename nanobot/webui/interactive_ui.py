@@ -26,6 +26,23 @@ MAX_INTERACTIVE_HTML_BYTES = 262_144
 MAX_AUTO_REPAIR_ATTEMPTS = 3
 _OPEN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
 _COMMENTS = re.compile(r"<!--[\s\S]*?-->")
+_NETWORK_API_RE = re.compile(r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b")
+_RAW_OR_RCDATA_OPEN_RE = re.compile(r"<(script|style|textarea|title)(?=[ \t\n\f\r>/]|$)", re.I | re.ASCII)
+_CRITICAL_CLOSE_HERE_RE = re.compile(r"</(?:script|style)[ \t\n\f\r]*>", re.I | re.ASCII)
+_HTML_OPEN_TAG_RE = re.compile(r"<[a-zA-Z][^ \t\n\f\r/>]*(?=[ \t\n\f\r/>])", re.ASCII)
+_RAW_OR_RCDATA_CLOSE_RE = {
+    "script": re.compile(r"</script[ \t\n\f\r]*>", re.I | re.ASCII),
+    "style": re.compile(r"</style[ \t\n\f\r]*>", re.I | re.ASCII),
+    "textarea": re.compile(r"</textarea[ \t\n\f\r]*>", re.I | re.ASCII),
+    "title": re.compile(r"</title[ \t\n\f\r]*>", re.I | re.ASCII),
+}
+_JS_REGEX_PREFIX_KEYWORDS = frozenset({
+    "return", "case", "throw", "in", "instanceof", "typeof",
+    "void", "delete", "new", "do", "else", "of", "yield", "await",
+})
+_JS_REGEX_PREFIX_PUNCT = frozenset("([{},;:?=!&|^~+-*%<>")
+_HTML_SPACES = frozenset(" \t\n\f\r")
+_JS_SPACES = frozenset(" \t\n\f\r\v\u00a0\ufeff")
 
 
 @dataclass(frozen=True)
@@ -142,7 +159,10 @@ class _StructureCheck(HTMLParser):
         self.invalid = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self._BLOCKS:
+        if tag in {"textarea", "title"}:
+            # RCDATA 标签内部文本不参与块级标签平衡检查。
+            self.set_cdata_mode(tag)
+        elif tag in self._BLOCKS:
             self.stack.append(tag)
 
     def handle_endtag(self, tag: str) -> None:
@@ -209,6 +229,238 @@ def _has_forbidden_css_resource(css: str) -> bool:
     return False
 
 
+def _is_ascii_letter(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+
+
+def _is_js_ident_start(ch: str) -> bool:
+    return _is_ascii_letter(ch) or ch in ("_", "$")
+
+
+def _is_js_ident_part(ch: str) -> bool:
+    return _is_js_ident_start(ch) or ("0" <= ch <= "9")
+
+
+def _scan_js_regex_literal_end(source: str, start: int) -> int:
+    i = start + 1
+    n = len(source)
+    in_class = False
+    while i < n:
+        ch = source[i]
+        if ch in ("\n", "\r"):
+            return -1
+        if ch == "\\":
+            if i + 1 >= n or source[i + 1] in ("\n", "\r"):
+                return -1
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "/":
+            i += 1
+            while i < n and _is_ascii_letter(source[i]):
+                i += 1
+            return i
+        i += 1
+    return -1
+
+
+def _strip_js_non_executable(source: str) -> str:
+    # 剥离注释、字符串、正则字面量与模板字面量纯文本，仅保留可执行代码与模板插值表达式。
+    out: list[str] = []
+    template_braces: list[int] = []
+    in_template = False
+    can_start_regex = True
+    after_dot = False
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if in_template:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                in_template = False
+                can_start_regex = False
+                after_dot = False
+                out.append(" ")
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and source[i + 1] == "{":
+                template_braces.append(0)
+                in_template = False
+                can_start_regex = True
+                after_dot = False
+                out.append(" ")
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch in _JS_SPACES:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            out.append(" ")
+            i += 2
+            while i < n and source[i] not in ("\n", "\r"):
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append(" ")
+            i += 2
+            while i < n and not (source[i] == "*" and i + 1 < n and source[i + 1] == "/"):
+                i += 1
+            if i < n:
+                i += 2
+            continue
+        if ch == "/" and can_start_regex:
+            regex_end = _scan_js_regex_literal_end(source, i)
+            if regex_end != -1:
+                out.append(" ")
+                i = regex_end
+                can_start_regex = False
+                after_dot = False
+                continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                cur = source[i]
+                if cur == "\\":
+                    if i + 2 < n and source[i + 1] == "\r" and source[i + 2] == "\n":
+                        i += 3
+                    else:
+                        i += 2
+                    continue
+                if cur == quote:
+                    i += 1
+                    break
+                if cur in ("\n", "\r"):
+                    break
+                i += 1
+            can_start_regex = False
+            after_dot = False
+            continue
+        if ch == "`":
+            out.append(" ")
+            in_template = True
+            i += 1
+            continue
+        if template_braces:
+            if ch == "{":
+                template_braces[-1] += 1
+            elif ch == "}":
+                if template_braces[-1] == 0:
+                    template_braces.pop()
+                    in_template = True
+                    out.append(" ")
+                    i += 1
+                    continue
+                template_braces[-1] -= 1
+        if _is_js_ident_start(ch):
+            start = i
+            i += 1
+            while i < n and _is_js_ident_part(source[i]):
+                i += 1
+            word = source[start:i]
+            out.append(word)
+            can_start_regex = (not after_dot) and (word in _JS_REGEX_PREFIX_KEYWORDS)
+            after_dot = False
+            continue
+        if (ch == "+" and nxt == "+") or (ch == "-" and nxt == "-"):
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            after_dot = False
+            continue
+        if ch == ".":
+            out.append(ch)
+            i += 1
+            can_start_regex = False
+            after_dot = True
+            continue
+        out.append(ch)
+        can_start_regex = ch == "/" or ch in _JS_REGEX_PREFIX_PUNCT
+        after_dot = False
+        i += 1
+    return "".join(out)
+
+
+def _find_html_tag_end(html: str, start: int) -> int:
+    i = start
+    n = len(html)
+    expect_attr_value = False
+    while i < n:
+        ch = html[i]
+        if expect_attr_value and ch in ('"', "'"):
+            end_quote = html.find(ch, i + 1)
+            if end_quote == -1:
+                return -1
+            i = end_quote + 1
+            expect_attr_value = False
+            continue
+        if ch == ">":
+            return i
+        if ch == "=":
+            expect_attr_value = True
+        elif ch not in _HTML_SPACES:
+            expect_attr_value = False
+        i += 1
+    return -1
+
+
+def _has_unclosed_critical_tag(html: str) -> bool:
+    # 按 HTML 原始文本/RCDATA 语义顺序扫描，避免误计注释、textarea/title 或脚本字面量内的标签。
+    i = 0
+    n = len(html)
+    while i < n:
+        lt = html.find("<", i)
+        if lt == -1:
+            return False
+        i = lt
+        if html.startswith("<!--", i):
+            comment_end = html.find("-->", i + 4)
+            if comment_end == -1:
+                return False
+            i = comment_end + 3
+            continue
+        open_match = _RAW_OR_RCDATA_OPEN_RE.match(html, i)
+        if open_match:
+            tag = open_match.group(1).lower()
+            close_re = _RAW_OR_RCDATA_CLOSE_RE.get(tag)
+            if close_re is not None:
+                is_critical = tag in ("script", "style")
+                tag_end = _find_html_tag_end(html, open_match.end())
+                if tag_end == -1:
+                    return is_critical
+                close_match = close_re.search(html, tag_end + 1)
+                if close_match is None:
+                    return is_critical
+                i = close_match.end()
+                continue
+        if _CRITICAL_CLOSE_HERE_RE.match(html, i):
+            return True
+        tag_match = _HTML_OPEN_TAG_RE.match(html, i)
+        if tag_match:
+            tag_end = _find_html_tag_end(html, tag_match.end())
+            if tag_end != -1:
+                i = tag_end + 1
+                continue
+        i += 1
+    return False
+
+
 class _ResourceCheck(HTMLParser):
     _ATTRIBUTES = frozenset({"src", "href", "xlink:href", "action", "formaction", "poster"})
 
@@ -243,8 +495,7 @@ class _ResourceCheck(HTMLParser):
         if self._text_tag == "style":
             self.invalid |= _has_forbidden_css_resource(text)
         elif self._text_tag == "script":
-            script = re.sub(r"/\*[\s\S]*?\*/|(?m:^\s*//[^\n]*)", "", text)
-            self.invalid |= bool(re.search(r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b", script))
+            self.invalid |= bool(_NETWORK_API_RE.search(_strip_js_non_executable(text)))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._check_attributes(tag, attrs)
@@ -296,13 +547,10 @@ def validate_interactive_html_fragment(html: str) -> tuple[StaticValidationIssue
             "external_resource",
             "Only HTTP/HTTPS links and HTTPS, data: or blob: images are allowed; external scripts, styles and network APIs are blocked.",
         ))
-    if any(
-        len(re.findall(rf"<{tag}\b", source, re.I)) != len(re.findall(rf"</{tag}\s*>", source, re.I))
-        for tag in ("script", "style")
-    ):
+    if _has_unclosed_critical_tag(html):
         issues.append(StaticValidationIssue("unclosed_critical_tag", "Close all script and style tags."))
     parser = _StructureCheck()
-    parser.feed(source)
+    parser.feed(html)
     parser.close()
     if parser.invalid or parser.stack:
         issues.append(StaticValidationIssue("unbalanced_structure", "Block tags are unbalanced."))

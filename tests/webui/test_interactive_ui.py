@@ -83,8 +83,28 @@ def test_nested_example_crlf_and_unclosed_fence():
     ("<form action='/submit'><button formaction='https://example.com'>send</button></form>", "external_resource"),
     ("<style>.cover { background: url('/image.png'); }</style>", "external_resource"),
     ("<script>fetch('/secret')</script>", "external_resource"),
+    ("<script>window.fetch('/secret')</script>", "external_resource"),
+    ("<script>new XMLHttpRequest()</script>", "external_resource"),
+    ("<script>new WebSocket(u)</script>", "external_resource"),
+    ("<script>new EventSource(u)</script>", "external_resource"),
+    ("<script>const r = `${fetch('/x')}`;</script>", "external_resource"),
+    ("<script>const r = `${(() => { const s = `ignore fetch ${new WebSocket(u)}`; return s; })()}`;</script>", "external_resource"),
+    ("<script>const u = 'https://example.com'; fetch('/x')</script>", "external_resource"),
+    ("<script>const esc = (s) => s.replace(/[\"'<>&]/g, c => c); fetch('/x');</script>", "external_resource"),
+    ("<script>const re = /'foo/; new WebSocket(u);</script>", "external_resource"),
+    ("<script>const re = /[/*]/; fetch('/x');</script>", "external_resource"),
+    ("<script>const n = a / b / c; fetch('/x');</script>", "external_resource"),
+    ("<script>fetch('/x')", "external_resource"),
     ("<style>@import 'anything';</style>", "external_resource"),
     ("<script>const a = 1", "unclosed_critical_tag"),
+    ("<script type='module'", "unclosed_critical_tag"),
+    ("<style>.a { color: red; }", "unclosed_critical_tag"),
+    ("</script>", "unclosed_critical_tag"),
+    ("<div>ok</div></style>", "unclosed_critical_tag"),
+    ("<script>const a = 1;</script></script>", "unclosed_critical_tag"),
+    ("<ſcript>x</script>", "unclosed_critical_tag"),
+    ("<script\u0085>x</script>", "unclosed_critical_tag"),
+    ("<script\ufeff>x</script>", "unclosed_critical_tag"),
     ("<section><div>broken</section>", "unbalanced_structure"),
 ])
 def test_static_failures(html, code):
@@ -120,6 +140,22 @@ def test_static_valid_exact_utf8_limit_and_all_diagnostics():
         issue.code for issue in validate_interactive_html_fragment("<html><iframe src='https://example.com'></iframe></html>")
     }
     assert validate_interactive_html_fragment("<script>// fetch example\nconst a=1;</script>") == ()
+    for html in [
+        "<script>const x = 1; // fetch example</script>",
+        "<script>const msg = \"Uses \\\"fetch\\\" API\"; const tip = 'about \\'WebSocket\\'';</script>",
+        "<script>const tip = `about WebSocket and \\${fetch('/x')} ${\"EventSource\"}`;</script>",
+        "<script>const hasFetch = /fetch/i.test(text);</script>",
+        "<script>const tpl = \"<style>.a{}</style><script>\";</script>",
+        "<script>const marker = \"<!--\";</script><!-- <script>unclosed --><p>ok</p>",
+        "<script data-expr=\"a > b\">const ok = 1;</script>",
+        "<textarea><script>unclosed</textarea>",
+        "<title><style>example</title>",
+        "<!-- <script>unclosed -->",
+        "<div data-snippet=\"<script>\">ok</div>",
+        "<script-card>custom element</script-card>",
+        "<ſcript>x</ſcript>",
+    ]:
+        assert validate_interactive_html_fragment(html) == ()
 
 
 def test_edits_are_ordered_exact_and_atomic():

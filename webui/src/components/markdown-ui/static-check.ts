@@ -102,6 +102,277 @@ function hasForbiddenCssResource(css: string): boolean {
   });
 }
 
+const NETWORK_API_RE = /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/;
+const RAW_OR_RCDATA_OPEN_RE = /<(script|style|textarea|title)(?=[ \t\n\f\r>/]|$)/iy;
+const CRITICAL_CLOSE_HERE_RE = /<\/(?:script|style)[ \t\n\f\r]*>/iy;
+const HTML_OPEN_TAG_RE = /<[a-zA-Z][^ \t\n\f\r/>]*(?=[ \t\n\f\r/>])/y;
+const RAW_OR_RCDATA_CLOSE_RE: Record<string, RegExp> = {
+  script: /<\/script[ \t\n\f\r]*>/gi,
+  style: /<\/style[ \t\n\f\r]*>/gi,
+  textarea: /<\/textarea[ \t\n\f\r]*>/gi,
+  title: /<\/title[ \t\n\f\r]*>/gi,
+};
+const JS_REGEX_PREFIX_KEYWORDS = new Set([
+  "return", "case", "throw", "in", "instanceof", "typeof",
+  "void", "delete", "new", "do", "else", "of", "yield", "await",
+]);
+const JS_REGEX_PREFIX_PUNCT = "([{},;:?=!&|^~+-*%<>";
+
+function isAsciiLetter(ch: string): boolean {
+  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z");
+}
+
+function isJsIdentStart(ch: string): boolean {
+  return isAsciiLetter(ch) || ch === "_" || ch === "$";
+}
+
+function isJsIdentPart(ch: string): boolean {
+  return isJsIdentStart(ch) || (ch >= "0" && ch <= "9");
+}
+
+function isHtmlSpace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
+}
+
+function isJsSpace(ch: string): boolean {
+  return isHtmlSpace(ch) || ch === "\v" || ch === "\u00a0" || ch === "\ufeff";
+}
+
+function scanJsRegexLiteralEnd(source: string, start: number): number {
+  let i = start + 1;
+  const n = source.length;
+  let inClass = false;
+  while (i < n) {
+    const ch = source[i];
+    if (ch === "\n" || ch === "\r") return -1;
+    if (ch === "\\") {
+      if (i + 1 >= n || source[i + 1] === "\n" || source[i + 1] === "\r") return -1;
+      i += 2;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      i++;
+      continue;
+    }
+    if (ch === "/") {
+      i++;
+      while (i < n && isAsciiLetter(source[i])) i++;
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function stripJsNonExecutable(source: string): string {
+  // 剥离注释、字符串、正则字面量与模板字面量纯文本，仅保留可执行代码与模板插值表达式。
+  const out: string[] = [];
+  const templateBraces: number[] = [];
+  let inTemplate = false;
+  let canStartRegex = true;
+  let afterDot = false;
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    if (inTemplate) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        inTemplate = false;
+        canStartRegex = false;
+        afterDot = false;
+        out.push(" ");
+        i++;
+        continue;
+      }
+      if (ch === "$" && source[i + 1] === "{") {
+        templateBraces.push(0);
+        inTemplate = false;
+        canStartRegex = true;
+        afterDot = false;
+        out.push(" ");
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (isJsSpace(ch)) {
+      out.push(ch);
+      i++;
+      continue;
+    }
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      out.push(" ");
+      i += 2;
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out.push(" ");
+      i += 2;
+      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i++;
+      if (i < n) i += 2;
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      const regexEnd = scanJsRegexLiteralEnd(source, i);
+      if (regexEnd !== -1) {
+        out.push(" ");
+        i = regexEnd;
+        canStartRegex = false;
+        afterDot = false;
+        continue;
+      }
+    }
+    if (ch === "'" || ch === "\"") {
+      const quote = ch;
+      out.push(" ");
+      i++;
+      while (i < n) {
+        const cur = source[i];
+        if (cur === "\\") {
+          i += source[i + 1] === "\r" && source[i + 2] === "\n" ? 3 : 2;
+          continue;
+        }
+        if (cur === quote) {
+          i++;
+          break;
+        }
+        if (cur === "\n" || cur === "\r") break;
+        i++;
+      }
+      canStartRegex = false;
+      afterDot = false;
+      continue;
+    }
+    if (ch === "`") {
+      out.push(" ");
+      inTemplate = true;
+      i++;
+      continue;
+    }
+    if (templateBraces.length > 0) {
+      if (ch === "{") {
+        templateBraces[templateBraces.length - 1]++;
+      } else if (ch === "}") {
+        if (templateBraces[templateBraces.length - 1] === 0) {
+          templateBraces.pop();
+          inTemplate = true;
+          out.push(" ");
+          i++;
+          continue;
+        }
+        templateBraces[templateBraces.length - 1]--;
+      }
+    }
+    if (isJsIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < n && isJsIdentPart(source[i])) i++;
+      const word = source.slice(start, i);
+      out.push(word);
+      canStartRegex = !afterDot && JS_REGEX_PREFIX_KEYWORDS.has(word);
+      afterDot = false;
+      continue;
+    }
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      out.push(ch, next);
+      i += 2;
+      afterDot = false;
+      continue;
+    }
+    if (ch === ".") {
+      out.push(ch);
+      i++;
+      canStartRegex = false;
+      afterDot = true;
+      continue;
+    }
+    out.push(ch);
+    canStartRegex = ch === "/" || JS_REGEX_PREFIX_PUNCT.includes(ch);
+    afterDot = false;
+    i++;
+  }
+  return out.join("");
+}
+
+function findHtmlTagEnd(html: string, start: number): number {
+  let i = start;
+  let expectAttrValue = false;
+  while (i < html.length) {
+    const ch = html[i];
+    if (expectAttrValue && (ch === "\"" || ch === "'")) {
+      const endQuote = html.indexOf(ch, i + 1);
+      if (endQuote === -1) return -1;
+      i = endQuote + 1;
+      expectAttrValue = false;
+      continue;
+    }
+    if (ch === ">") return i;
+    if (ch === "=") {
+      expectAttrValue = true;
+    } else if (!isHtmlSpace(ch)) {
+      expectAttrValue = false;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function hasUnclosedCriticalTag(html: string): boolean {
+  // 按 HTML 原始文本/RCDATA 语义顺序扫描，避免误计注释、textarea/title 或脚本字面量内的标签。
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) return false;
+    i = lt;
+    if (html.startsWith("<!--", i)) {
+      const commentEnd = html.indexOf("-->", i + 4);
+      if (commentEnd === -1) return false;
+      i = commentEnd + 3;
+      continue;
+    }
+    RAW_OR_RCDATA_OPEN_RE.lastIndex = i;
+    const openMatch = RAW_OR_RCDATA_OPEN_RE.exec(html);
+    if (openMatch) {
+      const tag = openMatch[1].toLowerCase();
+      const isCritical = tag === "script" || tag === "style";
+      const tagEnd = findHtmlTagEnd(html, i + openMatch[0].length);
+      if (tagEnd === -1) return isCritical;
+      const closeRe = RAW_OR_RCDATA_CLOSE_RE[tag];
+      closeRe.lastIndex = tagEnd + 1;
+      const closeMatch = closeRe.exec(html);
+      if (!closeMatch) return isCritical;
+      i = closeMatch.index + closeMatch[0].length;
+      continue;
+    }
+    CRITICAL_CLOSE_HERE_RE.lastIndex = i;
+    if (CRITICAL_CLOSE_HERE_RE.exec(html)) return true;
+    HTML_OPEN_TAG_RE.lastIndex = i;
+    const tagMatch = HTML_OPEN_TAG_RE.exec(html);
+    if (tagMatch) {
+      const tagEnd = findHtmlTagEnd(html, i + tagMatch[0].length);
+      if (tagEnd !== -1) {
+        i = tagEnd + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+  return false;
+}
+
 function hasForbiddenResources(fragment: DocumentFragment): boolean {
   for (const element of fragment.querySelectorAll("*")) {
     const tag = element.localName.toLowerCase();
@@ -109,8 +380,7 @@ function hasForbiddenResources(fragment: DocumentFragment): boolean {
     if (hasForbiddenCssResource(element.getAttribute("style") ?? "")
       || (tag === "style" && hasForbiddenCssResource(element.textContent ?? ""))) return true;
     if (tag === "script") {
-      const script = (element.textContent ?? "").replace(/\/\*[\s\S]*?\*\/|^\s*\/\/[^\n]*/gm, "");
-      if (/\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/.test(script)) return true;
+      if (NETWORK_API_RE.test(stripJsNonExecutable(element.textContent ?? ""))) return true;
     }
     for (const attribute of element.attributes) {
       const name = attribute.name.toLowerCase();
@@ -144,9 +414,7 @@ export function validateUiHtmlClient(html: string): Array<{ code: string; messag
   if (hasForbiddenResources(template.content)) {
     issues.push({ code: "external_resource", message: "Only HTTP/HTTPS links and HTTPS, data: or blob: images are allowed; external scripts, styles and network APIs are blocked." });
   }
-  if (["script", "style"].some((tag) =>
-    (source.match(new RegExp(`<${tag}\\b`, "gi"))?.length ?? 0)
-      !== (source.match(new RegExp(`</${tag}\\s*>`, "gi"))?.length ?? 0))) {
+  if (hasUnclosedCriticalTag(html)) {
     issues.push({ code: "unclosed_critical_tag", message: "Close all script and style tags." });
   }
   return issues;

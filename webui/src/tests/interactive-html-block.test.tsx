@@ -78,6 +78,58 @@ describe("interactive HTML cards", () => {
     ]));
   });
 
+  it("checks script network APIs and critical tag closure without lexical false positives", () => {
+    for (const valid of [
+      "<script>const x = 1; // fetch example</script>",
+      "<script>const msg = \"Uses \\\"fetch\\\" API\"; const tip = 'about \\'WebSocket\\'';</script>",
+      "<script>const tip = `about WebSocket and \\${fetch('/x')} ${\"EventSource\"}`;</script>",
+      "<script>const hasFetch = /fetch/i.test(text);</script>",
+      "<script>const tpl = \"<style>.a{}</style><script>\";</script>",
+      "<script>const marker = \"<!--\";</script><!-- <script>unclosed --><p>ok</p>",
+      "<script data-expr=\"a > b\">const ok = 1;</script>",
+      "<textarea><script>unclosed</textarea>",
+      "<title><style>example</title>",
+      "<!-- <script>unclosed -->",
+      "<div data-snippet=\"<script>\">ok</div>",
+      "<script-card>custom element</script-card>",
+      "<ſcript>x</ſcript>",
+    ]) {
+      expect(validateUiHtmlClient(valid)).toEqual([]);
+    }
+    for (const blocked of [
+      "<script>window.fetch('/x')</script>",
+      "<script>new XMLHttpRequest()</script>",
+      "<script>new WebSocket(u)</script>",
+      "<script>new EventSource(u)</script>",
+      "<script>const r = `${fetch('/x')}`;</script>",
+      "<script>const r = `${(() => { const s = `ignore fetch ${new WebSocket(u)}`; return s; })()}`;</script>",
+      "<script>const u = 'https://example.com'; fetch('/x')</script>",
+      "<script>const esc = (s) => s.replace(/[\"'<>&]/g, c => c); fetch('/x');</script>",
+      "<script>const re = /'foo/; new WebSocket(u);</script>",
+      "<script>const re = /[/*]/; fetch('/x');</script>",
+      "<script>const n = a / b / c; fetch('/x');</script>",
+    ]) {
+      expect(validateUiHtmlClient(blocked)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "external_resource" }),
+      ]));
+    }
+    for (const unclosed of [
+      "<script>const a = 1",
+      "<script type='module'",
+      "<style>.a { color: red; }",
+      "</script>",
+      "<div>ok</div></style>",
+      "<script>const a = 1;</script></script>",
+      "<ſcript>x</script>",
+      "<script\u0085>x</script>",
+      "<script\ufeff>x</script>",
+    ]) {
+      expect(validateUiHtmlClient(unclosed)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "unclosed_critical_tag" }),
+      ]));
+    }
+  });
+
   it("shows only a compact generating status while streaming", () => {
     const { container } = render(<MarkdownCodeContext.Provider value={{ streaming: true, highlight: false, documentReadOnly: false }}>
       <MarkdownCodeBlock language="ui-html" code={html} blockIndex={0} />

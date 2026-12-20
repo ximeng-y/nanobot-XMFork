@@ -1287,6 +1287,58 @@ function findHtmlTagEnd(html: string, start: number): number {
   return -1;
 }
 
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  excl: "!", QUOT: "\"", quot: "\"", num: "#", dollar: "$", percnt: "%", AMP: "&", amp: "&",
+  apos: "'", lpar: "(", rpar: ")", ast: "*", midast: "*", plus: "+", comma: ",", period: ".",
+  sol: "/", colon: ":", semi: ";", LT: "<", lt: "<", equals: "=", GT: ">", gt: ">", quest: "?",
+  commat: "@", lbrack: "[", lsqb: "[", bsol: "\\", rbrack: "]", rsqb: "]", Hat: "^",
+  lowbar: "_", UnderBar: "_", DiacriticalGrave: "`", grave: "`", lbrace: "{", lcub: "{",
+  verbar: "|", vert: "|", VerticalLine: "|", rbrace: "}", rcub: "}",
+};
+const HTML_LEGACY_ENTITIES: Record<string, string> = {
+  amp: "&", AMP: "&", lt: "<", LT: "<", gt: ">", GT: ">", quot: "\"", QUOT: "\"",
+};
+
+function decodeHtmlAttributeValue(value: string): string {
+  if (!value.includes("&")) return value;
+  let result = "";
+  let i = 0;
+  while (i < value.length) {
+    const amp = value.indexOf("&", i);
+    if (amp === -1) {
+      result += value.slice(i);
+      break;
+    }
+    result += value.slice(i, amp);
+    i = amp + 1;
+    if (value[i] === "#") {
+      const numeric = /^(?:[xX]([0-9a-fA-F]+)|([0-9]+));?/.exec(value.slice(i + 1));
+      if (numeric) {
+        const codePoint = numeric[1] !== undefined ? Number.parseInt(numeric[1], 16) : Number.parseInt(numeric[2], 10);
+        result += (codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff))
+          ? "\ufffd"
+          : String.fromCodePoint(codePoint);
+        i += 1 + numeric[0].length;
+        continue;
+      }
+    } else {
+      const named = /^([A-Za-z][A-Za-z0-9]*)(;?)/.exec(value.slice(i));
+      if (named) {
+        const entity = named[2] === ";"
+          ? HTML_NAMED_ENTITIES[named[1]]
+          : HTML_LEGACY_ENTITIES[named[1]];
+        if (entity !== undefined) {
+          result += entity;
+          i += named[0].length;
+          continue;
+        }
+      }
+    }
+    result += "&";
+  }
+  return result;
+}
+
 function parseHtmlTagSyntax(html: string, start: number, end: number): { attrs: Map<string, string>; selfClosing: boolean } {
   // 解析开始标签属性与自闭合标记，用于命名空间与集成点判定。
   const attrs = new Map<string, string>();
@@ -1329,7 +1381,7 @@ function parseHtmlTagSyntax(html: string, start: number, end: number): { attrs: 
         value = html.slice(valueStart, i);
       }
     }
-    if (!attrs.has(name)) attrs.set(name, value);
+    if (!attrs.has(name)) attrs.set(name, decodeHtmlAttributeValue(value));
   }
   return { attrs, selfClosing };
 }
@@ -1419,7 +1471,7 @@ class HtmlContextTracker {
   enterForeignStart(tag: string, attrs: Map<string, string>, selfClosing = false): void {
     if (this.stack.length === 0 || selfClosing) return;
     const parentNamespace = this.stack[this.stack.length - 1].namespace;
-    const namespace = tag === "svg" ? "svg" : tag === "math" ? "math" : parentNamespace;
+    const namespace = parentNamespace;
     const htmlIntegration = (namespace === "svg" && SVG_HTML_INTEGRATION_TAGS.has(tag))
       || (namespace === "math"
         && tag === "annotation-xml"

@@ -149,6 +149,9 @@ describe("interactive HTML cards", () => {
       "<svg><script><![CDATA[const a = 1]]></script></svg>",
       "<svg><script/>fetch('/x')</svg>",
       "<svg><style/>a{background:url(http://evil.test/x)}</svg>",
+      "<math><annotation-xml encoding='text&#47;html'><xmp><script>fetch('/x')</script></xmp></annotation-xml></math>",
+      "<svg><font color='red'><xmp><script>fetch('/x')</script></xmp></font></svg>",
+      "<math><mi><xmp><script>fetch('/x')</script></xmp></mi></math>",
     ]) {
       expect(validateUiHtmlClient(valid)).toEqual([]);
     }
@@ -241,6 +244,14 @@ describe("interactive HTML cards", () => {
       "<math><annotation-xml encoding='text/html'><script>fetch('/x')</script></annotation-xml></math>",
       "<svg><style>a{background:url(http://evil.test/x)}</style></svg>",
       "<svg><script><![CDATA[fetch('/x')]]></script></svg>",
+      "<svg><math><mi><xmp><img src='/x'></xmp></mi></math></svg>",
+      "<math><svg><title><xmp><img src='/x'></xmp></title></svg></math>",
+      "<svg><math><mi><title><img src='/x'></title></svg>",
+      "<math><mi><mglyph><xmp><img src='/x'></xmp></mglyph></mi></math>",
+      "<math><annotation-xml encoding='text&#47;html'><script>fetch('/x')</script></annotation-xml></math>",
+      "<math><annotation-xml encoding='text&#x2f;html'><script>fetch('/x')</script></annotation-xml></math>",
+      "<math><annotation-xml encoding='text&sol;html'><script>fetch('/x')</script></annotation-xml></math>",
+      "<math><annotation-xml encoding='text&#47;html'><script/>fetch('/x')//</annotation-xml></math>",
     ]) {
       expect(validateUiHtmlClient(blocked)).toEqual(expect.arrayContaining([
         expect.objectContaining({ code: "external_resource" }),

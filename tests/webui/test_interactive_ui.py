@@ -171,6 +171,14 @@ def test_nested_example_crlf_and_unclosed_fence():
     ("<math><annotation-xml encoding='text/html'><script>fetch('/x')</script></annotation-xml></math>", "external_resource"),
     ("<svg><style>a{background:url(http://evil.test/x)}</style></svg>", "external_resource"),
     ("<svg><script><![CDATA[fetch('/x')]]></script></svg>", "external_resource"),
+    ("<svg><math><mi><xmp><img src='/x'></xmp></mi></math></svg>", "external_resource"),
+    ("<math><svg><title><xmp><img src='/x'></xmp></title></svg></math>", "external_resource"),
+    ("<svg><math><mi><title><img src='/x'></title></svg>", "external_resource"),
+    ("<math><mi><mglyph><xmp><img src='/x'></xmp></mglyph></mi></math>", "external_resource"),
+    ("<math><annotation-xml encoding='text&#47;html'><script>fetch('/x')</script></annotation-xml></math>", "external_resource"),
+    ("<math><annotation-xml encoding='text&#x2f;html'><script>fetch('/x')</script></annotation-xml></math>", "external_resource"),
+    ("<math><annotation-xml encoding='text&sol;html'><script>fetch('/x')</script></annotation-xml></math>", "external_resource"),
+    ("<math><annotation-xml encoding='text&#47;html'><script/>fetch('/x')//</annotation-xml></math>", "external_resource"),
     ("<script>fetch('/x')", "external_resource"),
     ("<style>@import 'anything';</style>", "external_resource"),
     ("<script>const a = 1", "unclosed_critical_tag"),
@@ -290,6 +298,9 @@ def test_static_valid_exact_utf8_limit_and_all_diagnostics():
         "<svg><script><![CDATA[const a = 1]]></script></svg>",
         "<svg><script/>fetch('/x')</svg>",
         "<svg><style/>a{background:url(http://evil.test/x)}</svg>",
+        "<math><annotation-xml encoding='text&#47;html'><xmp><script>fetch('/x')</script></xmp></annotation-xml></math>",
+        "<svg><font color='red'><xmp><script>fetch('/x')</script></xmp></font></svg>",
+        "<math><mi><xmp><script>fetch('/x')</script></xmp></mi></math>",
     ]:
         assert validate_interactive_html_fragment(html) == ()
 

@@ -8,6 +8,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
@@ -232,7 +233,7 @@ class _HtmlContextTracker:
         if not self._stack or self_closing:
             return
         parent_ns = self._stack[-1].namespace
-        namespace: Literal["html", "svg", "math"] = "svg" if tag == "svg" else "math" if tag == "math" else parent_ns
+        namespace: Literal["html", "svg", "math"] = parent_ns
         html_integration = (
             (namespace == "svg" and tag in _SVG_HTML_INTEGRATION_TAGS)
             or (
@@ -1480,7 +1481,7 @@ def _parse_html_tag_syntax(html: str, start: int, end: int) -> tuple[dict[str, s
                     i += 1
                 value = html[value_start:i]
         if name not in attrs:
-            attrs[name] = value
+            attrs[name] = unescape(value)
     return attrs, self_closing
 
 

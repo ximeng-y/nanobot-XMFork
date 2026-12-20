@@ -103,11 +103,25 @@ function hasForbiddenCssResource(css: string): boolean {
 }
 
 const NETWORK_API_RE = /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/;
-const RAW_OR_RCDATA_OPEN_RE = /<(script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)(?=[ \t\n\f\r>/]|$)/iy;
-const CRITICAL_CLOSE_OPEN_RE = /<\/(?:script|style)(?=[ \t\n\f\r/>])/iy;
 const SCRIPT_CLOSE_OPEN_RE = /<\/script(?=[ \t\n\f\r/>])/iy;
 const SCRIPT_OPEN_IN_ESCAPED_RE = /<script(?=[ \t\n\f\r/>])/iy;
 const HTML_OPEN_TAG_RE = /<[a-zA-Z][^ \t\n\f\r/>]*(?=[ \t\n\f\r/>])/y;
+const HTML_CLOSE_TAG_RE = /<\/([a-zA-Z][^ \t\n\f\r/>]*)(?=[ \t\n\f\r/>])/y;
+const HTML_RAW_RCDATA_TAGS = new Set([
+  "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext",
+]);
+const HTML_VOID_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr",
+]);
+const FOREIGN_BREAKOUT_TAGS = new Set([
+  "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em",
+  "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing",
+  "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike",
+  "sub", "sup", "table", "tt", "u", "ul", "var",
+]);
+const SVG_HTML_INTEGRATION_TAGS = new Set(["foreignobject", "desc", "title"]);
+const MATHML_TEXT_INTEGRATION_TAGS = new Set(["mi", "mo", "mn", "ms", "mtext"]);
 const RAW_OR_RCDATA_CLOSE_OPEN_RE: Record<string, RegExp> = {
   style: /<\/style(?=[ \t\n\f\r/>])/gi,
   textarea: /<\/textarea(?=[ \t\n\f\r/>])/gi,
@@ -1273,6 +1287,186 @@ function findHtmlTagEnd(html: string, start: number): number {
   return -1;
 }
 
+function parseHtmlTagSyntax(html: string, start: number, end: number): { attrs: Map<string, string>; selfClosing: boolean } {
+  // 解析开始标签属性与自闭合标记，用于命名空间与集成点判定。
+  const attrs = new Map<string, string>();
+  let selfClosing = false;
+  let i = start;
+  while (i < end) {
+    const ch = html[i];
+    if (isHtmlSpace(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === ">") break;
+    if (ch === "/") {
+      if (i + 1 === end) selfClosing = true;
+      i++;
+      continue;
+    }
+    const nameStart = i;
+    while (i < end && !isHtmlSpace(html[i]) && !"/=>".includes(html[i])) i++;
+    const name = html.slice(nameStart, i).toLowerCase();
+    if (!name) {
+      i++;
+      continue;
+    }
+    while (i < end && isHtmlSpace(html[i])) i++;
+    let value = "";
+    if (i < end && html[i] === "=") {
+      i++;
+      while (i < end && isHtmlSpace(html[i])) i++;
+      if (i < end && (html[i] === "\"" || html[i] === "'")) {
+        const quote = html[i];
+        i++;
+        const valueStart = i;
+        while (i < end && html[i] !== quote) i++;
+        value = html.slice(valueStart, i);
+        if (i < end) i++;
+      } else {
+        const valueStart = i;
+        while (i < end && !isHtmlSpace(html[i]) && html[i] !== ">") i++;
+        value = html.slice(valueStart, i);
+      }
+    }
+    if (!attrs.has(name)) attrs.set(name, value);
+  }
+  return { attrs, selfClosing };
+}
+
+interface HtmlOpenElement {
+  tag: string;
+  namespace: "html" | "svg" | "math";
+  htmlIntegration: boolean;
+  mathTextIntegration: boolean;
+  textChunks: string[] | null;
+}
+
+class HtmlContextTracker {
+  // 按 HTML5 片段解析规则跟踪命名空间、集成点与外源内容 breakout 边界。
+  private stack: HtmlOpenElement[] = [];
+  private readonly onPop: ((element: HtmlOpenElement) => void) | null;
+
+  constructor(onPop: ((element: HtmlOpenElement) => void) | null = null) {
+    this.onPop = onPop;
+  }
+
+  private isIntegrationPoint(element: HtmlOpenElement): boolean {
+    return element.htmlIntegration || element.mathTextIntegration;
+  }
+
+  private popTo(index: number): void {
+    while (this.stack.length > index) {
+      const element = this.stack.pop()!;
+      if (this.onPop) this.onPop(element);
+    }
+  }
+
+  private popForeignToHtmlContext(): void {
+    while (this.stack.length > 0) {
+      const top = this.stack[this.stack.length - 1];
+      if (top.namespace === "html" || this.isIntegrationPoint(top)) break;
+      this.popTo(this.stack.length - 1);
+    }
+  }
+
+  isHtmlCurrent(): boolean {
+    return this.stack.length === 0 || this.stack[this.stack.length - 1].namespace === "html";
+  }
+
+  isForeignNamespaceCurrent(): boolean {
+    return this.stack.length > 0 && this.stack[this.stack.length - 1].namespace !== "html";
+  }
+
+  isHtmlStart(tag: string, attrs: Map<string, string>): boolean {
+    if (this.stack.length === 0) return true;
+    const top = this.stack[this.stack.length - 1];
+    if (top.namespace === "html") return true;
+    if (top.mathTextIntegration && tag !== "mglyph" && tag !== "malignmark") return true;
+    if (top.htmlIntegration) return true;
+    if (FOREIGN_BREAKOUT_TAGS.has(tag)
+      || (tag === "font" && (attrs.has("color") || attrs.has("face") || attrs.has("size")))) {
+      this.popForeignToHtmlContext();
+      return true;
+    }
+    return false;
+  }
+
+  enterHtmlStart(tag: string, selfClosing = false): void {
+    if (tag === "svg" || tag === "math") {
+      if (!selfClosing) {
+        this.stack.push({
+          tag,
+          namespace: tag === "svg" ? "svg" : "math",
+          htmlIntegration: false,
+          mathTextIntegration: false,
+          textChunks: null,
+        });
+      }
+      return;
+    }
+    if (!HTML_VOID_TAGS.has(tag)) {
+      this.stack.push({
+        tag,
+        namespace: "html",
+        htmlIntegration: false,
+        mathTextIntegration: false,
+        textChunks: null,
+      });
+    }
+  }
+
+  enterForeignStart(tag: string, attrs: Map<string, string>, selfClosing = false): void {
+    if (this.stack.length === 0 || selfClosing) return;
+    const parentNamespace = this.stack[this.stack.length - 1].namespace;
+    const namespace = tag === "svg" ? "svg" : tag === "math" ? "math" : parentNamespace;
+    const htmlIntegration = (namespace === "svg" && SVG_HTML_INTEGRATION_TAGS.has(tag))
+      || (namespace === "math"
+        && tag === "annotation-xml"
+        && ["text/html", "application/xhtml+xml"].includes((attrs.get("encoding") ?? "").toLowerCase()));
+    this.stack.push({
+      tag,
+      namespace,
+      htmlIntegration,
+      mathTextIntegration: namespace === "math" && MATHML_TEXT_INTEGRATION_TAGS.has(tag),
+      textChunks: tag === "script" || tag === "style" ? [] : null,
+    });
+  }
+
+  endElement(tag: string): void {
+    if (this.stack.length > 0 && this.stack[this.stack.length - 1].namespace !== "html") {
+      for (let index = this.stack.length - 1; index >= 0; index--) {
+        const element = this.stack[index];
+        if (element.namespace === "html") break;
+        if (element.tag === tag) {
+          this.popTo(index);
+          return;
+        }
+      }
+    }
+    for (let index = this.stack.length - 1; index >= 0; index--) {
+      if (this.stack[index].tag === tag) {
+        this.popTo(index);
+        return;
+      }
+    }
+  }
+
+  addText(text: string): void {
+    if (!text || this.stack.length === 0) return;
+    const top = this.stack[this.stack.length - 1];
+    if (top.textChunks !== null) top.textChunks.push(text);
+  }
+
+  hasOpenCriticalElement(): boolean {
+    return this.stack.some((element) => element.tag === "script" || element.tag === "style");
+  }
+
+  finish(): void {
+    this.popTo(0);
+  }
+}
+
 function findScriptEnd(html: string, contentStart: number): [number, number] | null {
   // 按 WHATWG HTML5 script data / escaped / double-escaped 状态机定位真正的 </script>。
   let state = 0; // 0: DATA, 1: ESCAPED, 2: DOUBLE_ESCAPED
@@ -1368,19 +1562,31 @@ function findHtmlCommentEnd(html: string, start: number): number {
   return -1;
 }
 
-function scanHtmlScripts(html: string): { sanitizedHtml: string; scripts: string[]; hasUnclosedCritical: boolean } {
-  // 按 HTML5 原始文本/RCDATA 语义顺序扫描：检查关键标签闭合，提取真实脚本体，并输出清洗后的 HTML 供 DOM 检查复用。
+function scanHtmlScripts(html: string): { sanitizedHtml: string; scripts: string[]; styles: string[]; hasUnclosedCritical: boolean } {
+  // 按 HTML5 命名空间、原始文本/RCDATA 与集成点语义顺序扫描：检查关键标签闭合，提取真实脚本体与样式文本，并输出清洗后的 HTML 供 DOM 检查复用。
   const parts: string[] = [];
   const scripts: string[] = [];
+  const styles: string[] = [];
   let hasUnclosedCritical = false;
+  const tracker = new HtmlContextTracker((element) => {
+    if (element.textChunks === null) return;
+    if (element.tag === "script") scripts.push(element.textChunks.join(""));
+    else if (element.tag === "style") styles.push(element.textChunks.join(""));
+  });
   let i = 0;
   while (i < html.length) {
     const lt = html.indexOf("<", i);
     if (lt === -1) {
-      parts.push(html.slice(i));
+      const text = html.slice(i);
+      parts.push(text);
+      tracker.addText(text);
       break;
     }
-    if (lt > i) parts.push(html.slice(i, lt));
+    if (lt > i) {
+      const text = html.slice(i, lt);
+      parts.push(text);
+      tracker.addText(text);
+    }
     i = lt;
     if (html.startsWith("<!--", i)) {
       const commentEnd = findHtmlCommentEnd(html, i);
@@ -1390,6 +1596,18 @@ function scanHtmlScripts(html: string): { sanitizedHtml: string; scripts: string
       }
       parts.push(html.slice(i, commentEnd));
       i = commentEnd;
+      continue;
+    }
+    if (tracker.isForeignNamespaceCurrent() && html.startsWith("<![CDATA[", i)) {
+      const cdataEnd = html.indexOf("]]>", i + 9);
+      if (cdataEnd === -1) {
+        parts.push(html.slice(i));
+        tracker.addText(html.slice(i + 9));
+        break;
+      }
+      parts.push(html.slice(i, cdataEnd + 3));
+      tracker.addText(html.slice(i + 9, cdataEnd));
+      i = cdataEnd + 3;
       continue;
     }
     if (html[i + 1] === "!") {
@@ -1403,95 +1621,104 @@ function scanHtmlScripts(html: string): { sanitizedHtml: string; scripts: string
       i = gt + 1;
       continue;
     }
-    RAW_OR_RCDATA_OPEN_RE.lastIndex = i;
-    const openMatch = RAW_OR_RCDATA_OPEN_RE.exec(html);
-    if (openMatch) {
-      const tag = openMatch[1].toLowerCase();
-      if (tag === "script") {
-        const tagEnd = findHtmlTagEnd(html, i + openMatch[0].length);
-        if (tagEnd === -1) {
-          hasUnclosedCritical = true;
-          parts.push(html.slice(i));
-          break;
-        }
-        const scriptEnd = findScriptEnd(html, tagEnd + 1);
-        parts.push(html.slice(i, tagEnd + 1));
-        if (!scriptEnd) {
-          hasUnclosedCritical = true;
-          scripts.push(html.slice(tagEnd + 1));
-          break;
-        }
-        scripts.push(html.slice(tagEnd + 1, scriptEnd[0]));
-        parts.push("</script>");
-        i = scriptEnd[1];
-        continue;
-      }
-      if (tag === "plaintext") {
-        const tagEnd = findHtmlTagEnd(html, i + openMatch[0].length);
-        if (tagEnd === -1) {
-          parts.push(html.slice(i));
-          break;
-        }
-        parts.push(html.slice(i, tagEnd + 1));
-        break;
-      }
-      const closeRe = RAW_OR_RCDATA_CLOSE_OPEN_RE[tag];
-      if (closeRe) {
-        const isCritical = tag === "style";
-        const tagEnd = findHtmlTagEnd(html, i + openMatch[0].length);
-        if (tagEnd === -1) {
-          if (isCritical) hasUnclosedCritical = true;
-          parts.push(html.slice(i));
-          break;
-        }
-        closeRe.lastIndex = tagEnd + 1;
-        const closeMatch = closeRe.exec(html);
-        if (!closeMatch) {
-          if (isCritical) {
-            hasUnclosedCritical = true;
-            parts.push(html.slice(i));
-          } else {
-            parts.push(html.slice(i, tagEnd + 1));
-          }
-          break;
-        }
-        const closeTagEnd = findHtmlTagEnd(html, closeMatch.index + closeMatch[0].length);
-        if (closeTagEnd === -1) {
-          if (isCritical) {
-            hasUnclosedCritical = true;
-            parts.push(html.slice(i));
-          } else {
-            parts.push(html.slice(i, tagEnd + 1));
-          }
-          break;
-        }
-        if (isCritical) {
-          parts.push(html.slice(i, closeMatch.index));
-          parts.push("</style>");
-        } else {
-          parts.push(html.slice(i, tagEnd + 1));
-          parts.push(`</${tag}>`);
-        }
-        i = closeTagEnd + 1;
-        continue;
-      }
-    }
-    CRITICAL_CLOSE_OPEN_RE.lastIndex = i;
-    const closeOpen = CRITICAL_CLOSE_OPEN_RE.exec(html);
-    if (closeOpen) {
-      const tagEnd = findHtmlTagEnd(html, i + closeOpen[0].length);
+    HTML_CLOSE_TAG_RE.lastIndex = i;
+    const closeMatch = HTML_CLOSE_TAG_RE.exec(html);
+    if (closeMatch) {
+      const tag = closeMatch[1].toLowerCase();
+      const tagEnd = findHtmlTagEnd(html, i + closeMatch[0].length);
       if (tagEnd !== -1) {
-        hasUnclosedCritical = true;
+        if ((tag === "script" || tag === "style") && tracker.isHtmlCurrent()) {
+          hasUnclosedCritical = true;
+        }
+        tracker.endElement(tag);
         parts.push(html.slice(i, tagEnd + 1));
         i = tagEnd + 1;
         continue;
       }
     }
     HTML_OPEN_TAG_RE.lastIndex = i;
-    const tagMatch = HTML_OPEN_TAG_RE.exec(html);
-    if (tagMatch) {
-      const tagEnd = findHtmlTagEnd(html, i + tagMatch[0].length);
+    const openMatch = HTML_OPEN_TAG_RE.exec(html);
+    if (openMatch) {
+      const tag = openMatch[0].slice(1).toLowerCase();
+      const tagEnd = findHtmlTagEnd(html, i + openMatch[0].length);
+      if (tagEnd === -1 && HTML_RAW_RCDATA_TAGS.has(tag) && tracker.isHtmlStart(tag, new Map())) {
+        if (tag === "script" || tag === "style") hasUnclosedCritical = true;
+        parts.push(html.slice(i));
+        break;
+      }
       if (tagEnd !== -1) {
+        const { attrs, selfClosing } = parseHtmlTagSyntax(html, i + openMatch[0].length, tagEnd);
+        if (tracker.isHtmlStart(tag, attrs)) {
+          if (HTML_RAW_RCDATA_TAGS.has(tag)) {
+            // HTML 命名空间下原始文本/RCDATA 标签忽略自闭合标记，清洗时归一化为普通开始标签。
+            const openTagText = selfClosing
+              ? html.slice(i, tagEnd - 1) + ">"
+              : html.slice(i, tagEnd + 1);
+            if (tag === "script") {
+              const scriptEnd = findScriptEnd(html, tagEnd + 1);
+              parts.push(openTagText);
+              if (!scriptEnd) {
+                hasUnclosedCritical = true;
+                scripts.push(html.slice(tagEnd + 1));
+                break;
+              }
+              scripts.push(html.slice(tagEnd + 1, scriptEnd[0]));
+              parts.push("</script>");
+              i = scriptEnd[1];
+              continue;
+            }
+            if (tag === "plaintext") {
+              parts.push(openTagText);
+              break;
+            }
+            const closeRe = RAW_OR_RCDATA_CLOSE_OPEN_RE[tag];
+            if (closeRe) {
+              const isCritical = tag === "style";
+              closeRe.lastIndex = tagEnd + 1;
+              const closeMatchRaw = closeRe.exec(html);
+              if (!closeMatchRaw) {
+                if (isCritical) {
+                  hasUnclosedCritical = true;
+                  parts.push(openTagText);
+                  parts.push(html.slice(tagEnd + 1));
+                  styles.push(html.slice(tagEnd + 1));
+                } else {
+                  parts.push(openTagText);
+                }
+                break;
+              }
+              const closeTagEnd = findHtmlTagEnd(html, closeMatchRaw.index + closeMatchRaw[0].length);
+              if (closeTagEnd === -1) {
+                if (isCritical) {
+                  hasUnclosedCritical = true;
+                  parts.push(openTagText);
+                  parts.push(html.slice(tagEnd + 1));
+                  styles.push(html.slice(tagEnd + 1));
+                } else {
+                  parts.push(openTagText);
+                }
+                break;
+              }
+              if (isCritical) {
+                const styleText = html.slice(tagEnd + 1, closeMatchRaw.index);
+                styles.push(styleText);
+                parts.push(openTagText);
+                parts.push(styleText);
+                parts.push("</style>");
+              } else {
+                parts.push(openTagText);
+                parts.push(`</${tag}>`);
+              }
+              i = closeTagEnd + 1;
+              continue;
+            }
+          }
+          tracker.enterHtmlStart(tag, selfClosing);
+          parts.push(html.slice(i, tagEnd + 1));
+          i = tagEnd + 1;
+          continue;
+        }
+        tracker.enterForeignStart(tag, attrs, selfClosing);
         parts.push(html.slice(i, tagEnd + 1));
         i = tagEnd + 1;
         continue;
@@ -1500,7 +1727,9 @@ function scanHtmlScripts(html: string): { sanitizedHtml: string; scripts: string
     parts.push("<");
     i++;
   }
-  return { sanitizedHtml: parts.join(""), scripts, hasUnclosedCritical };
+  if (tracker.hasOpenCriticalElement()) hasUnclosedCritical = true;
+  tracker.finish();
+  return { sanitizedHtml: parts.join(""), scripts, styles, hasUnclosedCritical };
 }
 
 function hasForbiddenResources(fragment: DocumentFragment): boolean {
@@ -1535,12 +1764,13 @@ export function validateUiHtmlClient(html: string): Array<{ code: string; messag
     issues.push({ code: "forbidden_wrapper", message: "Use inner HTML without document wrappers." });
   }
   if (/<(?:iframe|object|embed|applet)\b/i.test(source)) issues.push({ code: "forbidden_tag", message: "Embedded frames and plugins are not allowed." });
-  const { sanitizedHtml, scripts, hasUnclosedCritical } = scanHtmlScripts(html);
+  const { sanitizedHtml, scripts, styles, hasUnclosedCritical } = scanHtmlScripts(html);
   // template 的内容保持 inert，静态检查不会在宿主中执行脚本或加载图片。
   const template = document.createElement("template");
   template.innerHTML = sanitizedHtml;
   const hasForbiddenScript = scripts.some((script) => NETWORK_API_RE.test(stripJsNonExecutable(script)));
-  if (hasForbiddenResources(template.content) || hasForbiddenScript) {
+  const hasForbiddenStyle = styles.some((style) => hasForbiddenCssResource(style));
+  if (hasForbiddenResources(template.content) || hasForbiddenScript || hasForbiddenStyle) {
     issues.push({ code: "external_resource", message: "Only HTTP/HTTPS links and HTTPS, data: or blob: images are allowed; external scripts, styles and network APIs are blocked." });
   }
   if (hasUnclosedCritical) {

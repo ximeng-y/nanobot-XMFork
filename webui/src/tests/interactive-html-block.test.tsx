@@ -140,6 +140,15 @@ describe("interactive HTML cards", () => {
       "<div data-snippet=\"<script>\">ok</div>",
       "<script-card>custom element</script-card>",
       "<ſcript>x</ſcript>",
+      "<svg><xmp><script>const a = 1</script></xmp></svg>",
+      "<svg><style>a{color:red}</style></svg>",
+      "<svg><title><img src='https://cdn.example/image.png'></title></svg>",
+      "<svg><title><script>const a = 1</script></title></svg>",
+      "<svg><foreignObject><div><img src='https://cdn.example/image.png'></div></foreignObject></svg>",
+      "<math><mi><span>ok</span></mi></math>",
+      "<svg><script><![CDATA[const a = 1]]></script></svg>",
+      "<svg><script/>fetch('/x')</svg>",
+      "<svg><style/>a{background:url(http://evil.test/x)}</svg>",
     ]) {
       expect(validateUiHtmlClient(valid)).toEqual([]);
     }
@@ -222,6 +231,16 @@ describe("interactive HTML cards", () => {
       "<style>a{}</style/><script>fetch('/x')</script>",
       "<style>a{background:url(http://evil.test/x)}</style id=x>",
       "<xmp><script>fetch('/x')</script></xmp id=x><script>fetch('/y')</script>",
+      "<svg><xmp><script>fetch('/x')</script></xmp></svg>",
+      "<svg><script src='https://cdn.example/x.js'></script></svg>",
+      "<svg><xmp><img src='/x'></xmp></svg>",
+      "<svg><title><img src='/x'></title></svg>",
+      "<svg><title><script>fetch('/x')</script></title></svg>",
+      "<svg><foreignObject><script>fetch('/x')</script></foreignObject></svg>",
+      "<math><mi><script>fetch('/x')</script></mi></math>",
+      "<math><annotation-xml encoding='text/html'><script>fetch('/x')</script></annotation-xml></math>",
+      "<svg><style>a{background:url(http://evil.test/x)}</style></svg>",
+      "<svg><script><![CDATA[fetch('/x')]]></script></svg>",
     ]) {
       expect(validateUiHtmlClient(blocked)).toEqual(expect.arrayContaining([
         expect.objectContaining({ code: "external_resource" }),

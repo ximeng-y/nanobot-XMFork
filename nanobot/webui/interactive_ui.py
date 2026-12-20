@@ -27,14 +27,25 @@ MAX_AUTO_REPAIR_ATTEMPTS = 3
 _OPEN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
 _COMMENTS = re.compile(r"<!--[\s\S]*?-->")
 _NETWORK_API_RE = re.compile(r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b")
-_RAW_OR_RCDATA_OPEN_RE = re.compile(
-    r"<(script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)(?=[ \t\n\f\r>/]|$)",
-    re.I | re.ASCII,
-)
-_CRITICAL_CLOSE_OPEN_RE = re.compile(r"</(?:script|style)(?=[ \t\n\f\r/>])", re.I | re.ASCII)
 _SCRIPT_CLOSE_OPEN_RE = re.compile(r"</script(?=[ \t\n\f\r/>])", re.I | re.ASCII)
 _SCRIPT_OPEN_IN_ESCAPED_RE = re.compile(r"<script(?=[ \t\n\f\r/>])", re.I | re.ASCII)
 _HTML_OPEN_TAG_RE = re.compile(r"<[a-zA-Z][^ \t\n\f\r/>]*(?=[ \t\n\f\r/>])", re.ASCII)
+_HTML_CLOSE_TAG_RE = re.compile(r"</([a-zA-Z][^ \t\n\f\r/>]*)(?=[ \t\n\f\r/>])", re.ASCII)
+_HTML_RAW_RCDATA_TAGS = frozenset({
+    "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext",
+})
+_HTML_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+_FOREIGN_BREAKOUT_TAGS = frozenset({
+    "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em",
+    "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing",
+    "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike",
+    "sub", "sup", "table", "tt", "u", "ul", "var",
+})
+_SVG_HTML_INTEGRATION_TAGS = frozenset({"foreignobject", "desc", "title"})
+_MATHML_TEXT_INTEGRATION_TAGS = frozenset({"mi", "mo", "mn", "ms", "mtext"})
 _RAW_OR_RCDATA_CLOSE_OPEN_RE = {
     tag: re.compile(rf"</{tag}(?=[ \t\n\f\r/>])", re.I | re.ASCII)
     for tag in ("style", "textarea", "title", "xmp", "iframe", "noembed", "noframes")
@@ -157,7 +168,140 @@ def replace_interactive_html_block(
     return updated
 
 
-class _StructureCheck(HTMLParser):
+@dataclass
+class _HtmlOpenElement:
+    tag: str
+    namespace: Literal["html", "svg", "math"]
+    html_integration: bool = False
+    math_text_integration: bool = False
+    text_chunks: list[str] | None = None
+
+
+class _HtmlContextTracker:
+    # 按 HTML5 片段解析规则跟踪命名空间、集成点与外源内容 breakout 边界。
+    def __init__(self, on_pop: Callable[[_HtmlOpenElement], None] | None = None) -> None:
+        self._stack: list[_HtmlOpenElement] = []
+        self._on_pop = on_pop
+
+    @staticmethod
+    def _is_integration_point(elem: _HtmlOpenElement) -> bool:
+        return elem.html_integration or elem.math_text_integration
+
+    def _pop_to(self, index: int) -> None:
+        while len(self._stack) > index:
+            elem = self._stack.pop()
+            if self._on_pop is not None:
+                self._on_pop(elem)
+
+    def _pop_foreign_to_html_context(self) -> None:
+        while self._stack and self._stack[-1].namespace != "html" and not self._is_integration_point(self._stack[-1]):
+            self._pop_to(len(self._stack) - 1)
+
+    def is_html_current(self) -> bool:
+        return not self._stack or self._stack[-1].namespace == "html"
+
+    def is_foreign_namespace_current(self) -> bool:
+        return bool(self._stack) and self._stack[-1].namespace != "html"
+
+    def is_html_start(self, tag: str, attrs: Mapping[str, str]) -> bool:
+        if not self._stack:
+            return True
+        top = self._stack[-1]
+        if top.namespace == "html":
+            return True
+        if top.math_text_integration and tag not in {"mglyph", "malignmark"}:
+            return True
+        if top.html_integration:
+            return True
+        if tag in _FOREIGN_BREAKOUT_TAGS or (
+            tag == "font" and any(name in attrs for name in ("color", "face", "size"))
+        ):
+            self._pop_foreign_to_html_context()
+            return True
+        return False
+
+    def enter_html_start(self, tag: str, self_closing: bool = False) -> None:
+        if tag in {"svg", "math"}:
+            if not self_closing:
+                self._stack.append(_HtmlOpenElement(tag, "svg" if tag == "svg" else "math"))
+            return
+        if tag not in _HTML_VOID_TAGS:
+            self._stack.append(_HtmlOpenElement(tag, "html"))
+
+    def enter_foreign_start(self, tag: str, attrs: Mapping[str, str], self_closing: bool = False) -> None:
+        if not self._stack or self_closing:
+            return
+        parent_ns = self._stack[-1].namespace
+        namespace: Literal["html", "svg", "math"] = "svg" if tag == "svg" else "math" if tag == "math" else parent_ns
+        html_integration = (
+            (namespace == "svg" and tag in _SVG_HTML_INTEGRATION_TAGS)
+            or (
+                namespace == "math"
+                and tag == "annotation-xml"
+                and attrs.get("encoding", "").lower() in {"text/html", "application/xhtml+xml"}
+            )
+        )
+        self._stack.append(_HtmlOpenElement(
+            tag,
+            namespace,
+            html_integration=html_integration,
+            math_text_integration=namespace == "math" and tag in _MATHML_TEXT_INTEGRATION_TAGS,
+            text_chunks=[] if tag in {"script", "style"} else None,
+        ))
+
+    def end_element(self, tag: str) -> None:
+        if self._stack and self._stack[-1].namespace != "html":
+            for index in range(len(self._stack) - 1, -1, -1):
+                elem = self._stack[index]
+                if elem.namespace == "html":
+                    break
+                if elem.tag == tag:
+                    self._pop_to(index)
+                    return
+        for index in range(len(self._stack) - 1, -1, -1):
+            if self._stack[index].tag == tag:
+                self._pop_to(index)
+                return
+
+    def add_text(self, text: str) -> None:
+        if text and self._stack and self._stack[-1].text_chunks is not None:
+            self._stack[-1].text_chunks.append(text)
+
+    def has_open_critical_element(self) -> bool:
+        return any(elem.tag in {"script", "style"} for elem in self._stack)
+
+    def finish(self) -> None:
+        self._pop_to(0)
+
+
+class _NamespaceAwareHtmlParser(HTMLParser):
+    # Python HTMLParser 默认按标签名进入原始文本模式，这里以外源命名空间上下文为准决定是否允许。
+    def __init__(self) -> None:
+        super().__init__()
+        self._html_context = _HtmlContextTracker()
+        self._suppress_cdata = False
+
+    def _track_start(self, tag: str, attrs: list[tuple[str, str | None]], *, self_closing: bool) -> None:
+        attr_map: dict[str, str] = {}
+        for name, value in reversed(attrs):
+            attr_map[name] = value or ""
+        if self._html_context.is_html_start(tag, attr_map):
+            self._suppress_cdata = False
+            self._html_context.enter_html_start(tag, self_closing)
+        else:
+            self._suppress_cdata = True
+            self._html_context.enter_foreign_start(tag, attr_map, self_closing)
+
+    def _track_end(self, tag: str) -> None:
+        self._html_context.end_element(tag)
+        self._suppress_cdata = False
+
+    def set_cdata_mode(self, elem: str, *, escapable: bool = False) -> None:
+        if not self._suppress_cdata:
+            super().set_cdata_mode(elem, escapable=escapable)
+
+
+class _StructureCheck(_NamespaceAwareHtmlParser):
     _BLOCKS = frozenset({"div", "section", "table", "svg", "details", "form", "script", "style"})
 
     def __init__(self) -> None:
@@ -166,6 +310,7 @@ class _StructureCheck(HTMLParser):
         self.invalid = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._track_start(tag, attrs, self_closing=False)
         if tag in {"textarea", "title"}:
             # RCDATA 标签内部文本不参与块级标签平衡检查。
             self.set_cdata_mode(tag)
@@ -173,6 +318,7 @@ class _StructureCheck(HTMLParser):
             self.stack.append(tag)
 
     def handle_endtag(self, tag: str) -> None:
+        self._track_end(tag)
         if tag not in self._BLOCKS:
             return
         if not self.stack or self.stack[-1] != tag:
@@ -181,7 +327,7 @@ class _StructureCheck(HTMLParser):
             self.stack.pop()
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        pass
+        self._track_start(tag, attrs, self_closing=True)
 
 
 def _normalize_resource_url(value: str) -> str:
@@ -1288,6 +1434,56 @@ def _find_html_tag_end(html: str, start: int) -> int:
     return -1
 
 
+def _parse_html_tag_syntax(html: str, start: int, end: int) -> tuple[dict[str, str], bool]:
+    # 解析开始标签属性与自闭合标记，用于命名空间与集成点判定。
+    attrs: dict[str, str] = {}
+    self_closing = False
+    i = start
+    while i < end:
+        ch = html[i]
+        if ch in _HTML_SPACES:
+            i += 1
+            continue
+        if ch == ">":
+            break
+        if ch == "/":
+            if i + 1 == end:
+                self_closing = True
+            i += 1
+            continue
+        name_start = i
+        while i < end and html[i] not in _HTML_SPACES and html[i] not in "/=>":
+            i += 1
+        name = html[name_start:i].lower()
+        if not name:
+            i += 1
+            continue
+        while i < end and html[i] in _HTML_SPACES:
+            i += 1
+        value = ""
+        if i < end and html[i] == "=":
+            i += 1
+            while i < end and html[i] in _HTML_SPACES:
+                i += 1
+            if i < end and html[i] in ('"', "'"):
+                quote = html[i]
+                i += 1
+                value_start = i
+                while i < end and html[i] != quote:
+                    i += 1
+                value = html[value_start:i]
+                if i < end:
+                    i += 1
+            else:
+                value_start = i
+                while i < end and html[i] not in _HTML_SPACES and html[i] != ">":
+                    i += 1
+                value = html[value_start:i]
+        if name not in attrs:
+            attrs[name] = value
+    return attrs, self_closing
+
+
 def _find_script_end(html: str, content_start: int) -> tuple[int, int] | None:
     # 按 WHATWG HTML5 script data / escaped / double-escaped 状态机定位真正的 </script>。
     state = 0  # 0: DATA, 1: ESCAPED, 2: DOUBLE_ESCAPED
@@ -1371,20 +1567,35 @@ def _find_html_comment_end(html: str, start: int) -> int:
     return -1
 
 
-def _scan_html_scripts(html: str) -> tuple[str, list[str], bool]:
-    # 按 HTML5 原始文本/RCDATA 语义顺序扫描：检查关键标签闭合，并提取真实脚本体供后续检查复用。
+def _scan_html_scripts(html: str) -> tuple[str, list[str], list[str], bool]:
+    # 按 HTML5 命名空间、原始文本/RCDATA 与集成点语义顺序扫描：检查关键标签闭合，提取真实脚本体与样式文本供后续检查复用。
     parts: list[str] = []
     scripts: list[str] = []
+    styles: list[str] = []
     has_unclosed_critical = False
+
+    def flush_text(elem: _HtmlOpenElement) -> None:
+        if elem.text_chunks is None:
+            return
+        if elem.tag == "script":
+            scripts.append("".join(elem.text_chunks))
+        elif elem.tag == "style":
+            styles.append("".join(elem.text_chunks))
+
+    tracker = _HtmlContextTracker(flush_text)
     i = 0
     n = len(html)
     while i < n:
         lt = html.find("<", i)
         if lt == -1:
-            parts.append(html[i:])
+            text = html[i:]
+            parts.append(text)
+            tracker.add_text(text)
             break
         if lt > i:
-            parts.append(html[i:lt])
+            text = html[i:lt]
+            parts.append(text)
+            tracker.add_text(text)
         i = lt
         if html.startswith("<!--", i):
             comment_end = _find_html_comment_end(html, i)
@@ -1393,6 +1604,16 @@ def _scan_html_scripts(html: str) -> tuple[str, list[str], bool]:
                 break
             parts.append(html[i:comment_end])
             i = comment_end
+            continue
+        if tracker.is_foreign_namespace_current() and html.startswith("<![CDATA[", i):
+            cdata_end = html.find("]]>", i + 9)
+            if cdata_end == -1:
+                parts.append(html[i:])
+                tracker.add_text(html[i + 9 :])
+                break
+            parts.append(html[i : cdata_end + 3])
+            tracker.add_text(html[i + 9 : cdata_end])
+            i = cdata_end + 3
             continue
         if i + 1 < n and html[i + 1] == "!":
             # 跳过 DOCTYPE 或 HTML5 bogus comment（如 <!<script>...>），直到最近的 '>'。
@@ -1403,87 +1624,99 @@ def _scan_html_scripts(html: str) -> tuple[str, list[str], bool]:
             parts.append(html[i : gt + 1])
             i = gt + 1
             continue
-        open_match = _RAW_OR_RCDATA_OPEN_RE.match(html, i)
-        if open_match:
-            tag = open_match.group(1).lower()
-            if tag == "script":
-                tag_end = _find_html_tag_end(html, open_match.end())
-                if tag_end == -1:
-                    has_unclosed_critical = True
-                    parts.append(html[i:])
-                    break
-                script_end = _find_script_end(html, tag_end + 1)
-                parts.append(html[i : tag_end + 1])
-                if script_end is None:
-                    has_unclosed_critical = True
-                    scripts.append(html[tag_end + 1 :])
-                    break
-                close_start, close_end = script_end
-                scripts.append(html[tag_end + 1 : close_start])
-                parts.append("</script>")
-                i = close_end
-                continue
-            if tag == "plaintext":
-                tag_end = _find_html_tag_end(html, open_match.end())
-                if tag_end == -1:
-                    parts.append(html[i:])
-                    break
-                parts.append(html[i : tag_end + 1])
-                break
-            close_re = _RAW_OR_RCDATA_CLOSE_OPEN_RE.get(tag)
-            if close_re is not None:
-                is_critical = tag == "style"
-                tag_end = _find_html_tag_end(html, open_match.end())
-                if tag_end == -1:
-                    if is_critical:
-                        has_unclosed_critical = True
-                    parts.append(html[i:])
-                    break
-                close_match = close_re.search(html, tag_end + 1)
-                if close_match is None:
-                    if is_critical:
-                        has_unclosed_critical = True
-                        parts.append(html[i:])
-                    else:
-                        parts.append(html[i : tag_end + 1])
-                    break
-                close_tag_end = _find_html_tag_end(html, close_match.end())
-                if close_tag_end == -1:
-                    if is_critical:
-                        has_unclosed_critical = True
-                        parts.append(html[i:])
-                    else:
-                        parts.append(html[i : tag_end + 1])
-                    break
-                if is_critical:
-                    parts.append(html[i : close_match.start()])
-                    parts.append("</style>")
-                else:
-                    parts.append(html[i : tag_end + 1])
-                    parts.append(f"</{tag}>")
-                i = close_tag_end + 1
-                continue
-        close_open = _CRITICAL_CLOSE_OPEN_RE.match(html, i)
-        if close_open:
-            tag_end = _find_html_tag_end(html, close_open.end())
+        close_match = _HTML_CLOSE_TAG_RE.match(html, i)
+        if close_match:
+            tag = close_match.group(1).lower()
+            tag_end = _find_html_tag_end(html, close_match.end())
             if tag_end != -1:
-                has_unclosed_critical = True
+                if tag in {"script", "style"} and tracker.is_html_current():
+                    has_unclosed_critical = True
+                tracker.end_element(tag)
                 parts.append(html[i : tag_end + 1])
                 i = tag_end + 1
                 continue
-        tag_match = _HTML_OPEN_TAG_RE.match(html, i)
-        if tag_match:
-            tag_end = _find_html_tag_end(html, tag_match.end())
+        open_match = _HTML_OPEN_TAG_RE.match(html, i)
+        if open_match:
+            tag = html[i + 1 : open_match.end()].lower()
+            tag_end = _find_html_tag_end(html, open_match.end())
+            if tag_end == -1:
+                if tag in _HTML_RAW_RCDATA_TAGS and tracker.is_html_start(tag, {}):
+                    if tag in {"script", "style"}:
+                        has_unclosed_critical = True
+                    parts.append(html[i:])
+                    break
             if tag_end != -1:
+                attrs, self_closing = _parse_html_tag_syntax(html, open_match.end(), tag_end)
+                if tracker.is_html_start(tag, attrs):
+                    if tag in _HTML_RAW_RCDATA_TAGS:
+                        # HTML 命名空间下原始文本/RCDATA 标签忽略自闭合标记，清洗时归一化为普通开始标签。
+                        open_tag_text = html[i : tag_end - 1] + ">" if self_closing else html[i : tag_end + 1]
+                        if tag == "script":
+                            script_end = _find_script_end(html, tag_end + 1)
+                            parts.append(open_tag_text)
+                            if script_end is None:
+                                has_unclosed_critical = True
+                                scripts.append(html[tag_end + 1 :])
+                                break
+                            close_start, close_end = script_end
+                            scripts.append(html[tag_end + 1 : close_start])
+                            parts.append("</script>")
+                            i = close_end
+                            continue
+                        if tag == "plaintext":
+                            parts.append(open_tag_text)
+                            break
+                        close_re = _RAW_OR_RCDATA_CLOSE_OPEN_RE.get(tag)
+                        if close_re is not None:
+                            is_critical = tag == "style"
+                            close_match_raw = close_re.search(html, tag_end + 1)
+                            if close_match_raw is None:
+                                if is_critical:
+                                    has_unclosed_critical = True
+                                    parts.append(open_tag_text)
+                                    parts.append(html[tag_end + 1 :])
+                                    styles.append(html[tag_end + 1 :])
+                                else:
+                                    parts.append(open_tag_text)
+                                break
+                            close_tag_end = _find_html_tag_end(html, close_match_raw.end())
+                            if close_tag_end == -1:
+                                if is_critical:
+                                    has_unclosed_critical = True
+                                    parts.append(open_tag_text)
+                                    parts.append(html[tag_end + 1 :])
+                                    styles.append(html[tag_end + 1 :])
+                                else:
+                                    parts.append(open_tag_text)
+                                break
+                            if is_critical:
+                                style_text = html[tag_end + 1 : close_match_raw.start()]
+                                styles.append(style_text)
+                                parts.append(open_tag_text)
+                                parts.append(style_text)
+                                parts.append("</style>")
+                            else:
+                                parts.append(open_tag_text)
+                                parts.append(f"</{tag}>")
+                            i = close_tag_end + 1
+                            continue
+                    tracker.enter_html_start(tag, self_closing)
+                    parts.append(html[i : tag_end + 1])
+                    i = tag_end + 1
+                    continue
+                tracker.enter_foreign_start(tag, attrs, self_closing)
                 parts.append(html[i : tag_end + 1])
                 i = tag_end + 1
                 continue
         parts.append("<")
         i += 1
-    return "".join(parts), scripts, has_unclosed_critical
+    if tracker.has_open_critical_element():
+        has_unclosed_critical = True
+    tracker.finish()
+    return "".join(parts), scripts, styles, has_unclosed_critical
 
 
-class _ResourceCheck(HTMLParser):
+class _ResourceCheck(_NamespaceAwareHtmlParser):
     _ATTRIBUTES = frozenset({"src", "href", "xlink:href", "action", "formaction", "poster"})
 
     def __init__(self) -> None:
@@ -1517,6 +1750,7 @@ class _ResourceCheck(HTMLParser):
             self.invalid |= _has_forbidden_css_resource("".join(self._text))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._track_start(tag, attrs, self_closing=False)
         self._check_attributes(tag, attrs)
         if tag in {"textarea", "title"}:
             # 标签内的标签字面量按文本处理，不参与资源检查。
@@ -1526,9 +1760,11 @@ class _ResourceCheck(HTMLParser):
             self._text = []
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._track_start(tag, attrs, self_closing=True)
         self._check_attributes(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
+        self._track_end(tag)
         if tag == self._text_tag:
             self._check_text()
             self._text_tag = None
@@ -1558,14 +1794,15 @@ def validate_interactive_html_fragment(html: str) -> tuple[StaticValidationIssue
         issues.append(StaticValidationIssue("forbidden_wrapper", "Use inner HTML without document wrappers."))
     if re.search(r"<(?:iframe|object|embed|applet)\b", source, re.I):
         issues.append(StaticValidationIssue("forbidden_tag", "Embedded frames and plugins are not allowed."))
-    sanitized_html, scripts, has_unclosed_critical = _scan_html_scripts(html)
+    sanitized_html, scripts, styles, has_unclosed_critical = _scan_html_scripts(html)
     resources = _ResourceCheck()
     resources.feed(sanitized_html)
     resources.close()
     has_forbidden_script = any(
         _NETWORK_API_RE.search(_strip_js_non_executable(script)) for script in scripts
     )
-    if resources.invalid or has_forbidden_script:
+    has_forbidden_style = any(_has_forbidden_css_resource(style) for style in styles)
+    if resources.invalid or has_forbidden_script or has_forbidden_style:
         issues.append(StaticValidationIssue(
             "external_resource",
             "Only HTTP/HTTPS links and HTTPS, data: or blob: images are allowed; external scripts, styles and network APIs are blocked.",

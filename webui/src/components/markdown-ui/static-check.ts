@@ -103,15 +103,19 @@ function hasForbiddenCssResource(css: string): boolean {
 }
 
 const NETWORK_API_RE = /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/;
-const RAW_OR_RCDATA_OPEN_RE = /<(script|style|textarea|title)(?=[ \t\n\f\r>/]|$)/iy;
+const RAW_OR_RCDATA_OPEN_RE = /<(script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)(?=[ \t\n\f\r>/]|$)/iy;
 const CRITICAL_CLOSE_OPEN_RE = /<\/(?:script|style)(?=[ \t\n\f\r/>])/iy;
 const SCRIPT_CLOSE_OPEN_RE = /<\/script(?=[ \t\n\f\r/>])/iy;
 const SCRIPT_OPEN_IN_ESCAPED_RE = /<script(?=[ \t\n\f\r/>])/iy;
 const HTML_OPEN_TAG_RE = /<[a-zA-Z][^ \t\n\f\r/>]*(?=[ \t\n\f\r/>])/y;
-const RAW_OR_RCDATA_CLOSE_RE: Record<string, RegExp> = {
-  style: /<\/style[ \t\n\f\r]*>/gi,
-  textarea: /<\/textarea[ \t\n\f\r]*>/gi,
-  title: /<\/title[ \t\n\f\r]*>/gi,
+const RAW_OR_RCDATA_CLOSE_OPEN_RE: Record<string, RegExp> = {
+  style: /<\/style(?=[ \t\n\f\r/>])/gi,
+  textarea: /<\/textarea(?=[ \t\n\f\r/>])/gi,
+  title: /<\/title(?=[ \t\n\f\r/>])/gi,
+  xmp: /<\/xmp(?=[ \t\n\f\r/>])/gi,
+  iframe: /<\/iframe(?=[ \t\n\f\r/>])/gi,
+  noembed: /<\/noembed(?=[ \t\n\f\r/>])/gi,
+  noframes: /<\/noframes(?=[ \t\n\f\r/>])/gi,
 };
 const JS_REGEX_PREFIX_KEYWORDS = new Set([
   "return", "case", "default", "throw", "in", "instanceof", "typeof",
@@ -132,9 +136,13 @@ interface JsFrame {
   inClassFieldInit: boolean;
   isAsync: boolean;
   isGen: boolean;
+  outerAsync: boolean;
+  outerGen: boolean;
   arrowScopes: Array<[boolean, boolean, number]>;
   methodAsync: boolean;
   methodGen: boolean;
+  expectMethodParen: boolean;
+  isComputedMemberName: boolean;
   ternaryDepth: number;
   pendingClasses: Array<"stmt" | "expr">;
 }
@@ -152,23 +160,31 @@ function makeJsFrame(partial: Partial<JsFrame> & { kind: JsFrame["kind"] }): JsF
     inClassFieldInit: false,
     isAsync: false,
     isGen: false,
+    outerAsync: false,
+    outerGen: false,
     arrowScopes: [],
     methodAsync: false,
     methodGen: false,
+    expectMethodParen: false,
+    isComputedMemberName: false,
     ternaryDepth: 0,
     pendingClasses: [],
     ...partial,
   };
 }
 
+const JS_SPACES = new Set(
+  " \t\n\f\r\v\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+  + "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
+);
+
 function isAsiBreak(source: string, i: number, ch: string, next: string | undefined): boolean {
   // 上一行以值结束时，判断下一行首 token 是否必然触发 ASI（不能延续前一条表达式）。
   if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) return true;
+  if (ch === "." && next !== undefined && next >= "0" && next <= "9") return true;
   if (".([`?:+-*/%=<>&|^,;])}".includes(ch)) return false;
   if (isJsIdentStart(ch)) {
-    let end = i + 1;
-    const n = source.length;
-    while (end < n && isJsIdentPart(source[end])) end++;
+    const end = scanJsIdentEnd(source, i);
     const word = source.slice(i, end);
     return word !== "in" && word !== "instanceof";
   }
@@ -179,12 +195,89 @@ function isAsciiLetter(ch: string): boolean {
   return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z");
 }
 
+function isAsciiHex(ch: string): boolean {
+  return (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F");
+}
+
 function isJsIdentStart(ch: string): boolean {
-  return isAsciiLetter(ch) || ch === "_" || ch === "$";
+  return isAsciiLetter(ch) || ch === "_" || ch === "$" || (ch.charCodeAt(0) >= 0x80 && !JS_SPACES.has(ch));
 }
 
 function isJsIdentPart(ch: string): boolean {
   return isJsIdentStart(ch) || (ch >= "0" && ch <= "9");
+}
+
+function scanJsUnicodeEscape(source: string, start: number): number {
+  const n = source.length;
+  if (start + 1 >= n || source[start] !== "\\" || source[start + 1] !== "u") return -1;
+  if (start + 2 < n && source[start + 2] === "{") {
+    let j = start + 3;
+    while (j < n && isAsciiHex(source[j])) j++;
+    return j > start + 3 && j < n && source[j] === "}" ? j + 1 : -1;
+  }
+  if (start + 6 <= n) {
+    for (let k = start + 2; k < start + 6; k++) {
+      if (!isAsciiHex(source[k])) return -1;
+    }
+    return start + 6;
+  }
+  return -1;
+}
+
+function scanJsIdentEnd(source: string, start: number): number {
+  const n = source.length;
+  if (start >= n) return start;
+  let i: number;
+  if (isJsIdentStart(source[start])) {
+    i = start + 1;
+  } else {
+    const escEnd = scanJsUnicodeEscape(source, start);
+    if (escEnd === -1) return start;
+    i = escEnd;
+  }
+  while (i < n) {
+    if (isJsIdentPart(source[i])) {
+      i++;
+      continue;
+    }
+    const escEnd = scanJsUnicodeEscape(source, i);
+    if (escEnd !== -1) {
+      i = escEnd;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function scanJsNumberEnd(source: string, start: number): number {
+  const n = source.length;
+  let i = start;
+  if (source[i] === ".") {
+    i++;
+    while (i < n && ((source[i] >= "0" && source[i] <= "9") || source[i] === "_")) i++;
+  } else {
+    if (source[i] === "0" && i + 1 < n && "xXbBoO".includes(source[i + 1])) {
+      i += 2;
+      while (i < n && isJsIdentPart(source[i])) i++;
+      return i;
+    }
+    while (i < n && ((source[i] >= "0" && source[i] <= "9") || source[i] === "_")) i++;
+    if (i < n && source[i] === ".") {
+      i++;
+      while (i < n && ((source[i] >= "0" && source[i] <= "9") || source[i] === "_")) i++;
+    }
+  }
+  if (i < n && (source[i] === "e" || source[i] === "E")) {
+    let expI = i + 1;
+    if (expI < n && (source[expI] === "+" || source[expI] === "-")) expI++;
+    if (expI < n && source[expI] >= "0" && source[expI] <= "9") {
+      i = expI + 1;
+      while (i < n && ((source[i] >= "0" && source[i] <= "9") || source[i] === "_")) i++;
+    }
+  }
+  if (i < n && source[i] === "n") i++;
+  return i;
 }
 
 function isHtmlSpace(ch: string): boolean {
@@ -196,7 +289,7 @@ function isJsLineTerminator(ch: string): boolean {
 }
 
 function isJsSpace(ch: string): boolean {
-  return isHtmlSpace(ch) || ch === "\v" || ch === "\u00a0" || ch === "\ufeff" || ch === "\u2028" || ch === "\u2029";
+  return JS_SPACES.has(ch);
 }
 
 function scanJsRegexLiteralEnd(source: string, start: number): number {
@@ -229,6 +322,20 @@ function scanJsRegexLiteralEnd(source: string, start: number): number {
     i++;
   }
   return -1;
+}
+
+function isMemberNamePos(top: JsFrame, prevToken: string, sameLineAsync: boolean): boolean {
+  return top.kind === "brace"
+    && !top.isStmtScope
+    && !top.inClassFieldInit
+    && top.pendingClasses.length === 0
+    && (
+      prevToken === "member_start"
+      || prevToken === "static"
+      || prevToken === "gen_star"
+      || prevToken === "accessor"
+      || (sameLineAsync && top.methodAsync)
+    );
 }
 
 function stripJsNonExecutable(source: string): string {
@@ -316,20 +423,48 @@ function stripJsNonExecutable(source: string): string {
       if (i < n) i += 2;
       continue;
     }
+    if (seenNewline && (prevToken === "return" || prevToken === "yield") && top.isStmtScope) {
+      top.arrowScopes.length = 0;
+      top.ternaryDepth = 0;
+      stmtStart = true;
+      canStartRegex = true;
+      prevToken = "";
+    }
     if (seenNewline && !canStartRegex) {
       const asiBreak = isAsiBreak(source, i, ch, next);
       if (asiBreak && top.arrowScopes.length > 0) top.arrowScopes.length = 0;
+      if (
+        asiBreak
+        && top.isStmtScope
+        && top.pendingClasses.length === 0
+        && pendingFnRole === null
+        && nextBrace === null
+        && prevToken !== "if"
+        && prevToken !== "while"
+        && prevToken !== "for"
+        && prevToken !== "with"
+        && prevToken !== "switch"
+        && prevToken !== "catch"
+        && prevToken !== "decl"
+        && prevToken !== "extends"
+      ) {
+        stmtStart = true;
+        canStartRegex = true;
+        prevToken = "";
+        top.ternaryDepth = 0;
+      }
       if (
         top.isClassBody
         && top.pendingClasses.length === 0
         && pendingFnRole === null
         && nextBrace === null
-        && (asiBreak || (!top.inClassFieldInit && ch === "*"))
+        && (asiBreak || (!top.inClassFieldInit && (ch === "*" || ch === "[")))
       ) {
         prevToken = "member_start";
         top.inClassFieldInit = false;
         top.methodAsync = false;
         top.methodGen = false;
+        top.expectMethodParen = false;
         top.ternaryDepth = 0;
       }
     }
@@ -341,6 +476,7 @@ function stripJsNonExecutable(source: string): string {
       if (regexEnd !== -1) {
         out.push(" ");
         i = regexEnd;
+        top.expectMethodParen = false;
         canStartRegex = false;
         stmtStart = false;
         afterDot = false;
@@ -369,6 +505,14 @@ function stripJsNonExecutable(source: string): string {
         if (cur === "\n" || cur === "\r") break;
         i++;
       }
+      const sameLineAsync = prevToken === "async" && !seenNewline;
+      const inMemberContainer = top.kind === "brace" && !top.isStmtScope;
+      const inMemberName = isMemberNamePos(top, prevToken, sameLineAsync);
+      if (inMemberContainer && !inMemberName) {
+        top.methodAsync = false;
+        top.methodGen = false;
+      }
+      top.expectMethodParen = inMemberName;
       canStartRegex = false;
       stmtStart = false;
       afterDot = false;
@@ -382,6 +526,7 @@ function stripJsNonExecutable(source: string): string {
     if (ch === "`") {
       out.push(" ");
       inTemplate = true;
+      top.expectMethodParen = false;
       seenNewline = false;
       pendingFnRole = null;
       nextBrace = null;
@@ -389,43 +534,63 @@ function stripJsNonExecutable(source: string): string {
       i++;
       continue;
     }
-    if (ch === "#" && i + 1 < n && isJsIdentStart(source[i + 1])) {
+    if ((ch >= "0" && ch <= "9") || (ch === "." && next !== undefined && next >= "0" && next <= "9")) {
       const start = i;
-      i += 2;
-      while (i < n && isJsIdentPart(source[i])) i++;
+      i = scanJsNumberEnd(source, start);
       out.push(source.slice(start, i));
       const sameLineAsync = prevToken === "async" && !seenNewline;
-      seenNewline = false;
       const inMemberContainer = top.kind === "brace" && !top.isStmtScope;
-      const inMemberName = inMemberContainer && (
-        prevToken === "member_start"
-        || prevToken === "static"
-        || prevToken === "gen_star"
-        || prevToken === "accessor"
-        || (sameLineAsync && top.methodAsync)
-      );
+      const inMemberName = isMemberNamePos(top, prevToken, sameLineAsync);
       if (inMemberContainer && !inMemberName) {
         top.methodAsync = false;
         top.methodGen = false;
       }
+      top.expectMethodParen = inMemberName;
       canStartRegex = false;
       stmtStart = false;
       afterDot = false;
-      prevToken = "ident";
+      prevToken = "value_end";
+      seenNewline = false;
       pendingFnRole = null;
       nextBrace = null;
       arrowAsync = false;
       continue;
     }
-    if (isJsIdentStart(ch)) {
+    if (ch === "#" && i + 1 < n) {
+      const privEnd = scanJsIdentEnd(source, i + 1);
+      if (privEnd > i + 1) {
+        const start = i;
+        i = privEnd;
+        out.push(source.slice(start, i));
+        const sameLineAsync = prevToken === "async" && !seenNewline;
+        seenNewline = false;
+        const inMemberContainer = top.kind === "brace" && !top.isStmtScope;
+        const inMemberName = isMemberNamePos(top, prevToken, sameLineAsync);
+        if (inMemberContainer && !inMemberName) {
+          top.methodAsync = false;
+          top.methodGen = false;
+        }
+        top.expectMethodParen = inMemberName;
+        canStartRegex = false;
+        stmtStart = false;
+        afterDot = false;
+        prevToken = "ident";
+        pendingFnRole = null;
+        nextBrace = null;
+        arrowAsync = false;
+        continue;
+      }
+    }
+    const identEnd = scanJsIdentEnd(source, i);
+    if (identEnd > i) {
       const start = i;
-      i++;
-      while (i < n && isJsIdentPart(source[i])) i++;
+      i = identEnd;
       const word = source.slice(start, i);
       out.push(word);
       const sameLineAsync = prevToken === "async" && !seenNewline;
       seenNewline = false;
       if (afterDot) {
+        top.expectMethodParen = false;
         canStartRegex = false;
         stmtStart = false;
         afterDot = false;
@@ -436,6 +601,7 @@ function stripJsNonExecutable(source: string): string {
         continue;
       }
       if (pendingFnRole !== null) {
+        top.expectMethodParen = false;
         canStartRegex = false;
         stmtStart = false;
         prevToken = "ident";
@@ -444,17 +610,12 @@ function stripJsNonExecutable(source: string): string {
         continue;
       }
       const inMemberContainer = top.kind === "brace" && !top.isStmtScope;
-      const inMemberName = inMemberContainer && (
-        prevToken === "member_start"
-        || prevToken === "static"
-        || prevToken === "gen_star"
-        || prevToken === "accessor"
-        || (sameLineAsync && top.methodAsync)
-      );
+      const inMemberName = isMemberNamePos(top, prevToken, sameLineAsync);
       if (inMemberName) {
         if (word === "async" && (prevToken === "member_start" || prevToken === "static")) {
           asyncStmtStart = stmtStart;
           top.methodAsync = true;
+          top.expectMethodParen = true;
           canStartRegex = false;
           stmtStart = false;
           prevToken = "async";
@@ -463,6 +624,7 @@ function stripJsNonExecutable(source: string): string {
           continue;
         }
         if (word === "static" && top.isClassBody && prevToken === "member_start") {
+          top.expectMethodParen = true;
           canStartRegex = false;
           stmtStart = false;
           prevToken = "static";
@@ -471,6 +633,7 @@ function stripJsNonExecutable(source: string): string {
           continue;
         }
         if ((word === "get" || word === "set") && (prevToken === "member_start" || prevToken === "static")) {
+          top.expectMethodParen = true;
           canStartRegex = false;
           stmtStart = false;
           prevToken = "accessor";
@@ -479,6 +642,7 @@ function stripJsNonExecutable(source: string): string {
           continue;
         }
         // 对象/类成员名允许任意 IdentifierName（含 if/catch/switch/function 等保留字）。
+        top.expectMethodParen = true;
         canStartRegex = false;
         stmtStart = false;
         prevToken = "ident";
@@ -486,6 +650,7 @@ function stripJsNonExecutable(source: string): string {
         arrowAsync = false;
         continue;
       }
+      top.expectMethodParen = false;
       if (word === "async") {
         asyncStmtStart = stmtStart;
         canStartRegex = false;
@@ -545,6 +710,12 @@ function stripJsNonExecutable(source: string): string {
         prevToken = "";
         nextBrace = null;
         arrowAsync = false;
+      } else if (word === "return") {
+        canStartRegex = true;
+        stmtStart = false;
+        prevToken = "return";
+        nextBrace = null;
+        arrowAsync = false;
       } else if (JS_REGEX_PREFIX_KEYWORDS.has(word)) {
         canStartRegex = true;
         stmtStart = false;
@@ -582,7 +753,7 @@ function stripJsNonExecutable(source: string): string {
       } else if (word === "yield") {
         canStartRegex = curGen;
         stmtStart = false;
-        prevToken = curGen ? "" : "ident";
+        prevToken = curGen ? "yield" : "ident";
         nextBrace = null;
         arrowAsync = false;
       } else {
@@ -600,6 +771,7 @@ function stripJsNonExecutable(source: string): string {
     if (ch === "=" && next === ">") {
       out.push("=>");
       i += 2;
+      top.expectMethodParen = false;
       canStartRegex = true;
       stmtStart = false;
       afterDot = false;
@@ -614,6 +786,7 @@ function stripJsNonExecutable(source: string): string {
     if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
       out.push(ch, next);
       i += 2;
+      top.expectMethodParen = false;
       stmtStart = false;
       afterDot = false;
       prevToken = "";
@@ -626,6 +799,7 @@ function stripJsNonExecutable(source: string): string {
     if (ch === "?" && next === "?") {
       out.push("??");
       i += 2;
+      top.expectMethodParen = false;
       canStartRegex = true;
       stmtStart = false;
       afterDot = false;
@@ -639,6 +813,7 @@ function stripJsNonExecutable(source: string): string {
     if (ch === "?" && next === "." && !(i + 2 < n && source[i + 2] >= "0" && source[i + 2] <= "9")) {
       out.push("?.");
       i += 2;
+      top.expectMethodParen = false;
       canStartRegex = false;
       stmtStart = false;
       afterDot = true;
@@ -656,28 +831,43 @@ function stripJsNonExecutable(source: string): string {
       let fnAsync = false;
       let fnGen = false;
       let maybeAsyncArrow = false;
+      let paramAsync = curAsync;
+      let paramGen = curGen;
       if (pendingFnRole !== null) {
         parenRole = pendingFnRole;
         fnAsync = pendingFnAsync;
         fnGen = pendingFnGen;
-      } else if (prevToken === "if" || prevToken === "while" || prevToken === "with") {
-        parenRole = "stmt";
-      } else if (prevToken === "for") {
-        parenRole = "for";
-      } else if (prevToken === "switch" || prevToken === "catch") {
-        parenRole = "block_stmt";
-      } else {
-        parenRole = "expr";
-        if (prevToken === "async") {
-          // 名为 async() 的普通方法不是异步方法；仅允许作为 async () => 箭头参数。
-          maybeAsyncArrow = !seenNewline;
-          top.methodAsync = false;
-        } else if (top.kind === "brace" && !top.isStmtScope) {
+        paramAsync = fnAsync;
+        paramGen = fnGen;
+        top.expectMethodParen = false;
+      } else if (top.kind === "brace" && !top.isStmtScope && top.expectMethodParen) {
+        parenRole = "fn_stmt";
+        if (prevToken !== "async") {
           fnAsync = top.methodAsync;
           fnGen = top.methodGen;
         }
+        paramAsync = fnAsync;
+        paramGen = fnGen;
         top.methodAsync = false;
         top.methodGen = false;
+        top.expectMethodParen = false;
+      } else if (prevToken === "if" || prevToken === "while" || prevToken === "with") {
+        parenRole = "stmt";
+        top.expectMethodParen = false;
+      } else if (prevToken === "for") {
+        parenRole = "for";
+        top.expectMethodParen = false;
+      } else if (prevToken === "switch" || prevToken === "catch") {
+        parenRole = "block_stmt";
+        top.expectMethodParen = false;
+      } else {
+        parenRole = "expr";
+        if (prevToken === "async") {
+          maybeAsyncArrow = !seenNewline;
+        }
+        top.methodAsync = false;
+        top.methodGen = false;
+        top.expectMethodParen = false;
       }
       stack.push(makeJsFrame({
         kind: "paren",
@@ -686,8 +876,8 @@ function stripJsNonExecutable(source: string): string {
         fnAsync,
         fnGen,
         maybeAsyncArrow,
-        isAsync: curAsync,
-        isGen: curGen,
+        isAsync: paramAsync,
+        isGen: paramGen,
       }));
       canStartRegex = true;
       stmtStart = false;
@@ -736,12 +926,7 @@ function stripJsNonExecutable(source: string): string {
           canStartRegex = false;
           stmtStart = false;
           prevToken = "value_end";
-          // 仅对象/类体成员方法 m() { ... } 生成独立方法体；避免抢占 class extends foo() {} 的类体。
-          if (parent.kind === "brace" && !parent.isStmtScope && parent.pendingClasses.length === 0) {
-            nextBrace = [false, true, closed.fnAsync, closed.fnGen];
-          } else {
-            nextBrace = null;
-          }
+          nextBrace = null;
           arrowAsync = closed.maybeAsyncArrow;
         }
       } else {
@@ -759,13 +944,19 @@ function stripJsNonExecutable(source: string): string {
     if (ch === "[") {
       out.push("[");
       i++;
+      const sameLineAsync = prevToken === "async" && !seenNewline;
       if (top.kind === "brace" && !top.isStmtScope && prevToken === "async" && seenNewline) {
         top.methodAsync = false;
       }
+      const isComputedMemberName = isMemberNamePos(top, prevToken, sameLineAsync);
+      top.expectMethodParen = false;
+      const bracketAsync = isComputedMemberName && top.isClassBody ? top.outerAsync : curAsync;
+      const bracketGen = isComputedMemberName && top.isClassBody ? top.outerGen : curGen;
       stack.push(makeJsFrame({
         kind: "bracket",
-        isAsync: curAsync,
-        isGen: curGen,
+        isComputedMemberName,
+        isAsync: bracketAsync,
+        isGen: bracketGen,
       }));
       canStartRegex = true;
       stmtStart = false;
@@ -780,7 +971,10 @@ function stripJsNonExecutable(source: string): string {
     if (ch === "]") {
       out.push("]");
       i++;
-      if (stack.length > 1 && stack[stack.length - 1].kind === "bracket") stack.pop();
+      if (stack.length > 1 && stack[stack.length - 1].kind === "bracket") {
+        const closed = stack.pop()!;
+        if (closed.isComputedMemberName) stack[stack.length - 1].expectMethodParen = true;
+      }
       canStartRegex = false;
       stmtStart = false;
       afterDot = false;
@@ -794,6 +988,7 @@ function stripJsNonExecutable(source: string): string {
     if (ch === "{") {
       out.push("{");
       i++;
+      top.expectMethodParen = false;
       let closeAsExpr: boolean;
       let isStmtScope: boolean;
       let isClassBody = false;
@@ -831,6 +1026,8 @@ function stripJsNonExecutable(source: string): string {
         isClassBody,
         isAsync: fnAsync,
         isGen: fnGen,
+        outerAsync: isClassBody ? curAsync : false,
+        outerGen: isClassBody ? curGen : false,
       }));
       canStartRegex = true;
       stmtStart = isStmtScope;
@@ -859,6 +1056,7 @@ function stripJsNonExecutable(source: string): string {
       if (stack.length > 1 && stack[stack.length - 1].kind === "brace") {
         const closed = stack.pop()!;
         const parent = stack[stack.length - 1];
+        parent.expectMethodParen = false;
         canStartRegex = !closed.closeAsExpr;
         stmtStart = !closed.closeAsExpr;
         if (parent.kind === "brace" && !parent.isStmtScope && !closed.closeAsExpr) {
@@ -884,6 +1082,7 @@ function stripJsNonExecutable(source: string): string {
     if (ch === "*") {
       out.push("*");
       i++;
+      top.expectMethodParen = false;
       if (pendingFnRole !== null) {
         pendingFnGen = true;
         afterDot = false;
@@ -912,9 +1111,24 @@ function stripJsNonExecutable(source: string): string {
       arrowAsync = false;
       continue;
     }
+    if (ch === "." && next === "." && i + 2 < n && source[i + 2] === ".") {
+      out.push("...");
+      i += 3;
+      top.expectMethodParen = false;
+      canStartRegex = true;
+      stmtStart = false;
+      afterDot = false;
+      prevToken = "";
+      seenNewline = false;
+      pendingFnRole = null;
+      nextBrace = null;
+      arrowAsync = false;
+      continue;
+    }
     if (ch === ".") {
       out.push(".");
       i++;
+      top.expectMethodParen = false;
       canStartRegex = false;
       stmtStart = false;
       afterDot = true;
@@ -935,6 +1149,7 @@ function stripJsNonExecutable(source: string): string {
       top.inClassFieldInit = false;
       top.methodAsync = false;
       top.methodGen = false;
+      top.expectMethodParen = false;
       canStartRegex = true;
       stmtStart = true;
       afterDot = false;
@@ -951,6 +1166,7 @@ function stripJsNonExecutable(source: string): string {
       top.arrowScopes.length = 0;
       top.methodAsync = false;
       top.methodGen = false;
+      top.expectMethodParen = false;
       canStartRegex = true;
       stmtStart = false;
       afterDot = false;
@@ -965,6 +1181,7 @@ function stripJsNonExecutable(source: string): string {
       out.push("?");
       i++;
       top.ternaryDepth++;
+      top.expectMethodParen = false;
       canStartRegex = true;
       stmtStart = false;
       afterDot = false;
@@ -990,6 +1207,7 @@ function stripJsNonExecutable(source: string): string {
       }
       top.methodAsync = false;
       top.methodGen = false;
+      top.expectMethodParen = false;
       canStartRegex = true;
       afterDot = false;
       prevToken = "";
@@ -1006,6 +1224,7 @@ function stripJsNonExecutable(source: string): string {
       if (top.isClassBody) top.inClassFieldInit = true;
       top.methodAsync = false;
       top.methodGen = false;
+      top.expectMethodParen = false;
       canStartRegex = true;
       stmtStart = false;
       afterDot = false;
@@ -1017,6 +1236,7 @@ function stripJsNonExecutable(source: string): string {
       continue;
     }
     out.push(ch);
+    top.expectMethodParen = false;
     canStartRegex = ch === "/" || JS_REGEX_PREFIX_PUNCT.includes(ch);
     stmtStart = false;
     afterDot = false;
@@ -1148,25 +1368,38 @@ function findHtmlCommentEnd(html: string, start: number): number {
   return -1;
 }
 
-function scanHtmlScripts(html: string): { scripts: string[]; hasUnclosedCritical: boolean } {
-  // 按 HTML5 原始文本/RCDATA 语义顺序扫描：检查关键标签闭合，并提取真实脚本体供网络 API 校验复用。
+function scanHtmlScripts(html: string): { sanitizedHtml: string; scripts: string[]; hasUnclosedCritical: boolean } {
+  // 按 HTML5 原始文本/RCDATA 语义顺序扫描：检查关键标签闭合，提取真实脚本体，并输出清洗后的 HTML 供 DOM 检查复用。
+  const parts: string[] = [];
   const scripts: string[] = [];
   let hasUnclosedCritical = false;
   let i = 0;
   while (i < html.length) {
     const lt = html.indexOf("<", i);
-    if (lt === -1) break;
+    if (lt === -1) {
+      parts.push(html.slice(i));
+      break;
+    }
+    if (lt > i) parts.push(html.slice(i, lt));
     i = lt;
     if (html.startsWith("<!--", i)) {
       const commentEnd = findHtmlCommentEnd(html, i);
-      if (commentEnd === -1) break;
+      if (commentEnd === -1) {
+        parts.push(html.slice(i));
+        break;
+      }
+      parts.push(html.slice(i, commentEnd));
       i = commentEnd;
       continue;
     }
     if (html[i + 1] === "!") {
       // 跳过 DOCTYPE 或 HTML5 bogus comment（如 <!<script>...>），直到最近的 '>'。
       const gt = html.indexOf(">", i + 2);
-      if (gt === -1) break;
+      if (gt === -1) {
+        parts.push(html.slice(i));
+        break;
+      }
+      parts.push(html.slice(i, gt + 1));
       i = gt + 1;
       continue;
     }
@@ -1178,33 +1411,68 @@ function scanHtmlScripts(html: string): { scripts: string[]; hasUnclosedCritical
         const tagEnd = findHtmlTagEnd(html, i + openMatch[0].length);
         if (tagEnd === -1) {
           hasUnclosedCritical = true;
+          parts.push(html.slice(i));
           break;
         }
         const scriptEnd = findScriptEnd(html, tagEnd + 1);
+        parts.push(html.slice(i, tagEnd + 1));
         if (!scriptEnd) {
           hasUnclosedCritical = true;
           scripts.push(html.slice(tagEnd + 1));
           break;
         }
         scripts.push(html.slice(tagEnd + 1, scriptEnd[0]));
+        parts.push("</script>");
         i = scriptEnd[1];
         continue;
       }
-      const closeRe = RAW_OR_RCDATA_CLOSE_RE[tag];
+      if (tag === "plaintext") {
+        const tagEnd = findHtmlTagEnd(html, i + openMatch[0].length);
+        if (tagEnd === -1) {
+          parts.push(html.slice(i));
+          break;
+        }
+        parts.push(html.slice(i, tagEnd + 1));
+        break;
+      }
+      const closeRe = RAW_OR_RCDATA_CLOSE_OPEN_RE[tag];
       if (closeRe) {
         const isCritical = tag === "style";
         const tagEnd = findHtmlTagEnd(html, i + openMatch[0].length);
         if (tagEnd === -1) {
           if (isCritical) hasUnclosedCritical = true;
+          parts.push(html.slice(i));
           break;
         }
         closeRe.lastIndex = tagEnd + 1;
         const closeMatch = closeRe.exec(html);
         if (!closeMatch) {
-          if (isCritical) hasUnclosedCritical = true;
+          if (isCritical) {
+            hasUnclosedCritical = true;
+            parts.push(html.slice(i));
+          } else {
+            parts.push(html.slice(i, tagEnd + 1));
+          }
           break;
         }
-        i = closeMatch.index + closeMatch[0].length;
+        const closeTagEnd = findHtmlTagEnd(html, closeMatch.index + closeMatch[0].length);
+        if (closeTagEnd === -1) {
+          if (isCritical) {
+            hasUnclosedCritical = true;
+            parts.push(html.slice(i));
+          } else {
+            parts.push(html.slice(i, tagEnd + 1));
+          }
+          break;
+        }
+        if (isCritical) {
+          parts.push(html.slice(i, closeMatch.index));
+          parts.push("</style>");
+        } else {
+          parts.push(html.slice(i, tagEnd + 1));
+          parts.push(`</${tag}>`);
+        }
+        i = closeTagEnd + 1;
         continue;
       }
     }
@@ -1214,6 +1482,7 @@ function scanHtmlScripts(html: string): { scripts: string[]; hasUnclosedCritical
       const tagEnd = findHtmlTagEnd(html, i + closeOpen[0].length);
       if (tagEnd !== -1) {
         hasUnclosedCritical = true;
+        parts.push(html.slice(i, tagEnd + 1));
         i = tagEnd + 1;
         continue;
       }
@@ -1223,13 +1492,15 @@ function scanHtmlScripts(html: string): { scripts: string[]; hasUnclosedCritical
     if (tagMatch) {
       const tagEnd = findHtmlTagEnd(html, i + tagMatch[0].length);
       if (tagEnd !== -1) {
+        parts.push(html.slice(i, tagEnd + 1));
         i = tagEnd + 1;
         continue;
       }
     }
+    parts.push("<");
     i++;
   }
-  return { scripts, hasUnclosedCritical };
+  return { sanitizedHtml: parts.join(""), scripts, hasUnclosedCritical };
 }
 
 function hasForbiddenResources(fragment: DocumentFragment): boolean {
@@ -1264,10 +1535,10 @@ export function validateUiHtmlClient(html: string): Array<{ code: string; messag
     issues.push({ code: "forbidden_wrapper", message: "Use inner HTML without document wrappers." });
   }
   if (/<(?:iframe|object|embed|applet)\b/i.test(source)) issues.push({ code: "forbidden_tag", message: "Embedded frames and plugins are not allowed." });
-  const { scripts, hasUnclosedCritical } = scanHtmlScripts(html);
+  const { sanitizedHtml, scripts, hasUnclosedCritical } = scanHtmlScripts(html);
   // template 的内容保持 inert，静态检查不会在宿主中执行脚本或加载图片。
   const template = document.createElement("template");
-  template.innerHTML = html;
+  template.innerHTML = sanitizedHtml;
   const hasForbiddenScript = scripts.some((script) => NETWORK_API_RE.test(stripJsNonExecutable(script)));
   if (hasForbiddenResources(template.content) || hasForbiddenScript) {
     issues.push({ code: "external_resource", message: "Only HTTP/HTTPS links and HTTPS, data: or blob: images are allowed; external scripts, styles and network APIs are blocked." });

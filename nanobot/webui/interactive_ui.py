@@ -27,15 +27,17 @@ MAX_AUTO_REPAIR_ATTEMPTS = 3
 _OPEN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
 _COMMENTS = re.compile(r"<!--[\s\S]*?-->")
 _NETWORK_API_RE = re.compile(r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b")
-_RAW_OR_RCDATA_OPEN_RE = re.compile(r"<(script|style|textarea|title)(?=[ \t\n\f\r>/]|$)", re.I | re.ASCII)
+_RAW_OR_RCDATA_OPEN_RE = re.compile(
+    r"<(script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)(?=[ \t\n\f\r>/]|$)",
+    re.I | re.ASCII,
+)
 _CRITICAL_CLOSE_OPEN_RE = re.compile(r"</(?:script|style)(?=[ \t\n\f\r/>])", re.I | re.ASCII)
 _SCRIPT_CLOSE_OPEN_RE = re.compile(r"</script(?=[ \t\n\f\r/>])", re.I | re.ASCII)
 _SCRIPT_OPEN_IN_ESCAPED_RE = re.compile(r"<script(?=[ \t\n\f\r/>])", re.I | re.ASCII)
 _HTML_OPEN_TAG_RE = re.compile(r"<[a-zA-Z][^ \t\n\f\r/>]*(?=[ \t\n\f\r/>])", re.ASCII)
-_RAW_OR_RCDATA_CLOSE_RE = {
-    "style": re.compile(r"</style[ \t\n\f\r]*>", re.I | re.ASCII),
-    "textarea": re.compile(r"</textarea[ \t\n\f\r]*>", re.I | re.ASCII),
-    "title": re.compile(r"</title[ \t\n\f\r]*>", re.I | re.ASCII),
+_RAW_OR_RCDATA_CLOSE_OPEN_RE = {
+    tag: re.compile(rf"</{tag}(?=[ \t\n\f\r/>])", re.I | re.ASCII)
+    for tag in ("style", "textarea", "title", "xmp", "iframe", "noembed", "noframes")
 }
 _JS_REGEX_PREFIX_KEYWORDS = frozenset({
     "return", "case", "default", "throw", "in", "instanceof", "typeof",
@@ -44,7 +46,10 @@ _JS_REGEX_PREFIX_KEYWORDS = frozenset({
 _JS_REGEX_PREFIX_PUNCT = frozenset("([,{;:?=!&|^~+-*%<>")
 _HTML_SPACES = frozenset(" \t\n\f\r")
 _JS_LINE_TERMINATORS = frozenset("\n\r\u2028\u2029")
-_JS_SPACES = frozenset(" \t\n\f\r\v\u00a0\ufeff\u2028\u2029")
+_JS_SPACES = frozenset(
+    " \t\n\f\r\v\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 
 @dataclass(frozen=True)
@@ -245,9 +250,13 @@ class _JsFrame:
     in_class_field_init: bool = False
     is_async: bool = False
     is_gen: bool = False
+    outer_async: bool = False
+    outer_gen: bool = False
     arrow_scopes: list[tuple[bool, bool, int]] = field(default_factory=list)
     method_async: bool = False
     method_gen: bool = False
+    expect_method_paren: bool = False
+    is_computed_member_name: bool = False
     ternary_depth: int = 0
     pending_classes: list[Literal["stmt", "expr"]] = field(default_factory=list)
 
@@ -256,13 +265,12 @@ def _is_asi_break(source: str, i: int, ch: str, nxt: str) -> bool:
     # 上一行以值结束时，判断下一行首 token 是否必然触发 ASI（不能延续前一条表达式）。
     if (ch == "+" and nxt == "+") or (ch == "-" and nxt == "-"):
         return True
+    if ch == "." and nxt and "0" <= nxt <= "9":
+        return True
     if ch in ".([`?:+-*/%=<>&|^,;])}":
         return False
     if _is_js_ident_start(ch):
-        end = i + 1
-        n = len(source)
-        while end < n and _is_js_ident_part(source[end]):
-            end += 1
+        end = _scan_js_ident_end(source, i)
         return source[i:end] not in ("in", "instanceof")
     return True
 
@@ -271,12 +279,87 @@ def _is_ascii_letter(ch: str) -> bool:
     return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
 
 
+def _is_ascii_hex(ch: str) -> bool:
+    return ("0" <= ch <= "9") or ("a" <= ch <= "f") or ("A" <= ch <= "F")
+
+
 def _is_js_ident_start(ch: str) -> bool:
-    return _is_ascii_letter(ch) or ch in ("_", "$")
+    return _is_ascii_letter(ch) or ch in ("_", "$") or (ord(ch) >= 0x80 and ch not in _JS_SPACES)
 
 
 def _is_js_ident_part(ch: str) -> bool:
     return _is_js_ident_start(ch) or ("0" <= ch <= "9")
+
+
+def _scan_js_unicode_escape(source: str, start: int) -> int:
+    n = len(source)
+    if start + 1 >= n or source[start] != "\\" or source[start + 1] != "u":
+        return -1
+    if start + 2 < n and source[start + 2] == "{":
+        j = start + 3
+        while j < n and _is_ascii_hex(source[j]):
+            j += 1
+        if j > start + 3 and j < n and source[j] == "}":
+            return j + 1
+        return -1
+    if start + 6 <= n and all(_is_ascii_hex(source[k]) for k in range(start + 2, start + 6)):
+        return start + 6
+    return -1
+
+
+def _scan_js_ident_end(source: str, start: int) -> int:
+    n = len(source)
+    if start >= n:
+        return start
+    if _is_js_ident_start(source[start]):
+        i = start + 1
+    else:
+        esc_end = _scan_js_unicode_escape(source, start)
+        if esc_end == -1:
+            return start
+        i = esc_end
+    while i < n:
+        if _is_js_ident_part(source[i]):
+            i += 1
+            continue
+        esc_end = _scan_js_unicode_escape(source, i)
+        if esc_end != -1:
+            i = esc_end
+            continue
+        break
+    return i
+
+
+def _scan_js_number_end(source: str, start: int) -> int:
+    n = len(source)
+    i = start
+    if source[i] == ".":
+        i += 1
+        while i < n and (("0" <= source[i] <= "9") or source[i] == "_"):
+            i += 1
+    else:
+        if source[i] == "0" and i + 1 < n and source[i + 1] in ("x", "X", "b", "B", "o", "O"):
+            i += 2
+            while i < n and _is_js_ident_part(source[i]):
+                i += 1
+            return i
+        while i < n and (("0" <= source[i] <= "9") or source[i] == "_"):
+            i += 1
+        if i < n and source[i] == ".":
+            i += 1
+            while i < n and (("0" <= source[i] <= "9") or source[i] == "_"):
+                i += 1
+    if i < n and source[i] in ("e", "E"):
+        exp_i = i + 1
+        if exp_i < n and source[exp_i] in ("+", "-"):
+            exp_i += 1
+        if exp_i < n and "0" <= source[exp_i] <= "9":
+            i = exp_i + 1
+            while i < n and (("0" <= source[i] <= "9") or source[i] == "_"):
+                i += 1
+    if i < n and source[i] == "n":
+        i += 1
+    return i
 
 
 def _scan_js_regex_literal_end(source: str, start: int) -> int:
@@ -310,38 +393,56 @@ def _scan_js_regex_literal_end(source: str, start: int) -> int:
     return -1
 
 
+@dataclass
+class _JsLexerState:
+    in_template: bool = False
+    can_start_regex: bool = True
+    stmt_start: bool = True
+    after_dot: bool = False
+    prev_token: str = ""
+    seen_newline: bool = False
+    async_stmt_start: bool = False
+    pending_fn_role: Literal["fn_stmt", "fn_expr"] | None = None
+    pending_fn_async: bool = False
+    pending_fn_gen: bool = False
+    next_brace: tuple[bool, bool, bool, bool] | None = None
+    arrow_async: bool = False
+
+
+def _is_member_name_pos(top: _JsFrame, prev_token: str, same_line_async: bool) -> bool:
+    return (
+        top.kind == "brace"
+        and not top.is_stmt_scope
+        and not top.in_class_field_init
+        and not top.pending_classes
+        and (
+            prev_token in ("member_start", "static", "gen_star", "accessor")
+            or (same_line_async and top.method_async)
+        )
+    )
+
+
 def _strip_js_non_executable(source: str) -> str:
     # 剥离注释、字符串、正则字面量与模板字面量纯文本，仅保留可执行代码与模板插值表达式。
     out: list[str] = []
     stack: list[_JsFrame] = [_JsFrame(kind="root", is_stmt_scope=True)]
-    in_template = False
-    can_start_regex = True
-    stmt_start = True
-    after_dot = False
-    prev_token = ""
-    seen_newline = False
-    async_stmt_start = False
-    pending_fn_role: Literal["fn_stmt", "fn_expr"] | None = None
-    pending_fn_async = False
-    pending_fn_gen = False
-    next_brace: tuple[bool, bool, bool, bool] | None = None
-    arrow_async = False
+    st = _JsLexerState()
     i = 0
     n = len(source)
     while i < n:
         ch = source[i]
         top = stack[-1]
-        if in_template:
+        if st.in_template:
             if ch == "\\":
                 i += 2
                 continue
             if ch == "`":
-                in_template = False
-                can_start_regex = False
-                stmt_start = False
-                after_dot = False
-                prev_token = "value_end"
-                seen_newline = False
+                st.in_template = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.after_dot = False
+                st.prev_token = "value_end"
+                st.seen_newline = False
                 out.append(" ")
                 i += 1
                 continue
@@ -356,15 +457,15 @@ def _strip_js_non_executable(source: str) -> str:
                     is_async=cur_async,
                     is_gen=cur_gen,
                 ))
-                in_template = False
-                can_start_regex = True
-                stmt_start = False
-                after_dot = False
-                prev_token = ""
-                seen_newline = False
-                pending_fn_role = None
-                next_brace = None
-                arrow_async = False
+                st.in_template = False
+                st.can_start_regex = True
+                st.stmt_start = False
+                st.after_dot = False
+                st.prev_token = ""
+                st.seen_newline = False
+                st.pending_fn_role = None
+                st.next_brace = None
+                st.arrow_async = False
                 out.append(" ")
                 i += 2
                 continue
@@ -372,7 +473,7 @@ def _strip_js_non_executable(source: str) -> str:
             continue
         if ch in _JS_SPACES:
             if ch in _JS_LINE_TERMINATORS:
-                seen_newline = True
+                st.seen_newline = True
             out.append(ch)
             i += 1
             continue
@@ -388,45 +489,65 @@ def _strip_js_non_executable(source: str) -> str:
             i += 2
             while i < n and not (source[i] == "*" and i + 1 < n and source[i + 1] == "/"):
                 if source[i] in _JS_LINE_TERMINATORS:
-                    seen_newline = True
+                    st.seen_newline = True
                 i += 1
             if i < n:
                 i += 2
             continue
-        if seen_newline and not can_start_regex:
+        if st.seen_newline and st.prev_token in ("return", "yield") and top.is_stmt_scope:
+            top.arrow_scopes.clear()
+            top.ternary_depth = 0
+            st.stmt_start = True
+            st.can_start_regex = True
+            st.prev_token = ""
+        if st.seen_newline and not st.can_start_regex:
             asi_break = _is_asi_break(source, i, ch, nxt)
             if asi_break and top.arrow_scopes:
                 top.arrow_scopes.clear()
             if (
+                asi_break
+                and top.is_stmt_scope
+                and not top.pending_classes
+                and st.pending_fn_role is None
+                and st.next_brace is None
+                and st.prev_token not in ("if", "while", "for", "with", "switch", "catch", "decl", "extends")
+            ):
+                st.stmt_start = True
+                st.can_start_regex = True
+                st.prev_token = ""
+                top.ternary_depth = 0
+            if (
                 top.is_class_body
                 and not top.pending_classes
-                and pending_fn_role is None
-                and next_brace is None
-                and (asi_break or (not top.in_class_field_init and ch == "*"))
+                and st.pending_fn_role is None
+                and st.next_brace is None
+                and (asi_break or (not top.in_class_field_init and ch in ("*", "[")))
             ):
-                prev_token = "member_start"
+                st.prev_token = "member_start"
                 top.in_class_field_init = False
                 top.method_async = False
                 top.method_gen = False
+                top.expect_method_paren = False
                 top.ternary_depth = 0
         cur_async, cur_gen = (
             (top.arrow_scopes[-1][0], top.arrow_scopes[-1][1])
             if top.arrow_scopes
             else (top.is_async, top.is_gen)
         )
-        if ch == "/" and can_start_regex:
+        if ch == "/" and st.can_start_regex:
             regex_end = _scan_js_regex_literal_end(source, i)
             if regex_end != -1:
                 out.append(" ")
                 i = regex_end
-                can_start_regex = False
-                stmt_start = False
-                after_dot = False
-                prev_token = "value_end"
-                seen_newline = False
-                pending_fn_role = None
-                next_brace = None
-                arrow_async = False
+                top.expect_method_paren = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.after_dot = False
+                st.prev_token = "value_end"
+                st.seen_newline = False
+                st.pending_fn_role = None
+                st.next_brace = None
+                st.arrow_async = False
                 continue
         if ch in ("'", '"'):
             quote = ch
@@ -446,266 +567,305 @@ def _strip_js_non_executable(source: str) -> str:
                 if cur in ("\n", "\r"):
                     break
                 i += 1
-            can_start_regex = False
-            stmt_start = False
-            after_dot = False
-            prev_token = "value_end"
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
-            continue
-        if ch == "`":
-            out.append(" ")
-            in_template = True
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
-            i += 1
-            continue
-        if ch == "#" and i + 1 < n and _is_js_ident_start(source[i + 1]):
-            start = i
-            i += 2
-            while i < n and _is_js_ident_part(source[i]):
-                i += 1
-            out.append(source[start:i])
-            same_line_async = prev_token == "async" and not seen_newline
-            seen_newline = False
+            same_line_async = st.prev_token == "async" and not st.seen_newline
             in_member_container = top.kind == "brace" and not top.is_stmt_scope
-            in_member_name = in_member_container and (
-                prev_token in ("member_start", "static", "gen_star", "accessor")
-                or (same_line_async and top.method_async)
-            )
+            in_member_name = _is_member_name_pos(top, st.prev_token, same_line_async)
             if in_member_container and not in_member_name:
                 top.method_async = False
                 top.method_gen = False
-            can_start_regex = False
-            stmt_start = False
-            after_dot = False
-            prev_token = "ident"
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = in_member_name
+            st.can_start_regex = False
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = "value_end"
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
-        if _is_js_ident_start(ch):
-            start = i
+        if ch == "`":
+            out.append(" ")
+            st.in_template = True
+            top.expect_method_paren = False
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             i += 1
-            while i < n and _is_js_ident_part(source[i]):
-                i += 1
+            continue
+        if ("0" <= ch <= "9") or (ch == "." and nxt != "" and "0" <= nxt <= "9"):
+            start = i
+            i = _scan_js_number_end(source, start)
+            out.append(source[start:i])
+            same_line_async = st.prev_token == "async" and not st.seen_newline
+            in_member_container = top.kind == "brace" and not top.is_stmt_scope
+            in_member_name = _is_member_name_pos(top, st.prev_token, same_line_async)
+            if in_member_container and not in_member_name:
+                top.method_async = False
+                top.method_gen = False
+            top.expect_method_paren = in_member_name
+            st.can_start_regex = False
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = "value_end"
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
+            continue
+        if ch == "#" and i + 1 < n:
+            priv_end = _scan_js_ident_end(source, i + 1)
+            if priv_end > i + 1:
+                start = i
+                i = priv_end
+                out.append(source[start:i])
+                same_line_async = st.prev_token == "async" and not st.seen_newline
+                st.seen_newline = False
+                in_member_container = top.kind == "brace" and not top.is_stmt_scope
+                in_member_name = _is_member_name_pos(top, st.prev_token, same_line_async)
+                if in_member_container and not in_member_name:
+                    top.method_async = False
+                    top.method_gen = False
+                top.expect_method_paren = in_member_name
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.after_dot = False
+                st.prev_token = "ident"
+                st.pending_fn_role = None
+                st.next_brace = None
+                st.arrow_async = False
+                continue
+        ident_end = _scan_js_ident_end(source, i)
+        if ident_end > i:
+            start = i
+            i = ident_end
             word = source[start:i]
             out.append(word)
-            same_line_async = prev_token == "async" and not seen_newline
-            seen_newline = False
-            if after_dot:
-                can_start_regex = False
-                stmt_start = False
-                after_dot = False
-                prev_token = "ident"
-                pending_fn_role = None
-                next_brace = None
-                arrow_async = False
+            same_line_async = st.prev_token == "async" and not st.seen_newline
+            st.seen_newline = False
+            if st.after_dot:
+                top.expect_method_paren = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.after_dot = False
+                st.prev_token = "ident"
+                st.pending_fn_role = None
+                st.next_brace = None
+                st.arrow_async = False
                 continue
-            if pending_fn_role is not None:
-                can_start_regex = False
-                stmt_start = False
-                prev_token = "ident"
-                next_brace = None
-                arrow_async = False
+            if st.pending_fn_role is not None:
+                top.expect_method_paren = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = "ident"
+                st.next_brace = None
+                st.arrow_async = False
                 continue
             in_member_container = top.kind == "brace" and not top.is_stmt_scope
-            in_member_name = in_member_container and (
-                prev_token in ("member_start", "static", "gen_star", "accessor")
-                or (same_line_async and top.method_async)
-            )
+            in_member_name = _is_member_name_pos(top, st.prev_token, same_line_async)
             if in_member_name:
-                if word == "async" and prev_token in ("member_start", "static"):
-                    async_stmt_start = stmt_start
+                if word == "async" and st.prev_token in ("member_start", "static"):
+                    st.async_stmt_start = st.stmt_start
                     top.method_async = True
-                    can_start_regex = False
-                    stmt_start = False
-                    prev_token = "async"
-                    next_brace = None
-                    arrow_async = False
+                    top.expect_method_paren = True
+                    st.can_start_regex = False
+                    st.stmt_start = False
+                    st.prev_token = "async"
+                    st.next_brace = None
+                    st.arrow_async = False
                     continue
-                if word == "static" and top.is_class_body and prev_token == "member_start":
-                    can_start_regex = False
-                    stmt_start = False
-                    prev_token = "static"
-                    next_brace = None
-                    arrow_async = False
+                if word == "static" and top.is_class_body and st.prev_token == "member_start":
+                    top.expect_method_paren = True
+                    st.can_start_regex = False
+                    st.stmt_start = False
+                    st.prev_token = "static"
+                    st.next_brace = None
+                    st.arrow_async = False
                     continue
-                if word in ("get", "set") and prev_token in ("member_start", "static"):
-                    can_start_regex = False
-                    stmt_start = False
-                    prev_token = "accessor"
-                    next_brace = None
-                    arrow_async = False
+                if word in ("get", "set") and st.prev_token in ("member_start", "static"):
+                    top.expect_method_paren = True
+                    st.can_start_regex = False
+                    st.stmt_start = False
+                    st.prev_token = "accessor"
+                    st.next_brace = None
+                    st.arrow_async = False
                     continue
                 # 对象/类成员名允许任意 IdentifierName（含 if/catch/switch/function 等保留字）。
-                can_start_regex = False
-                stmt_start = False
-                prev_token = "ident"
-                next_brace = None
-                arrow_async = False
+                top.expect_method_paren = True
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = "ident"
+                st.next_brace = None
+                st.arrow_async = False
                 continue
+            top.expect_method_paren = False
             if word == "async":
-                async_stmt_start = stmt_start
-                can_start_regex = False
-                stmt_start = False
-                prev_token = "async"
-                next_brace = None
-                arrow_async = False
+                st.async_stmt_start = st.stmt_start
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = "async"
+                st.next_brace = None
+                st.arrow_async = False
             elif word == "function":
                 is_async_fn = same_line_async
-                fn_is_stmt = async_stmt_start if is_async_fn else stmt_start
-                pending_fn_role = "fn_stmt" if fn_is_stmt else "fn_expr"
-                pending_fn_async = is_async_fn
-                pending_fn_gen = False
+                fn_is_stmt = st.async_stmt_start if is_async_fn else st.stmt_start
+                st.pending_fn_role = "fn_stmt" if fn_is_stmt else "fn_expr"
+                st.pending_fn_async = is_async_fn
+                st.pending_fn_gen = False
                 top.method_async = False
                 top.method_gen = False
-                can_start_regex = False
-                stmt_start = False
-                prev_token = ""
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = ""
+                st.next_brace = None
+                st.arrow_async = False
             elif word == "class":
-                top.pending_classes.append("stmt" if stmt_start else "expr")
+                top.pending_classes.append("stmt" if st.stmt_start else "expr")
                 top.method_async = False
                 top.method_gen = False
-                can_start_regex = False
-                stmt_start = False
-                prev_token = ""
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = ""
+                st.next_brace = None
+                st.arrow_async = False
             elif word == "extends":
-                can_start_regex = True
-                stmt_start = False
-                prev_token = "extends"
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = True
+                st.stmt_start = False
+                st.prev_token = "extends"
+                st.next_brace = None
+                st.arrow_async = False
             elif word in ("if", "while", "for", "with", "switch"):
-                can_start_regex = False
-                stmt_start = False
-                prev_token = word
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = word
+                st.next_brace = None
+                st.arrow_async = False
             elif word == "catch":
-                can_start_regex = False
-                stmt_start = True
-                prev_token = "catch"
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = False
+                st.stmt_start = True
+                st.prev_token = "catch"
+                st.next_brace = None
+                st.arrow_async = False
             elif word in ("try", "finally"):
-                can_start_regex = False
-                stmt_start = True
-                prev_token = ""
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = False
+                st.stmt_start = True
+                st.prev_token = ""
+                st.next_brace = None
+                st.arrow_async = False
             elif word in ("do", "else"):
-                can_start_regex = True
-                stmt_start = True
-                prev_token = ""
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = True
+                st.stmt_start = True
+                st.prev_token = ""
+                st.next_brace = None
+                st.arrow_async = False
+            elif word == "return":
+                st.can_start_regex = True
+                st.stmt_start = False
+                st.prev_token = "return"
+                st.next_brace = None
+                st.arrow_async = False
             elif word in _JS_REGEX_PREFIX_KEYWORDS:
-                can_start_regex = True
-                stmt_start = False
-                prev_token = ""
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = True
+                st.stmt_start = False
+                st.prev_token = ""
+                st.next_brace = None
+                st.arrow_async = False
             elif word in ("const", "let", "var"):
-                can_start_regex = False
-                stmt_start = False
-                prev_token = "decl"
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = "decl"
+                st.next_brace = None
+                st.arrow_async = False
             elif word == "of":
                 is_for_of = (
                     top.kind == "paren"
                     and top.paren_role == "for"
                     and top.for_of_ok
-                    and prev_token in ("ident", "value_end")
+                    and st.prev_token in ("ident", "value_end")
                 )
-                can_start_regex = is_for_of
-                stmt_start = False
-                prev_token = "" if is_for_of else "ident"
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = is_for_of
+                st.stmt_start = False
+                st.prev_token = "" if is_for_of else "ident"
+                st.next_brace = None
+                st.arrow_async = False
             elif word == "await":
-                if prev_token == "for":
-                    can_start_regex = False
-                    stmt_start = False
-                    prev_token = "for"
+                if st.prev_token == "for":
+                    st.can_start_regex = False
+                    st.stmt_start = False
+                    st.prev_token = "for"
                 else:
-                    can_start_regex = cur_async
-                    stmt_start = False
-                    prev_token = "" if cur_async else "ident"
-                next_brace = None
-                arrow_async = False
+                    st.can_start_regex = cur_async
+                    st.stmt_start = False
+                    st.prev_token = "" if cur_async else "ident"
+                st.next_brace = None
+                st.arrow_async = False
             elif word == "yield":
-                can_start_regex = cur_gen
-                stmt_start = False
-                prev_token = "" if cur_gen else "ident"
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = cur_gen
+                st.stmt_start = False
+                st.prev_token = "yield" if cur_gen else "ident"
+                st.next_brace = None
+                st.arrow_async = False
             else:
                 if in_member_container and not same_line_async and not top.method_gen:
                     top.method_async = False
-                can_start_regex = False
-                stmt_start = False
-                prev_token = "ident"
-                next_brace = None
-                arrow_async = same_line_async
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = "ident"
+                st.next_brace = None
+                st.arrow_async = same_line_async
             continue
         if ch == "=" and nxt == ">":
             out.append("=>")
             i += 2
-            can_start_regex = True
-            stmt_start = False
-            after_dot = False
-            prev_token = "arrow"
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = (False, True, arrow_async, False)
-            top.arrow_scopes.append((arrow_async, False, top.ternary_depth))
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = "arrow"
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = (False, True, st.arrow_async, False)
+            top.arrow_scopes.append((st.arrow_async, False, top.ternary_depth))
+            st.arrow_async = False
             continue
         if (ch == "+" and nxt == "+") or (ch == "-" and nxt == "-"):
             out.append(ch)
             out.append(nxt)
             i += 2
-            stmt_start = False
-            after_dot = False
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "?" and nxt == "?":
             out.append("??")
             i += 2
-            can_start_regex = True
-            stmt_start = False
-            after_dot = False
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "?" and nxt == "." and not (i + 2 < n and "0" <= source[i + 2] <= "9"):
             out.append("?.")
             i += 2
-            can_start_regex = False
-            stmt_start = False
-            after_dot = True
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = False
+            st.stmt_start = False
+            st.after_dot = True
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "(":
             out.append("(")
@@ -713,27 +873,41 @@ def _strip_js_non_executable(source: str) -> str:
             fn_async = False
             fn_gen = False
             maybe_async_arrow = False
-            if pending_fn_role is not None:
-                paren_role: Literal["expr", "stmt", "for", "block_stmt", "fn_stmt", "fn_expr"] = pending_fn_role
-                fn_async = pending_fn_async
-                fn_gen = pending_fn_gen
-            elif prev_token in ("if", "while", "with"):
-                paren_role = "stmt"
-            elif prev_token == "for":
-                paren_role = "for"
-            elif prev_token in ("switch", "catch"):
-                paren_role = "block_stmt"
-            else:
-                paren_role = "expr"
-                if prev_token == "async":
-                    # 名为 async() 的普通方法不是异步方法；仅允许作为 async () => 箭头参数。
-                    maybe_async_arrow = not seen_newline
-                    top.method_async = False
-                elif top.kind == "brace" and not top.is_stmt_scope:
+            param_async = cur_async
+            param_gen = cur_gen
+            if st.pending_fn_role is not None:
+                paren_role: Literal["expr", "stmt", "for", "block_stmt", "fn_stmt", "fn_expr"] = st.pending_fn_role
+                fn_async = st.pending_fn_async
+                fn_gen = st.pending_fn_gen
+                param_async = fn_async
+                param_gen = fn_gen
+                top.expect_method_paren = False
+            elif top.kind == "brace" and not top.is_stmt_scope and top.expect_method_paren:
+                paren_role = "fn_stmt"
+                if st.prev_token != "async":
                     fn_async = top.method_async
                     fn_gen = top.method_gen
+                param_async = fn_async
+                param_gen = fn_gen
                 top.method_async = False
                 top.method_gen = False
+                top.expect_method_paren = False
+            elif st.prev_token in ("if", "while", "with"):
+                paren_role = "stmt"
+                top.expect_method_paren = False
+            elif st.prev_token == "for":
+                paren_role = "for"
+                top.expect_method_paren = False
+            elif st.prev_token in ("switch", "catch"):
+                paren_role = "block_stmt"
+                top.expect_method_paren = False
+            else:
+                paren_role = "expr"
+                if st.prev_token == "async":
+                    maybe_async_arrow = not st.seen_newline
+                top.method_async = False
+                top.method_gen = False
+                top.expect_method_paren = False
             stack.append(_JsFrame(
                 kind="paren",
                 paren_role=paren_role,
@@ -741,17 +915,17 @@ def _strip_js_non_executable(source: str) -> str:
                 fn_async=fn_async,
                 fn_gen=fn_gen,
                 maybe_async_arrow=maybe_async_arrow,
-                is_async=cur_async,
-                is_gen=cur_gen,
+                is_async=param_async,
+                is_gen=param_gen,
             ))
-            can_start_regex = True
-            stmt_start = False
-            after_dot = False
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == ")":
             out.append(")")
@@ -765,102 +939,107 @@ def _strip_js_non_executable(source: str) -> str:
                     else (parent.is_async, parent.is_gen)
                 )
                 if closed.paren_role in ("stmt", "for"):
-                    can_start_regex = True
-                    stmt_start = True
-                    prev_token = ""
-                    next_brace = None
-                    arrow_async = False
+                    st.can_start_regex = True
+                    st.stmt_start = True
+                    st.prev_token = ""
+                    st.next_brace = None
+                    st.arrow_async = False
                 elif closed.paren_role == "block_stmt":
-                    can_start_regex = False
-                    stmt_start = False
-                    prev_token = ""
-                    next_brace = (False, True, parent_async, parent_gen)
-                    arrow_async = False
+                    st.can_start_regex = False
+                    st.stmt_start = False
+                    st.prev_token = ""
+                    st.next_brace = (False, True, parent_async, parent_gen)
+                    st.arrow_async = False
                 elif closed.paren_role == "fn_stmt":
-                    can_start_regex = False
-                    stmt_start = False
-                    prev_token = ""
-                    next_brace = (False, True, closed.fn_async, closed.fn_gen)
-                    arrow_async = False
+                    st.can_start_regex = False
+                    st.stmt_start = False
+                    st.prev_token = ""
+                    st.next_brace = (False, True, closed.fn_async, closed.fn_gen)
+                    st.arrow_async = False
                 elif closed.paren_role == "fn_expr":
-                    can_start_regex = False
-                    stmt_start = False
-                    prev_token = ""
-                    next_brace = (True, True, closed.fn_async, closed.fn_gen)
-                    arrow_async = False
+                    st.can_start_regex = False
+                    st.stmt_start = False
+                    st.prev_token = ""
+                    st.next_brace = (True, True, closed.fn_async, closed.fn_gen)
+                    st.arrow_async = False
                 else:
-                    can_start_regex = False
-                    stmt_start = False
-                    prev_token = "value_end"
-                    # 仅对象/类体成员方法 m() { ... } 生成独立方法体；避免抢占 class extends foo() {} 的类体。
-                    if parent.kind == "brace" and not parent.is_stmt_scope and not parent.pending_classes:
-                        next_brace = (False, True, closed.fn_async, closed.fn_gen)
-                    else:
-                        next_brace = None
-                    arrow_async = closed.maybe_async_arrow
+                    st.can_start_regex = False
+                    st.stmt_start = False
+                    st.prev_token = "value_end"
+                    st.next_brace = None
+                    st.arrow_async = closed.maybe_async_arrow
             else:
-                can_start_regex = False
-                stmt_start = False
-                prev_token = "value_end"
-                next_brace = None
-                arrow_async = False
-            after_dot = False
-            seen_newline = False
-            pending_fn_role = None
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = "value_end"
+                st.next_brace = None
+                st.arrow_async = False
+            st.after_dot = False
+            st.seen_newline = False
+            st.pending_fn_role = None
             continue
         if ch == "[":
             out.append("[")
             i += 1
-            if top.kind == "brace" and not top.is_stmt_scope and prev_token == "async" and seen_newline:
+            same_line_async = st.prev_token == "async" and not st.seen_newline
+            if top.kind == "brace" and not top.is_stmt_scope and st.prev_token == "async" and st.seen_newline:
                 top.method_async = False
+            is_computed_member_name = _is_member_name_pos(top, st.prev_token, same_line_async)
+            top.expect_method_paren = False
+            bracket_async = top.outer_async if (is_computed_member_name and top.is_class_body) else cur_async
+            bracket_gen = top.outer_gen if (is_computed_member_name and top.is_class_body) else cur_gen
             stack.append(_JsFrame(
                 kind="bracket",
-                is_async=cur_async,
-                is_gen=cur_gen,
+                is_computed_member_name=is_computed_member_name,
+                is_async=bracket_async,
+                is_gen=bracket_gen,
             ))
-            can_start_regex = True
-            stmt_start = False
-            after_dot = False
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "]":
             out.append("]")
             i += 1
             if len(stack) > 1 and stack[-1].kind == "bracket":
-                stack.pop()
-            can_start_regex = False
-            stmt_start = False
-            after_dot = False
-            prev_token = "value_end"
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+                closed = stack.pop()
+                if closed.is_computed_member_name:
+                    stack[-1].expect_method_paren = True
+            st.can_start_regex = False
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = "value_end"
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "{":
             out.append("{")
             i += 1
+            top.expect_method_paren = False
             is_class_body = False
-            if next_brace is not None:
-                close_as_expr, is_stmt_scope, fn_async, fn_gen = next_brace
-                if prev_token == "arrow" and top.arrow_scopes:
+            if st.next_brace is not None:
+                close_as_expr, is_stmt_scope, fn_async, fn_gen = st.next_brace
+                if st.prev_token == "arrow" and top.arrow_scopes:
                     top.arrow_scopes.pop()
-            elif top.pending_classes and not can_start_regex and prev_token != "extends":
+            elif top.pending_classes and not st.can_start_regex and st.prev_token != "extends":
                 close_as_expr = top.pending_classes.pop() == "expr"
                 is_stmt_scope = False
                 is_class_body = True
                 fn_async = False
                 fn_gen = False
-            elif prev_token == "decl":
+            elif st.prev_token == "decl":
                 close_as_expr = True
                 is_stmt_scope = False
                 fn_async = cur_async
                 fn_gen = cur_gen
-            elif stmt_start or not can_start_regex:
+            elif st.stmt_start or not st.can_start_regex:
                 close_as_expr = False
                 is_stmt_scope = True
                 fn_async = cur_async
@@ -877,24 +1056,26 @@ def _strip_js_non_executable(source: str) -> str:
                 is_class_body=is_class_body,
                 is_async=fn_async,
                 is_gen=fn_gen,
+                outer_async=cur_async if is_class_body else False,
+                outer_gen=cur_gen if is_class_body else False,
             ))
-            can_start_regex = True
-            stmt_start = is_stmt_scope
-            after_dot = False
-            prev_token = "" if is_stmt_scope else "member_start"
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            st.can_start_regex = True
+            st.stmt_start = is_stmt_scope
+            st.after_dot = False
+            st.prev_token = "" if is_stmt_scope else "member_start"
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "}":
             if len(stack) > 1 and stack[-1].kind == "template":
                 stack.pop()
-                in_template = True
-                seen_newline = False
-                pending_fn_role = None
-                next_brace = None
-                arrow_async = False
+                st.in_template = True
+                st.seen_newline = False
+                st.pending_fn_role = None
+                st.next_brace = None
+                st.arrow_async = False
                 out.append(" ")
                 i += 1
                 continue
@@ -903,64 +1084,80 @@ def _strip_js_non_executable(source: str) -> str:
             if len(stack) > 1 and stack[-1].kind == "brace":
                 closed = stack.pop()
                 parent = stack[-1]
-                can_start_regex = not closed.close_as_expr
-                stmt_start = not closed.close_as_expr
+                parent.expect_method_paren = False
+                st.can_start_regex = not closed.close_as_expr
+                st.stmt_start = not closed.close_as_expr
                 if parent.kind == "brace" and not parent.is_stmt_scope and not closed.close_as_expr:
-                    prev_token = "member_start"
+                    st.prev_token = "member_start"
                     parent.in_class_field_init = False
                     parent.method_async = False
                     parent.method_gen = False
                 else:
-                    prev_token = "value_end" if closed.close_as_expr else ""
+                    st.prev_token = "value_end" if closed.close_as_expr else ""
             else:
-                can_start_regex = False
-                stmt_start = False
-                prev_token = ""
-            after_dot = False
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.prev_token = ""
+            st.after_dot = False
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "*":
             out.append("*")
             i += 1
-            if pending_fn_role is not None:
-                pending_fn_gen = True
-                after_dot = False
-                seen_newline = False
+            top.expect_method_paren = False
+            if st.pending_fn_role is not None:
+                st.pending_fn_gen = True
+                st.after_dot = False
+                st.seen_newline = False
                 continue
             if top.kind == "brace" and not top.is_stmt_scope and (
-                prev_token in ("member_start", "static") or (prev_token == "async" and not seen_newline)
+                st.prev_token in ("member_start", "static") or (st.prev_token == "async" and not st.seen_newline)
             ):
                 top.method_gen = True
-                can_start_regex = False
-                stmt_start = False
-                after_dot = False
-                prev_token = "gen_star"
-                seen_newline = False
-                next_brace = None
-                arrow_async = False
+                st.can_start_regex = False
+                st.stmt_start = False
+                st.after_dot = False
+                st.prev_token = "gen_star"
+                st.seen_newline = False
+                st.next_brace = None
+                st.arrow_async = False
                 continue
-            can_start_regex = True
-            stmt_start = False
-            after_dot = False
-            prev_token = ""
-            seen_newline = False
-            next_brace = None
-            arrow_async = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.next_brace = None
+            st.arrow_async = False
+            continue
+        if ch == "." and nxt == "." and i + 2 < n and source[i + 2] == ".":
+            out.append("...")
+            i += 3
+            top.expect_method_paren = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == ".":
             out.append(".")
             i += 1
-            can_start_regex = False
-            stmt_start = False
-            after_dot = True
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = False
+            st.stmt_start = False
+            st.after_dot = True
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == ";":
             out.append(";")
@@ -973,14 +1170,15 @@ def _strip_js_non_executable(source: str) -> str:
             top.in_class_field_init = False
             top.method_async = False
             top.method_gen = False
-            can_start_regex = True
-            stmt_start = True
-            after_dot = False
-            prev_token = "member_start" if (top.kind == "brace" and not top.is_stmt_scope) else ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = True
+            st.stmt_start = True
+            st.after_dot = False
+            st.prev_token = "member_start" if (top.kind == "brace" and not top.is_stmt_scope) else ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == ",":
             out.append(",")
@@ -988,48 +1186,51 @@ def _strip_js_non_executable(source: str) -> str:
             top.arrow_scopes.clear()
             top.method_async = False
             top.method_gen = False
-            can_start_regex = True
-            stmt_start = False
-            after_dot = False
-            prev_token = "member_start" if (top.kind == "brace" and not top.is_stmt_scope) else ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = "member_start" if (top.kind == "brace" and not top.is_stmt_scope) else ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "?":
             out.append("?")
             i += 1
             top.ternary_depth += 1
-            can_start_regex = True
-            stmt_start = False
-            after_dot = False
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == ":":
             out.append(":")
             i += 1
             if top.ternary_depth > 0:
                 top.ternary_depth -= 1
-                stmt_start = False
+                st.stmt_start = False
                 while top.arrow_scopes and top.ternary_depth < top.arrow_scopes[-1][2]:
                     top.arrow_scopes.pop()
             else:
-                stmt_start = top.is_stmt_scope
+                st.stmt_start = top.is_stmt_scope
                 top.arrow_scopes.clear()
             top.method_async = False
             top.method_gen = False
-            can_start_regex = True
-            after_dot = False
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = True
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         if ch == "=":
             out.append("=")
@@ -1040,24 +1241,26 @@ def _strip_js_non_executable(source: str) -> str:
                 top.in_class_field_init = True
             top.method_async = False
             top.method_gen = False
-            can_start_regex = True
-            stmt_start = False
-            after_dot = False
-            prev_token = ""
-            seen_newline = False
-            pending_fn_role = None
-            next_brace = None
-            arrow_async = False
+            top.expect_method_paren = False
+            st.can_start_regex = True
+            st.stmt_start = False
+            st.after_dot = False
+            st.prev_token = ""
+            st.seen_newline = False
+            st.pending_fn_role = None
+            st.next_brace = None
+            st.arrow_async = False
             continue
         out.append(ch)
-        can_start_regex = ch == "/" or ch in _JS_REGEX_PREFIX_PUNCT
-        stmt_start = False
-        after_dot = False
-        prev_token = ""
-        seen_newline = False
-        pending_fn_role = None
-        next_brace = None
-        arrow_async = False
+        top.expect_method_paren = False
+        st.can_start_regex = ch == "/" or ch in _JS_REGEX_PREFIX_PUNCT
+        st.stmt_start = False
+        st.after_dot = False
+        st.prev_token = ""
+        st.seen_newline = False
+        st.pending_fn_role = None
+        st.next_brace = None
+        st.arrow_async = False
         i += 1
     return "".join(out)
 
@@ -1220,7 +1423,14 @@ def _scan_html_scripts(html: str) -> tuple[str, list[str], bool]:
                 parts.append("</script>")
                 i = close_end
                 continue
-            close_re = _RAW_OR_RCDATA_CLOSE_RE.get(tag)
+            if tag == "plaintext":
+                tag_end = _find_html_tag_end(html, open_match.end())
+                if tag_end == -1:
+                    parts.append(html[i:])
+                    break
+                parts.append(html[i : tag_end + 1])
+                break
+            close_re = _RAW_OR_RCDATA_CLOSE_OPEN_RE.get(tag)
             if close_re is not None:
                 is_critical = tag == "style"
                 tag_end = _find_html_tag_end(html, open_match.end())
@@ -1233,10 +1443,25 @@ def _scan_html_scripts(html: str) -> tuple[str, list[str], bool]:
                 if close_match is None:
                     if is_critical:
                         has_unclosed_critical = True
-                    parts.append(html[i:])
+                        parts.append(html[i:])
+                    else:
+                        parts.append(html[i : tag_end + 1])
                     break
-                parts.append(html[i : close_match.end()])
-                i = close_match.end()
+                close_tag_end = _find_html_tag_end(html, close_match.end())
+                if close_tag_end == -1:
+                    if is_critical:
+                        has_unclosed_critical = True
+                        parts.append(html[i:])
+                    else:
+                        parts.append(html[i : tag_end + 1])
+                    break
+                if is_critical:
+                    parts.append(html[i : close_match.start()])
+                    parts.append("</style>")
+                else:
+                    parts.append(html[i : tag_end + 1])
+                    parts.append(f"</{tag}>")
+                i = close_tag_end + 1
                 continue
         close_open = _CRITICAL_CLOSE_OPEN_RE.match(html, i)
         if close_open:

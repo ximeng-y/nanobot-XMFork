@@ -346,9 +346,19 @@ export function buildInteractiveHtmlDocument(params: {
     if (el.tagName === "TEXTAREA") return el.value !== el.defaultValue;
     if (el.tagName === "SELECT") {
       const opts = Array.from(el.options);
-      if (el.multiple) return opts.some(o => o.selected !== o.defaultSelected);
-      const def = opts.find(o => o.defaultSelected) || opts[0];
-      return def ? el.value !== def.value : false;
+      const isDefaultSelected = o => typeof o.defaultSelected === "boolean" ? o.defaultSelected : o.hasAttribute("selected");
+      if (el.multiple) return opts.some(o => o.selected !== isDefaultSelected(o));
+      const isOptDisabled = o => o.disabled || (o.parentElement && o.parentElement.tagName === "OPTGROUP" && o.parentElement.disabled);
+      let defIdx = -1;
+      for (let i = opts.length - 1; i >= 0; i--) {
+        if (isDefaultSelected(opts[i])) { defIdx = i; break; }
+      }
+      const rawSize = typeof el.size === "number" ? el.size : Number.parseInt(el.getAttribute("size") || "", 10);
+      const displaySize = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0;
+      if (defIdx === -1 && displaySize <= 1) {
+        defIdx = opts.findIndex(o => !isOptDisabled(o));
+      }
+      return el.selectedIndex !== defIdx;
     }
     return false;
   };

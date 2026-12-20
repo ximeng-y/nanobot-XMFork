@@ -631,4 +631,56 @@ describe("host-template micro-framework enhancements", () => {
       },
     });
   });
+
+  it("restores single select with disabled leading option or optgroup when user state is present", () => {
+    const markup = `
+      <select id="disabled-first">
+        <option disabled value="none">请选择</option>
+        <option value="a">A</option>
+        <option value="b">B</option>
+      </select>
+      <select id="disabled-group">
+        <optgroup disabled label="Locked">
+          <option value="locked">Locked</option>
+        </optgroup>
+        <option value="x">X</option>
+        <option value="y">Y</option>
+      </select>
+      <select id="script-owned">
+        <option disabled value="none">请选择</option>
+        <option value="p">P</option>
+        <option value="q">Q</option>
+      </select>
+      <select id="listbox" size="3">
+        <option value="m">M</option>
+        <option value="n">N</option>
+      </select>
+    `;
+
+    // 模拟用户交互并保存非空 user 状态
+    const first = mountCardBridge(markup);
+    const sel1 = first.doc.getElementById("disabled-first") as HTMLSelectElement;
+    const sel2 = first.doc.getElementById("disabled-group") as HTMLSelectElement;
+    const sel3 = first.doc.getElementById("script-owned") as HTMLSelectElement;
+    const sel4 = first.doc.getElementById("listbox") as HTMLSelectElement;
+    sel1.value = "b";
+    first.change(sel1, true);
+    sel2.value = "y";
+    first.change(sel2, true);
+    sel3.value = "p";
+    first.change(sel3, true);
+    sel4.value = "n";
+    first.change(sel4, true);
+    first.api.saveState({ keep: 1 });
+    const saved = first.lastSavedState();
+
+    // 重建：仅 script-owned 被卡片脚本显式修改为 q，其余未被脚本改动的 select 均应按保存值恢复
+    const second = mountCardBridge(markup, saved, (doc) => {
+      (doc.getElementById("script-owned") as HTMLSelectElement).value = "q";
+    });
+    expect((second.doc.getElementById("disabled-first") as HTMLSelectElement).value).toBe("b");
+    expect((second.doc.getElementById("disabled-group") as HTMLSelectElement).value).toBe("y");
+    expect((second.doc.getElementById("script-owned") as HTMLSelectElement).value).toBe("q");
+    expect((second.doc.getElementById("listbox") as HTMLSelectElement).value).toBe("n");
+  });
 });

@@ -290,3 +290,345 @@ describe("interactive HTML cards", () => {
     stream.client.close();
   });
 });
+
+interface BridgeHostMessage {
+  channel: string;
+  instanceId: string;
+  type: string;
+  [key: string]: unknown;
+}
+
+function mountCardBridge(cardHtml: string, initialState: unknown = null, beforeDomReady?: (doc: Document, win: Record<string, unknown>) => void) {
+  const wrapper = buildInteractiveHtmlDocument({
+    html: cardHtml, instanceId: "card-1", submitProof: "proof-1", palette: {}, dark: false, initialState, imageLoadFailed: "Image failed",
+  });
+  const cardDocument = JSON.parse(/const cardDocument = (.*);/.exec(wrapper)![1]) as string;
+  const doc = new DOMParser().parseFromString(cardDocument, "text/html");
+  const bridgeScript = doc.head.querySelector("script")!;
+  vi.spyOn(doc, "currentScript", "get").mockReturnValue(bridgeScript);
+
+  const docListeners = new Map<string, Array<(event: unknown) => void>>();
+  const winListeners = new Map<string, Array<(event: unknown) => void>>();
+  const addListener = (map: Map<string, Array<(event: unknown) => void>>) => (type: string, fn: (event: unknown) => void) => {
+    const list = map.get(type) ?? [];
+    list.push(fn);
+    map.set(type, list);
+  };
+  const docProxy = new Proxy(doc, {
+    get(target, prop, receiver) {
+      if (prop === "addEventListener") return addListener(docListeners);
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const win: Record<string, unknown> = {
+    addEventListener: addListener(winListeners),
+  };
+  const posted: BridgeHostMessage[] = [];
+  const parent = { postMessage: (msg: BridgeHostMessage) => posted.push(msg) };
+  class FakeResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+
+  new Function("document", "window", "parent", "ResizeObserver", "requestAnimationFrame", bridgeScript.textContent!)(
+    docProxy, win, parent, FakeResizeObserver, (cb: () => void) => cb(),
+  );
+
+  // 模拟卡片体内的同步脚本（位于 DOMContentLoaded 之前执行）
+  beforeDomReady?.(doc, win);
+  const fireDoc = (type: string, event: Record<string, unknown> = {}) => {
+    for (const fn of docListeners.get(type) ?? []) fn({ type, eventPhase: 2, preventDefault: vi.fn(), ...event });
+  };
+  const fireWin = (type: string, event: Record<string, unknown> = {}) => {
+    for (const fn of winListeners.get(type) ?? []) fn({ type, ...event });
+  };
+  fireDoc("DOMContentLoaded");
+
+  return {
+    cardDocument, doc, win, posted,
+    api: win.nanobot as { fill: (t: string) => void; submit: (t: string) => boolean; copy: (t: string) => void; saveState: (s: unknown) => void; loadState: () => unknown },
+    click: (target: Element, isTrusted = true) => fireDoc("click", { target, isTrusted, button: 0 }),
+    input: (target: Element, isTrusted = true) => fireDoc("input", { target, isTrusted }),
+    change: (target: Element, isTrusted = true) => fireDoc("change", { target, isTrusted }),
+    toggle: (target: Element, isTrusted = true) => fireDoc("toggle", { target, isTrusted }),
+    pagehide: () => fireWin("pagehide"),
+    lastSavedState: () => [...posted].reverse().find((m) => m.type === "ui:saveState")?.state,
+  };
+}
+
+describe("host-template micro-framework enhancements", () => {
+  it("provides low-specificity container last-child margin resets, figure defaults and pure CSS primitives", () => {
+    const { cardDocument } = mountCardBridge("<p>demo</p>");
+    expect(cardDocument).toContain(":where(#nb-root,.nb-card,.nb-callout,.nb-panel,.nb-stack,.nb-split > *,figure,details,.nb-step,.nb-diff) > :is(p,ul,ol,h1,h2,h3,h4,table):last-child { margin-bottom: 0; }");
+    expect(cardDocument).toMatch(/(^|\n)figure \{ margin: 0; display: grid;/);
+    expect(cardDocument).toMatch(/(^|\n)figcaption \{ color: var\(--nb-muted\);/);
+    for (const pattern of [
+      /(^|\n)\.nb-split \{/,
+      /(^|\n)\.nb-kv \{/,
+      /(^|\n)\.nb-kv-row \{/,
+      /(^|\n)\.nb-kv-key \{/,
+      /(^|\n)\.nb-kv-val \{/,
+      /(^|\n)\.nb-diff \{/,
+      /(^|\n)\.nb-diff-add \{/,
+      /(^|\n)\.nb-diff-del \{/,
+      /(^|\n)\.nb-steps \{/,
+      /(^|\n)\.nb-step \{/,
+      /(^|\n)\.nb-chip \{/,
+      /(^|\n)\.nb-chip\[aria-pressed=true\][^{]*\{/,
+    ]) {
+      expect(cardDocument).toMatch(pattern);
+    }
+  });
+
+  it("unwraps legacy and v1 envelope states without exposing internal envelope fields and protects user budget", () => {
+    const legacy = mountCardBridge("<p>legacy</p>", { hours: "5" });
+    expect(legacy.api.loadState()).toEqual({ hours: "5" });
+    expect(legacy.win.__NANOBOT_INITIAL_STATE__).toEqual({ hours: "5" });
+
+    const envInput = { __nb_v: 1, user: { plan: "pro" }, controls: { details: { "idx:0": true } } };
+    const env = mountCardBridge("<details><summary>More</summary><p>Body</p></details>", envInput);
+    expect(env.api.loadState()).toEqual({ plan: "pro" });
+    expect(env.win.__NANOBOT_INITIAL_STATE__).toEqual({ plan: "pro" });
+    expect(env.doc.querySelector("details")!.open).toBe(true);
+
+    // 卡片保存 user 时保留既有 controls
+    env.api.saveState({ plan: "max" });
+    expect(env.lastSavedState()).toEqual({ __nb_v: 1, user: { plan: "max" }, controls: { details: { "idx:0": true } } });
+
+    // user + controls 超 32768 字节时先丢弃 controls 保住 user；此时控件更新不得挤掉 user
+    const nearLimit = "a".repeat(32720);
+    env.api.saveState(nearLimit);
+    expect(env.lastSavedState()).toEqual({ __nb_v: 1, user: nearLimit, controls: null });
+
+    const beforeToggleCount = env.posted.filter((m) => m.type === "ui:saveState").length;
+    const detailsEl = env.doc.querySelector("details")!;
+    detailsEl.open = false;
+    env.toggle(detailsEl, true);
+    expect(env.posted.filter((m) => m.type === "ui:saveState")).toHaveLength(beforeToggleCount);
+
+    // 预算释放后应采集最新 DOM 控件态，而非复活降级前的旧快照
+    env.api.saveState({ plan: "small" });
+    expect(env.lastSavedState()).toEqual({ __nb_v: 1, user: { plan: "small" }, controls: { details: { "idx:0": false } } });
+
+    // user 自身超 32768 字节时放弃发送
+    const afterRecoverCount = env.posted.filter((m) => m.type === "ui:saveState").length;
+    env.api.saveState("b".repeat(32800));
+    expect(env.posted.filter((m) => m.type === "ui:saveState")).toHaveLength(afterRecoverCount);
+  });
+
+  it("supports scoped and root-fallback declarative filtering with comma/space tags and all/* wildcards", () => {
+    const { doc, click } = mountCardBridge(`
+      <button id="root-all" class="nb-chip" data-nb-filter="all" aria-pressed="true">Root All</button>
+      <button id="root-tech" class="nb-chip" data-nb-filter="tech">Root Tech</button>
+      <div id="r1" data-nb-filter-item="tech, ai">Root 1</div>
+      <div id="r2" data-nb-filter-item="design">Root 2</div>
+      <div data-nb-filter-group="g1">
+        <button class="nb-chip" data-nb-filter="ALL" aria-pressed="true">All</button>
+        <button class="nb-chip" data-nb-filter="food">Food</button>
+        <button class="nb-chip" data-nb-filter="*">Star</button>
+        <div id="i1" data-nb-filter-item="food, nature">Item 1</div>
+        <div id="i2" data-nb-filter-item="museum  history">Item 2</div>
+      </div>
+      <div data-nb-filter-group="g2">
+        <button class="nb-chip" data-nb-filter="fast">Fast</button>
+        <div id="i3" data-nb-filter-item="slow">Item 3</div>
+      </div>
+    `);
+    const rootTech = doc.getElementById("root-tech")!;
+    const rootAll = doc.getElementById("root-all")!;
+    const r1 = doc.getElementById("r1") as HTMLElement;
+    const r2 = doc.getElementById("r2") as HTMLElement;
+    const g1Food = doc.querySelector('[data-nb-filter="food"]')!;
+    const g1All = doc.querySelector('[data-nb-filter="ALL"]')!;
+    const g1Star = doc.querySelector('[data-nb-filter="*"]')!;
+    const i1 = doc.getElementById("i1") as HTMLElement;
+    const i2 = doc.getElementById("i2") as HTMLElement;
+    const i3 = doc.getElementById("i3") as HTMLElement;
+
+    // 根作用域筛选仅作用于未包裹在 data-nb-filter-group 内的按钮与条目
+    click(rootTech);
+    expect(rootTech.getAttribute("aria-pressed")).toBe("true");
+    expect(rootAll.getAttribute("aria-pressed")).toBe("false");
+    expect(r1.hidden).toBe(false);
+    expect(r2.hidden).toBe(true);
+    expect(i1.hidden).toBe(false);
+    expect(i2.hidden).toBe(false);
+    expect(i3.hidden).toBe(false);
+
+    click(g1Food);
+    expect(g1Food.getAttribute("aria-pressed")).toBe("true");
+    expect(g1All.getAttribute("aria-pressed")).toBe("false");
+    expect(i1.hidden).toBe(false);
+    expect(i2.hidden).toBe(true);
+    expect(i3.hidden).toBe(false);
+    expect(r2.hidden).toBe(true);
+
+    click(g1Star);
+    expect(i1.hidden).toBe(false);
+    expect(i2.hidden).toBe(false);
+  });
+
+  it("syncs declarative bindings via textContent only and enforces data-nb-submit trusted click gate", () => {
+    const { doc, posted, input, change, click } = mountCardBridge(`
+      <input id="hrs" type="range" min="1" max="10" value="3" data-nb-bind="hours">
+      <input id="opt" type="checkbox" data-nb-bind="vip" data-nb-on="VIP" data-nb-off="Standard" checked>
+      <input id="r1" type="radio" name="tier" value="lite" data-nb-bind="tier">
+      <input id="r2" type="radio" name="tier" value="pro" data-nb-bind="tier" checked>
+      <input id="note" type="text" value="<b>safe</b>" data-nb-bind="note">
+      <output id="out-plain" data-nb-out="hours"></output>
+      <output id="out-tpl" data-nb-out="hours" data-nb-template="{v}h / {vip} / {tier} / {note}"></output>
+      <button id="fill-btn" data-nb-fill-template="Draft {hours}h {vip} {tier}">Fill</button>
+      <button id="submit-no-gate" data-nb-submit-template="Blocked {hours}">No Gate</button>
+      <button id="submit-ok" data-nb-submit="" data-nb-submit-template="Send {hours}h {vip} {tier}">Send</button>
+    `);
+    const outPlain = doc.getElementById("out-plain")!;
+    const outTpl = doc.getElementById("out-tpl")!;
+    expect(outPlain.textContent).toBe("3");
+    expect(outTpl.textContent).toBe("3h / VIP / pro / <b>safe</b>");
+    expect(outTpl.querySelector("b")).toBeNull();
+
+    const hrs = doc.getElementById("hrs") as HTMLInputElement;
+    hrs.value = "7";
+    input(hrs);
+    const opt = doc.getElementById("opt") as HTMLInputElement;
+    opt.checked = false;
+    change(opt);
+    const r1 = doc.getElementById("r1") as HTMLInputElement;
+    const r2 = doc.getElementById("r2") as HTMLInputElement;
+    r1.checked = true;
+    r2.checked = false;
+    change(r1);
+    expect(outPlain.textContent).toBe("7");
+    expect(outTpl.textContent).toBe("7h / Standard / lite / <b>safe</b>");
+
+    click(doc.getElementById("fill-btn")!, true);
+    expect(posted.find((m) => m.type === "ui:fill")).toMatchObject({ text: "Draft 7h Standard lite" });
+
+    // 未带 data-nb-submit 绝不可触发提交
+    click(doc.getElementById("submit-no-gate")!, true);
+    // 带 data-nb-submit 但非真实点击（isTrusted=false）绝不可触发提交
+    click(doc.getElementById("submit-ok")!, false);
+    expect(posted.filter((m) => m.type === "ui:submit")).toHaveLength(0);
+
+    // 带 data-nb-submit 且真实点击放行提交
+    click(doc.getElementById("submit-ok")!, true);
+    expect(posted.filter((m) => m.type === "ui:submit")).toEqual([
+      expect.objectContaining({ type: "ui:submit", text: "Send 7h Standard lite", proof: "proof-1" }),
+    ]);
+  });
+
+  it("auto-persists and restores tabs, filters, details and form controls without triggering actions", () => {
+    vi.useFakeTimers();
+    try {
+      const cardMarkup = `
+        <div class="nb-tabs" id="t1">
+          <button class="nb-tab" data-nb-tab="a" aria-selected="true">A</button>
+          <button class="nb-tab" data-nb-tab="b">B</button>
+          <section data-nb-panel="a">Panel A</section>
+          <section data-nb-panel="b" hidden>Panel B</section>
+        </div>
+        <div data-nb-filter-group="cat">
+          <button class="nb-chip" data-nb-filter="all" aria-pressed="true">All</button>
+          <button class="nb-chip" data-nb-filter="dev">Dev</button>
+          <div id="fi1" data-nb-filter-item="dev">Dev item</div>
+          <div id="fi2" data-nb-filter-item="ops">Ops item</div>
+        </div>
+        <details id="d1"><summary>Details</summary><p>More</p></details>
+        <input id="rng" type="range" min="1" max="10" value="2" data-nb-bind="rng">
+        <output id="rng-out" data-nb-out="rng" data-nb-template="val={v}"></output>
+        <input id="chk" type="checkbox">
+        <select id="sel"><option value="x" selected>X</option><option value="y">Y</option></select>
+        <textarea id="txt">init</textarea>
+        <input id="pwd" type="password" value="secret">
+        <input id="hid" type="hidden" value="token">
+      `;
+      const first = mountCardBridge(cardMarkup);
+
+      first.click(first.doc.querySelector('[data-nb-tab="b"]')!, true);
+      first.click(first.doc.querySelector('[data-nb-filter="dev"]')!, true);
+      const det = first.doc.getElementById("d1") as HTMLDetailsElement;
+      det.open = true;
+      first.toggle(det, true);
+
+      // 高频 input 走防抖
+      const rng = first.doc.getElementById("rng") as HTMLInputElement;
+      const beforeInputSaves = first.posted.filter((m) => m.type === "ui:saveState").length;
+      rng.value = "5";
+      first.input(rng, true);
+      rng.value = "8";
+      first.input(rng, true);
+      expect(first.posted.filter((m) => m.type === "ui:saveState")).toHaveLength(beforeInputSaves);
+      vi.advanceTimersByTime(150);
+      expect(first.posted.filter((m) => m.type === "ui:saveState")).toHaveLength(beforeInputSaves + 1);
+
+      const chk = first.doc.getElementById("chk") as HTMLInputElement;
+      chk.checked = true;
+      first.change(chk, true);
+      const sel = first.doc.getElementById("sel") as HTMLSelectElement;
+      sel.value = "y";
+      first.change(sel, true);
+      const txt = first.doc.getElementById("txt") as HTMLTextAreaElement;
+      txt.value = "updated";
+      first.change(txt, true);
+
+      const saved = first.lastSavedState() as { __nb_v: number; user: unknown; controls: { inputs: Record<string, unknown> } };
+      expect(saved.__nb_v).toBe(1);
+      expect(saved.user).toBeNull();
+      expect(saved.controls.inputs["id:pwd"]).toBeUndefined();
+      expect(saved.controls.inputs["id:hid"]).toBeUndefined();
+
+      // 重建文档并传入上次保存的信封，验证无感恢复与绑定刷新
+      const second = mountCardBridge(cardMarkup, saved);
+      expect(second.doc.querySelector('[data-nb-tab="b"]')!.getAttribute("aria-selected")).toBe("true");
+      expect((second.doc.querySelector('[data-nb-panel="b"]') as HTMLElement).hidden).toBe(false);
+      expect((second.doc.querySelector('[data-nb-panel="a"]') as HTMLElement).hidden).toBe(true);
+      expect(second.doc.querySelector('[data-nb-filter="dev"]')!.getAttribute("aria-pressed")).toBe("true");
+      expect((second.doc.getElementById("fi1") as HTMLElement).hidden).toBe(false);
+      expect((second.doc.getElementById("fi2") as HTMLElement).hidden).toBe(true);
+      expect((second.doc.getElementById("d1") as HTMLDetailsElement).open).toBe(true);
+      expect((second.doc.getElementById("rng") as HTMLInputElement).value).toBe("8");
+      expect(second.doc.getElementById("rng-out")!.textContent).toBe("val=8");
+      expect((second.doc.getElementById("chk") as HTMLInputElement).checked).toBe(true);
+      expect((second.doc.getElementById("sel") as HTMLSelectElement).value).toBe("y");
+      expect((second.doc.getElementById("txt") as HTMLTextAreaElement).value).toBe("updated");
+      expect(second.posted.filter((m) => m.type === "ui:fill" || m.type === "ui:submit")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not overwrite controls already modified by card script when user state is present", () => {
+    const markup = `
+      <input id="hours" type="range" min="1" max="8" value="2">
+      <input id="extra" type="text" value="default">
+      <details id="det"><summary>Info</summary><p>Detail</p></details>
+    `;
+    const envelope = {
+      __nb_v: 1,
+      user: { hours: "7" },
+      controls: {
+        details: { "id:det": true },
+        inputs: { "id:hours": "4", "id:extra": "restored" },
+      },
+    };
+    const mounted = mountCardBridge(markup, envelope, (doc, win) => {
+      const saved = (win.nanobot as { loadState: () => { hours: string } | null }).loadState();
+      if (saved) (doc.getElementById("hours") as HTMLInputElement).value = saved.hours;
+    });
+    expect((mounted.doc.getElementById("hours") as HTMLInputElement).value).toBe("7");
+    expect((mounted.doc.getElementById("extra") as HTMLInputElement).value).toBe("restored");
+    expect((mounted.doc.getElementById("det") as HTMLDetailsElement).open).toBe(true);
+
+    // 后续脚本 saveState 时，信封内的 controls 应反映当前 DOM 值（7），不得写回过期快照（4）
+    mounted.api.saveState({ other: true });
+    expect(mounted.lastSavedState()).toEqual({
+      __nb_v: 1,
+      user: { other: true },
+      controls: {
+        details: { "id:det": true },
+        inputs: { "id:hours": "7", "id:extra": "restored" },
+      },
+    });
+  });
+});

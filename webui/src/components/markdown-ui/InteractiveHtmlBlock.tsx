@@ -4,6 +4,7 @@ import { CodeBlock } from "@/components/CodeBlock";
 import { parseWebLink } from "@/components/WebLink";
 import { useToast } from "@/components/ui/toast";
 import { MarkdownCodeContext, useDiagramScope } from "@/components/markdown-diagrams/context";
+import { DiffViewportContext } from "@/components/thread/activity/DiffViewportContext";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { InteractiveUiActionsContext, InteractiveUiMessageContext } from "./context";
 import { buildInteractiveHtmlDocument, readInteractiveUiPalette } from "./host-template";
@@ -19,6 +20,18 @@ const HEIGHT_CACHE_MAX = 200;
 const MOUNT_ROOT_MARGIN = "200px";
 const KEEP_ALIVE_ROOT_MARGIN = "1600px 0px";
 const HEIGHT_PERSIST_DELAY_MS = 200;
+const HIBERNATE_FLUSH_TIMEOUT_MS = 500;
+
+function findScrollRoot(element: HTMLElement, viewportScroller?: HTMLElement | null): Element | null {
+  if (viewportScroller && viewportScroller.contains(element)) return viewportScroller;
+  const known = element.closest(".thread-message-viewport, [data-file-preview-scroll]");
+  if (known) return known;
+  for (let node = element.parentElement; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+    const overflowY = getComputedStyle(node).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") return node;
+  }
+  return null;
+}
 
 const heightCache = new Map<string, number>();
 
@@ -79,9 +92,11 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
   const actions = useContext(InteractiveUiActionsContext);
   const meta = useContext(InteractiveUiMessageContext);
   const codeContext = useContext(MarkdownCodeContext);
+  const viewport = useContext(DiffViewportContext);
   const scope = useDiagramScope();
   const container = useRef<HTMLDivElement>(null);
   const iframe = useRef<HTMLIFrameElement>(null);
+  const hibernateControllerRef = useRef<{ request: () => void; cancel: () => void } | null>(null);
   const attempts = useRef(0);
   const previous = useRef<Array<{ error: string }>>([]);
   const busy = useRef(false);
@@ -168,6 +183,7 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
   }, [blockIndex, exhaustedKey, t]);
 
   const fail = useCallback((reason: string) => {
+    hibernateControllerRef.current?.cancel();
     setHibernated(false);
     setDocumentInput(null);
     setHeight(DEFAULT_HEIGHT);
@@ -197,28 +213,32 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
       setState("idle");
     }
     inKeepAliveZone.current = true;
+    const scrollRoot = findScrollRoot(element, viewport?.scroller.current);
     const mountObserver = new IntersectionObserver((entries) => {
       const entry = entries[entries.length - 1];
       if (!entry?.isIntersecting) return;
       inKeepAliveZone.current = true;
+      hibernateControllerRef.current?.cancel();
       setVisible(true);
       setHibernated(false);
-    }, { rootMargin: MOUNT_ROOT_MARGIN });
+    }, { root: scrollRoot, rootMargin: MOUNT_ROOT_MARGIN });
     const keepAliveObserver = new IntersectionObserver((entries) => {
       const entry = entries[entries.length - 1];
       if (!entry) return;
       inKeepAliveZone.current = entry.isIntersecting;
-      if (!entry.isIntersecting && stateRef.current === "ready") {
-        setHibernated(true);
+      if (entry.isIntersecting) {
+        hibernateControllerRef.current?.cancel();
+      } else if (stateRef.current === "ready") {
+        hibernateControllerRef.current?.request();
       }
-    }, { rootMargin: KEEP_ALIVE_ROOT_MARGIN });
+    }, { root: scrollRoot, rootMargin: KEEP_ALIVE_ROOT_MARGIN });
     mountObserver.observe(element);
     keepAliveObserver.observe(element);
     return () => {
       mountObserver.disconnect();
       keepAliveObserver.disconnect();
     };
-  }, [source, sourceKey, scope]);
+  }, [source, sourceKey, scope, viewport]);
 
   useEffect(() => {
     if (hibernated) {
@@ -266,7 +286,47 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
     let lastMeasuredHeight = 0;
     let stableTimer: ReturnType<typeof setTimeout> | undefined;
     let persistHeightTimer: ReturnType<typeof setTimeout> | undefined;
+    let pendingFlushId: string | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
     const activeHeightKey = documentInput.heightKey;
+    const cancelPendingHibernate = () => {
+      pendingFlushId = null;
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    };
+    const finishHibernate = () => {
+      cancelPendingHibernate();
+      if (!failed && ready && !inKeepAliveZone.current && stateRef.current === "ready") {
+        setHibernated(true);
+      }
+    };
+    const requestHibernate = () => {
+      if (failed || !ready || inKeepAliveZone.current || stateRef.current !== "ready" || hibernatedRef.current) return;
+      if (pendingFlushId !== null) return;
+      const targetWindow = iframe.current?.contentWindow;
+      if (!targetWindow) {
+        setHibernated(true);
+        return;
+      }
+      const flushId = crypto.randomUUID();
+      pendingFlushId = flushId;
+      try {
+        targetWindow.postMessage({
+          channel: "nanobot-ui-html",
+          instanceId: documentInput.id,
+          type: "host:flushState",
+          flushId,
+        }, "*");
+      } catch {
+        finishHibernate();
+        return;
+      }
+      flushTimer = setTimeout(finishHibernate, HIBERNATE_FLUSH_TIMEOUT_MS);
+    };
+    hibernateControllerRef.current = {
+      request: requestHibernate,
+      cancel: cancelPendingHibernate,
+    };
     const persistHeight = (value: number) => {
       clearTimeout(persistHeightTimer);
       persistHeightTimer = undefined;
@@ -280,6 +340,7 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
       if (data.type === "ui:error") {
         failed = true;
         settled = true;
+        cancelPendingHibernate();
         clearTimeout(stableTimer);
         clearTimeout(persistHeightTimer);
         persistHeightTimer = undefined;
@@ -311,17 +372,20 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
           clearTimeout(stableTimer);
           stableTimer = setTimeout(() => {
             ready = true;
+            stateRef.current = "ready";
             setState("ready");
             setError("");
             if (lastMeasuredHeight > 0) persistHeight(lastMeasuredHeight);
             try { localStorage.removeItem(exhaustedKey(current.current.source)); } catch { /* 可选缓存。 */ }
-            if (!inKeepAliveZone.current) setHibernated(true);
+            if (!inKeepAliveZone.current) requestHibernate();
           }, 250);
         }
       } else if (data.type === "ui:saveState") {
         try {
           if (new TextEncoder().encode(JSON.stringify(data.state)).length <= 32768) writeStorage(stateKey, data.state, STATE_PREFIX);
         } catch { /* 非 JSON 状态不保存。 */ }
+      } else if (data.type === "ui:stateFlushed") {
+        if (pendingFlushId !== null && data.flushId === pendingFlushId) finishHibernate();
       } else if (data.type === "ui:copy") {
         if (typeof data.text === "string" && data.text.length <= 32000) void copyTextToClipboard(data.text).then((ok) =>
           toast?.({ message: t(ok ? "message.copiedReply" : "fileActions.failed"), tone: ok ? "success" : "error" }));
@@ -350,6 +414,10 @@ export default function InteractiveHtmlBlock({ source, blockIndex }: { source: s
     appearance.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
     window.addEventListener("message", onMessage);
     return () => {
+      cancelPendingHibernate();
+      if (hibernateControllerRef.current?.cancel === cancelPendingHibernate) {
+        hibernateControllerRef.current = null;
+      }
       clearTimeout(timeout); clearTimeout(stableTimer);
       if (persistHeightTimer !== undefined) {
         clearTimeout(persistHeightTimer);

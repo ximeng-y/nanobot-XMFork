@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import InteractiveHtmlBlock, { clearInteractiveHtmlHeightCache } from "@/components/markdown-ui/InteractiveHtmlBlock";
@@ -8,6 +8,7 @@ import { MarkdownCodeContext } from "@/components/markdown-diagrams/context";
 import { MarkdownCodeBlock } from "@/components/markdown-diagrams/MarkdownCodeBlock";
 import MarkdownTextRenderer from "@/components/MarkdownTextRenderer";
 import { MessageCopyButton } from "@/components/MessageBubble";
+import { DiffViewportContext } from "@/components/thread/activity/DiffViewportContext";
 import { findUiHtmlBlocks, hashUiHtmlBlock, replaceUiHtmlBlock, stripInteractiveUiForCopy, validateUiHtmlClient } from "@/components/markdown-ui/static-check";
 import type { InteractiveUiActions, InteractiveUiRepairResponse } from "@/components/markdown-ui/types";
 import * as clipboard from "@/lib/clipboard";
@@ -614,8 +615,9 @@ describe("interactive HTML cards", () => {
     }
   });
 
-  it("recycles offscreen ready iframes with hysteresis, preserves state/height on wake, and never hibernates non-ready cards", async () => {
+  it("recycles offscreen ready iframes with hysteresis against the scroll root, flushes unsaved state before hibernate, and never hibernates non-ready cards", async () => {
     type ObserverRecord = {
+      root: Element | Document | null;
       rootMargin: string;
       callback: IntersectionObserverCallback;
       target: Element | null;
@@ -625,7 +627,7 @@ describe("interactive HTML cards", () => {
     vi.stubGlobal("IntersectionObserver", class {
       private record: ObserverRecord;
       constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
-        this.record = { rootMargin: options?.rootMargin ?? "", callback, target: null, disconnected: false };
+        this.record = { root: options?.root ?? null, rootMargin: options?.rootMargin ?? "", callback, target: null, disconnected: false };
         observers.push(this.record);
       }
       observe(element: Element) {
@@ -648,10 +650,26 @@ describe("interactive HTML cards", () => {
       };
     };
 
-    const view = render(<Card />);
+    const scrollerRef = { current: null as HTMLDivElement | null };
+    const contentRef = { current: null as HTMLDivElement | null };
+    const ThreadCard = ({ source = html }: { source?: string }) => (
+      <div ref={(el) => { scrollerRef.current = el; }} className="thread-message-viewport overflow-hidden" data-testid="thread-message-region">
+        <div ref={(el) => { contentRef.current = el; }}>
+          <DiffViewportContext.Provider value={{ scroller: scrollerRef as RefObject<HTMLElement>, content: contentRef as RefObject<HTMLElement> }}>
+            <Card source={source} />
+          </DiffViewportContext.Provider>
+        </div>
+      </div>
+    );
+
+    const view = render(<ThreadCard />);
+    const scrollContainer = screen.getByTestId("thread-message-region");
     const { mount, keepAlive } = latestObservers();
     expect(mount).toBeDefined();
     expect(keepAlive).toBeDefined();
+    // 两个观察器共享实际会话滚动容器作为 root（即便当前处于 overflow-hidden 初始态）
+    expect(mount.root).toBe(scrollContainer);
+    expect(keepAlive.root).toBe(scrollContainer);
 
     // 初始 idle 态离开远视口不会触发异常
     notify(keepAlive, false);
@@ -665,18 +683,40 @@ describe("interactive HTML cards", () => {
     expect(view.container.querySelector("iframe")).toBe(firstFrame);
     expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "mounting");
 
-    // 回到视口内并就绪，保存本地状态
+    // 回到视口内并就绪
     notify(keepAlive, true);
     emit(firstFrame, { type: "ui:ready", height: 260 });
     await waitFor(() => expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready"));
-    emit(firstFrame, { type: "ui:saveState", state: { __nb_v: 1, user: null, controls: { tabs: { "idx:0": "b" } } } });
 
     // 仅离开近视口（仍在远视口保活区内）不卸载 iframe（滞回防抖）
     notify(mount, false);
     expect(view.container.querySelector("iframe")).toBe(firstFrame);
 
-    // 离开远视口保活区 -> 卸载 iframe 并保留等高静默占位，不展示状态文案
+    // 离开远视口保活区 -> 先发送 host:flushState 刷盘，尚未收到回执前不得销毁 iframe
+    const postSpy = vi.spyOn(firstFrame.contentWindow!, "postMessage");
     notify(keepAlive, false);
+    expect(view.container.querySelector("iframe")).toBe(firstFrame);
+    const firstFlushCall = postSpy.mock.calls.find(([msg]) => (msg as { type?: string } | null)?.type === "host:flushState");
+    expect(firstFlushCall).toBeDefined();
+    const firstFlushId = (firstFlushCall![0] as { flushId: string }).flushId;
+
+    // 刷盘途中用户滚回保活区 -> 取消休眠，迟到的旧 ui:stateFlushed 不得误卸载
+    notify(keepAlive, true);
+    emit(firstFrame, { type: "ui:stateFlushed", flushId: firstFlushId });
+    expect(view.container.querySelector("iframe")).toBe(firstFrame);
+
+    // 再次离开远视口 -> 收到未落盘输入状态的 ui:saveState 与 ui:stateFlushed 后再卸载并保留等高静默占位
+    postSpy.mockClear();
+    notify(keepAlive, false);
+    const secondFlushCall = postSpy.mock.calls.find(([msg]) => (msg as { type?: string } | null)?.type === "host:flushState");
+    expect(secondFlushCall).toBeDefined();
+    const secondFlushId = (secondFlushCall![0] as { flushId: string }).flushId;
+    // 不匹配的 flushId 回执不得提前卸载 iframe
+    emit(firstFrame, { type: "ui:stateFlushed", flushId: "wrong-flush-id" });
+    expect(view.container.querySelector("iframe")).toBe(firstFrame);
+    emit(firstFrame, { type: "ui:saveState", state: { __nb_v: 1, user: null, controls: { tabs: { "idx:0": "b" }, inputs: { "id:note": "edited" } } } });
+    emit(firstFrame, { type: "ui:stateFlushed", flushId: secondFlushId });
+
     expect(view.container.querySelector("iframe")).toBeNull();
     expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready");
     expect(screen.queryByRole("status")).toBeNull();
@@ -688,12 +728,13 @@ describe("interactive HTML cards", () => {
     notify(keepAlive, true);
     expect(view.container.querySelector("iframe")).toBeNull();
 
-    // 重新进入近视口 -> 以记忆高度与最新保存状态无缝重建
+    // 重新进入近视口 -> 以记忆高度与休眠前刷盘的最新状态无缝重建
     notify(mount, true);
     const wokenFrame = await frameIn(view.container);
     expect(wokenFrame).not.toBe(firstFrame);
     expect(wokenFrame).toHaveStyle({ height: "260px" });
     expect(wokenFrame.srcdoc).toContain("idx:0");
+    expect(wokenFrame.srcdoc).toContain("edited");
 
     // 新 iframe 尚未 ui:ready 之前收到偏小的 ui:resize 不得塌陷当前高度
     emit(wokenFrame, { type: "ui:resize", height: 30 });
@@ -704,18 +745,38 @@ describe("interactive HTML cards", () => {
     await waitFor(() => expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready"));
     expect(wokenFrame).toHaveStyle({ height: "270px" });
 
+    // 若 iframe 未响应 host:flushState，超时兜底仍会完成休眠卸载
+    notify(keepAlive, false);
+    expect(view.container.querySelector("iframe")).toBe(wokenFrame);
+    await waitFor(() => expect(view.container.querySelector("iframe")).toBeNull(), { timeout: 1500 });
+
     // 源码变化时断开旧观察器并重建新观察器
-    view.rerender(<Card source="<!-- title: Demo --><p>Updated</p>" />);
+    view.rerender(<ThreadCard source="<!-- title: Demo --><p>Updated</p>" />);
     expect(mount.disconnected).toBe(true);
     expect(keepAlive.disconnected).toBe(true);
     const nextObs = latestObservers();
     expect(nextObs.mount).toBeDefined();
     expect(nextObs.keepAlive).toBeDefined();
+    expect(nextObs.mount.root).toBe(scrollContainer);
+    expect(nextObs.keepAlive.root).toBe(scrollContainer);
 
     // 卸载时清理当前观察器
     view.unmount();
     expect(nextObs.mount.disconnected).toBe(true);
     expect(nextObs.keepAlive.disconnected).toBe(true);
+
+    // 文件预览滚动容器与通用 overflow-y: auto 祖先同样作为两个观察器的共享 root
+    const previewView = render(<div data-file-preview-scroll><Card /></div>);
+    const previewObs = latestObservers();
+    expect(previewObs.mount.root).toBe(previewView.container.firstElementChild);
+    expect(previewObs.keepAlive.root).toBe(previewView.container.firstElementChild);
+    previewView.unmount();
+
+    const customScrollView = render(<div style={{ overflowY: "auto" }}><Card /></div>);
+    const customObs = latestObservers();
+    expect(customObs.mount.root).toBe(customScrollView.container.firstElementChild);
+    expect(customObs.keepAlive.root).toBe(customScrollView.container.firstElementChild);
+    customScrollView.unmount();
 
     // failed 态不会被远视口离开误休眠
     const failedView = render(<Card source="" readonly />);
@@ -791,6 +852,8 @@ function mountCardBridge(cardHtml: string, initialState: unknown = null, beforeD
     change: (target: Element, isTrusted = true) => fireDoc("change", { target, isTrusted }),
     toggle: (target: Element, isTrusted = true) => fireDoc("toggle", { target, isTrusted }),
     pagehide: () => fireWin("pagehide"),
+    hostMessage: (data: Record<string, unknown>, source: unknown = parent) =>
+      fireWin("message", { source, data: { channel: "nanobot-ui-html", instanceId: "card-1", ...data } }),
     lastSavedState: () => [...posted].reverse().find((m) => m.type === "ui:saveState")?.state,
   };
 }
@@ -1120,5 +1183,48 @@ describe("host-template micro-framework enhancements", () => {
     expect((second.doc.getElementById("disabled-group") as HTMLSelectElement).value).toBe("y");
     expect((second.doc.getElementById("script-owned") as HTMLSelectElement).value).toBe("q");
     expect((second.doc.getElementById("listbox") as HTMLSelectElement).value).toBe("n");
+  });
+
+  it("flushes debounced control edits immediately before acknowledging host:flushState", () => {
+    vi.useFakeTimers();
+    try {
+      const markup = '<input id="draft" type="text" value="original">';
+      const first = mountCardBridge(markup);
+      const inputEl = first.doc.getElementById("draft") as HTMLInputElement;
+
+      // 无未落盘编辑时，host:flushState 仅回复 ui:stateFlushed，不发出多余 ui:saveState
+      first.hostMessage({ type: "host:flushState", flushId: "idle-flush" });
+      expect(first.posted.filter((m) => m.type === "ui:saveState")).toHaveLength(0);
+      expect(first.posted.at(-1)).toMatchObject({ type: "ui:stateFlushed", flushId: "idle-flush" });
+
+      // 模拟用户输入 original -> edited 但尚未触发 change，150ms 防抖仍未触发
+      inputEl.value = "edited";
+      first.input(inputEl, true);
+      expect(first.posted.filter((m) => m.type === "ui:saveState")).toHaveLength(0);
+
+      // 非 parent 来源或错误 instanceId 的 host:flushState 必须被忽略
+      const countBeforeInvalid = first.posted.length;
+      first.hostMessage({ type: "host:flushState", flushId: "bad-source" }, {});
+      first.hostMessage({ type: "host:flushState", flushId: "bad-instance", instanceId: "other-card" });
+      expect(first.posted).toHaveLength(countBeforeInvalid);
+
+      // 收到宿主刷盘请求时先发出包含 edited 的 ui:saveState，再发 ui:stateFlushed
+      const countBefore = first.posted.length;
+      first.hostMessage({ type: "host:flushState", flushId: "edit-flush" });
+      const emitted = first.posted.slice(countBefore);
+      expect(emitted.map((m) => m.type)).toEqual(["ui:saveState", "ui:stateFlushed"]);
+      expect(emitted[1]).toMatchObject({ type: "ui:stateFlushed", flushId: "edit-flush" });
+
+      // 已取消原防抖定时器，150ms 后不重复保存
+      const saveCountAfterFlush = first.posted.filter((m) => m.type === "ui:saveState").length;
+      vi.advanceTimersByTime(200);
+      expect(first.posted.filter((m) => m.type === "ui:saveState")).toHaveLength(saveCountAfterFlush);
+
+      // 用刷盘后的信封重建卡片，验证恢复为 edited
+      const second = mountCardBridge(markup, first.lastSavedState());
+      expect((second.doc.getElementById("draft") as HTMLInputElement).value).toBe("edited");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

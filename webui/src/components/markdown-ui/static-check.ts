@@ -1435,6 +1435,7 @@ class HtmlContextTracker {
     const top = this.stack[this.stack.length - 1];
     if (top.namespace === "html") return true;
     if (top.mathTextIntegration && tag !== "mglyph" && tag !== "malignmark") return true;
+    if (top.namespace === "math" && top.tag === "annotation-xml" && tag === "svg") return true;
     if (top.htmlIntegration) return true;
     if (FOREIGN_BREAKOUT_TAGS.has(tag)
       || (tag === "font" && (attrs.has("color") || attrs.has("face") || attrs.has("size")))) {
@@ -1486,6 +1487,9 @@ class HtmlContextTracker {
   }
 
   endElement(tag: string): void {
+    if (this.isForeignNamespaceCurrent() && (tag === "p" || tag === "br")) {
+      this.popForeignToHtmlContext();
+    }
     if (this.stack.length > 0 && this.stack[this.stack.length - 1].namespace !== "html") {
       for (let index = this.stack.length - 1; index >= 0; index--) {
         const element = this.stack[index];

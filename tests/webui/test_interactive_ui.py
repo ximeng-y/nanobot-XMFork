@@ -305,6 +305,22 @@ def test_static_valid_exact_utf8_limit_and_all_diagnostics():
         assert validate_interactive_html_fragment(html) == ()
 
 
+@pytest.mark.parametrize(("prefix", "suffix"), [
+    ("<math><annotation-xml><svg><foreignObject>", "</foreignObject></svg></annotation-xml></math>"),
+    ("<svg></p>", "</svg>"),
+    ("<svg></br>", "</svg>"),
+    ("<svg><foreignObject><svg><g></p>", "</g></svg></foreignObject></svg>"),
+])
+def test_static_foreign_html_raw_text_boundaries(prefix, suffix):
+    for example in [
+        "<xmp><script>fetch('/example')</script></xmp>",
+        "<textarea><img src='/example.png'></textarea>",
+    ]:
+        assert validate_interactive_html_fragment(prefix + example + suffix) == ()
+    executable = prefix + "<xmp><script>fetch('/example')</script></xmp><script>fetch('/live')</script>" + suffix
+    assert "external_resource" in {issue.code for issue in validate_interactive_html_fragment(executable)}
+
+
 def test_edits_are_ordered_exact_and_atomic():
     assert parse_repair_response('{"edits":[{"old":"one","new":"two"},{"old":"two","new":"three"}]}', "one") == ("three", None)
     with pytest.raises(ValueError, match="uniquely"):

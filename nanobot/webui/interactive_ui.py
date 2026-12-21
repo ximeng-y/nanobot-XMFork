@@ -212,6 +212,8 @@ class _HtmlContextTracker:
             return True
         if top.math_text_integration and tag not in {"mglyph", "malignmark"}:
             return True
+        if top.namespace == "math" and top.tag == "annotation-xml" and tag == "svg":
+            return True
         if top.html_integration:
             return True
         if tag in _FOREIGN_BREAKOUT_TAGS or (
@@ -251,6 +253,8 @@ class _HtmlContextTracker:
         ))
 
     def end_element(self, tag: str) -> None:
+        if self.is_foreign_namespace_current() and tag in {"p", "br"}:
+            self._pop_foreign_to_html_context()
         if self._stack and self._stack[-1].namespace != "html":
             for index in range(len(self._stack) - 1, -1, -1):
                 elem = self._stack[index]

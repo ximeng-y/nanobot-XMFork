@@ -155,6 +155,23 @@ describe("interactive HTML cards", () => {
     ]) {
       expect(validateUiHtmlClient(valid)).toEqual([]);
     }
+    for (const [prefix, suffix] of [
+      ["<math><annotation-xml><svg><foreignObject>", "</foreignObject></svg></annotation-xml></math>"],
+      ["<svg></p>", "</svg>"],
+      ["<svg></br>", "</svg>"],
+      ["<svg><foreignObject><svg><g></p>", "</g></svg></foreignObject></svg>"],
+    ]) {
+      for (const example of [
+        "<xmp><script>fetch('/example')</script></xmp>",
+        "<textarea><img src='/example.png'></textarea>",
+      ]) {
+        expect(validateUiHtmlClient(prefix + example + suffix)).toEqual([]);
+      }
+      const executable = prefix + "<xmp><script>fetch('/example')</script></xmp><script>fetch('/live')</script>" + suffix;
+      expect(validateUiHtmlClient(executable)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "external_resource" }),
+      ]));
+    }
     for (const blocked of [
       "<script>window.fetch('/x')</script>",
       "<script>new XMLHttpRequest()</script>",

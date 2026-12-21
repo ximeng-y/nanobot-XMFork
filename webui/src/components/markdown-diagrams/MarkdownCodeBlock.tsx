@@ -22,11 +22,12 @@ export function MarkdownCodeBlock({ code, language, blockIndex = -1 }: { code: s
   const source = <CodeBlock language={language || "text"} code={code} className="my-3" highlight={highlight} showLineNumbers={code.includes("\n")} />;
   if (language?.toLowerCase() === "ui-html") {
     const globalIndex = blockIndex < 0 ? -1 : blockIndex + (message?.blockOffset ?? 0);
-    const html = message ? findUiHtmlBlocks(message.rawContent)[globalIndex]?.html ?? code : code;
+    const block = message ? findUiHtmlBlocks(message.rawContent)[globalIndex] : undefined;
+    const html = block?.html ?? code;
     const preparing = <div className="my-3 rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground" role="status" aria-busy="true">
       {streaming ? t("interactiveUi.generatingLines", { lines: html ? html.split("\n").length : 0 }) : t("interactiveUi.generating")}
     </div>;
-    if (streaming) return preparing;
+    if (streaming && !block?.closed) return preparing;
     return <DiagramBoundary fallback={<details className="my-3 text-xs text-muted-foreground"><summary>{t("interactiveUi.errors.render")}</summary>{source}</details>}>
       <Suspense fallback={preparing}><InteractiveHtmlBlock source={html} blockIndex={globalIndex} /></Suspense>
     </DiagramBoundary>;

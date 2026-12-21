@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import InteractiveHtmlBlock from "@/components/markdown-ui/InteractiveHtmlBlock";
+import InteractiveHtmlBlock, { clearInteractiveHtmlHeightCache } from "@/components/markdown-ui/InteractiveHtmlBlock";
 import { buildInteractiveHtmlDocument } from "@/components/markdown-ui/host-template";
 import { InteractiveUiActionsContext, InteractiveUiMessageContext } from "@/components/markdown-ui/context";
 import { MarkdownCodeContext } from "@/components/markdown-diagrams/context";
@@ -26,6 +26,7 @@ let actions: InteractiveUiActions;
 
 beforeEach(() => {
   localStorage.clear();
+  clearInteractiveHtmlHeightCache();
   vi.stubGlobal("IntersectionObserver", class {
     constructor(private callback: IntersectionObserverCallback) {}
     observe(element: Element) { queueMicrotask(() => this.callback([{ isIntersecting: true, target: element } as IntersectionObserverEntry], this as unknown as IntersectionObserver)); }
@@ -38,10 +39,10 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-function Card({ source = html, readonly = false, completed = true }: { source?: string; readonly?: boolean; completed?: boolean }) {
+function Card({ source = html, readonly = false, completed = true, streaming = false }: { source?: string; readonly?: boolean; completed?: boolean; streaming?: boolean }) {
   return <InteractiveUiActionsContext.Provider value={actions}>
     <InteractiveUiMessageContext.Provider value={{ messageId: "message", nodeId: completed ? "node" : undefined, turnId: "turn", rawContent: markdown(source), readonly, completed }}>
-      <MarkdownCodeContext.Provider value={{ streaming: false, highlight: false, documentReadOnly: false }}>
+      <MarkdownCodeContext.Provider value={{ streaming, highlight: false, documentReadOnly: false }}>
         <InteractiveHtmlBlock source={source} blockIndex={0} />
       </MarkdownCodeContext.Provider>
     </InteractiveUiMessageContext.Provider>
@@ -504,6 +505,227 @@ describe("interactive HTML cards", () => {
     expect(result.current.messages[2]).toBe(rows[2]);
     unmount();
     stream.client.close();
+  });
+
+  it("mounts closed ui-html blocks immediately during streaming, keeps trailing unclosed blocks pending, and preserves local-only permissions", async () => {
+    const copy = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(true);
+    const closedBlock = "<!-- title: Live Card --><p>Ready</p>";
+    const initialStream = `**Ready**<!--nb-badge:success--> Intro\n\`\`\`ui-html\n${closedBlock}\n\`\`\`\nMore text\n\`\`\`ui-html\n<p>Line 1\n<p>Line 2`;
+    const renderStream = (rawContent: string, streaming = true) => (
+      <InteractiveUiActionsContext.Provider value={actions}>
+        <InteractiveUiMessageContext.Provider value={{ messageId: "stream-msg", turnId: "turn-1", rawContent, readonly: false, completed: !streaming }}>
+          <MarkdownTextRenderer highlightCode={false} streaming={streaming} answerBadges>{rawContent}</MarkdownTextRenderer>
+        </InteractiveUiMessageContext.Provider>
+      </InteractiveUiActionsContext.Provider>
+    );
+
+    const view = render(renderStream(initialStream, true));
+    const frame = await frameIn(view.container);
+    expect(view.container.querySelectorAll("iframe")).toHaveLength(1);
+    expect(frame).toHaveAccessibleName("Live Card");
+    expect(screen.getByRole("status")).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("status").textContent).toContain("2");
+
+    // 已闭合块在流式期间支持本地交互（ready/resize/saveState/copy），并阻止 fill/submit
+    const initialInstance = details(frame).instanceId;
+    emit(frame, { type: "ui:ready", height: 180 });
+    await waitFor(() => expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready"));
+    expect(frame).toHaveStyle({ height: "180px" });
+    emit(frame, { type: "ui:saveState", state: { tab: "details" } });
+    expect(localStorage.getItem("nanobot:ui-html:state:host-a:chat:stream-msg:0")).toContain("details");
+    emit(frame, { type: "ui:copy", text: "copied during stream" });
+    await waitFor(() => expect(copy).toHaveBeenCalledWith("copied during stream"));
+    emit(frame, { type: "ui:fill", text: "blocked fill" });
+    emit(frame, { type: "ui:submit", text: "blocked submit" });
+    expect(actions.fillComposer).not.toHaveBeenCalled();
+    expect(actions.submitFromCard).not.toHaveBeenCalled();
+
+    // 后续追加流式正文与未闭合块内容时，已挂载卡片不重建 iframe
+    const extendedStream = `${initialStream}\n<p>Line 3`;
+    view.rerender(renderStream(extendedStream, true));
+    expect(view.container.querySelector("iframe")).toBe(frame);
+    expect(details(view.container.querySelector("iframe")!).instanceId).toBe(initialInstance);
+    expect(screen.getByRole("status").textContent).toContain("3");
+  });
+
+  it("defers auto-repair without exhausting budget when a closed block fails during streaming", async () => {
+    const view = render(<Card source={html} completed={false} streaming />);
+    const frame = await frameIn(view.container);
+    emit(frame, { type: "ui:error", kind: "error", message: "stream runtime failure" });
+    await waitFor(() => expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "failed"));
+    expect(actions.repairCard).not.toHaveBeenCalled();
+    // 流式尚未结束时隐藏重型失败终态与源码折叠，且不提前写入重试耗尽标记
+    expect(screen.getByRole("status")).toHaveAttribute("aria-busy", "true");
+    expect(view.container.querySelector("details")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry fix" })).toBeNull();
+    expect(Object.keys(localStorage).some((key) => key.startsWith("nanobot:ui-html:repair-exhausted:"))).toBe(false);
+
+    // 流式结束且消息完成后自动衔接修复，不闪现重试终态按钮
+    view.rerender(<Card source={html} completed streaming={false} />);
+    await waitFor(() => expect(actions.repairCard).toHaveBeenCalledTimes(1));
+    expect(actions.repairCard).toHaveBeenLastCalledWith(expect.objectContaining({
+      mode: "auto", attempt: 1, error_summary: expect.stringContaining("stream runtime failure"),
+    }));
+  });
+
+  it("remembers stable card heights across remounts and reloads and isolates by content hash and scope", async () => {
+    const first = render(<Card />);
+    const frame = await frameIn(first.container);
+    expect(frame).toHaveStyle({ height: "80px" });
+    emit(frame, { type: "ui:ready", height: 240 });
+    await waitFor(() => expect(first.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready"));
+    emit(frame, { type: "ui:resize", height: 315.4 });
+    expect(frame).toHaveStyle({ height: "315.4px" });
+    // 卸载时立即落盘节流中的最新高度
+    first.unmount();
+
+    // 同会话二次挂载直接命中内存高度缓存，不回落 80px
+    const second = render(<Card />);
+    expect(await frameIn(second.container)).toHaveStyle({ height: "316px" });
+    second.unmount();
+
+    // 清空内存缓存模拟刷新页面，直接从 localStorage 恢复记忆高度
+    clearInteractiveHtmlHeightCache();
+    const reloaded = render(<Card />);
+    expect(await frameIn(reloaded.container)).toHaveStyle({ height: "316px" });
+    reloaded.unmount();
+
+    // 内容变化后哈希不同，不复用旧高度
+    const changed = render(<Card source="<!-- title: Demo --><p>Changed</p>" />);
+    expect(await frameIn(changed.container)).toHaveStyle({ height: "80px" });
+    changed.unmount();
+
+    // 不同网关作用域隔离高度缓存
+    actions = { ...actions, storageScope: "host-b" };
+    const otherScope = render(<Card />);
+    expect(await frameIn(otherScope.container)).toHaveStyle({ height: "80px" });
+    otherScope.unmount();
+
+    // localStorage 中的非法高度值（含超大整数）安全回退默认 80px
+    clearInteractiveHtmlHeightCache();
+    actions = { ...actions, storageScope: "host-a" };
+    const key = `nanobot:ui-html:height:host-a:chat:message:0:${hashUiHtmlBlock(html)}`;
+    for (const invalid of [0, -20, 12.5, 1e308, 200_000, "300", null]) {
+      localStorage.setItem(key, JSON.stringify({ time: Date.now(), value: invalid }));
+      clearInteractiveHtmlHeightCache();
+      const invalidView = render(<Card />);
+      expect(await frameIn(invalidView.container)).toHaveStyle({ height: "80px" });
+      invalidView.unmount();
+    }
+  });
+
+  it("recycles offscreen ready iframes with hysteresis, preserves state/height on wake, and never hibernates non-ready cards", async () => {
+    type ObserverRecord = {
+      rootMargin: string;
+      callback: IntersectionObserverCallback;
+      target: Element | null;
+      disconnected: boolean;
+    };
+    const observers: ObserverRecord[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      private record: ObserverRecord;
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.record = { rootMargin: options?.rootMargin ?? "", callback, target: null, disconnected: false };
+        observers.push(this.record);
+      }
+      observe(element: Element) {
+        this.record.target = element;
+      }
+      disconnect() {
+        this.record.disconnected = true;
+      }
+    });
+    const notify = (record: ObserverRecord, isIntersecting: boolean) => {
+      act(() => {
+        record.callback([{ isIntersecting, target: record.target! } as IntersectionObserverEntry], {} as IntersectionObserver);
+      });
+    };
+    const latestObservers = () => {
+      const active = observers.filter((item) => !item.disconnected);
+      return {
+        mount: active.find((item) => item.rootMargin === "200px")!,
+        keepAlive: active.find((item) => item.rootMargin.includes("1600px"))!,
+      };
+    };
+
+    const view = render(<Card />);
+    const { mount, keepAlive } = latestObservers();
+    expect(mount).toBeDefined();
+    expect(keepAlive).toBeDefined();
+
+    // 初始 idle 态离开远视口不会触发异常
+    notify(keepAlive, false);
+    expect(view.container.querySelector("iframe")).toBeNull();
+    expect(screen.getByRole("status")).toBeInTheDocument();
+
+    // 进入近视口开始挂载；mounting 态下离开远视口绝不休眠卸载
+    notify(mount, true);
+    const firstFrame = await frameIn(view.container);
+    notify(keepAlive, false);
+    expect(view.container.querySelector("iframe")).toBe(firstFrame);
+    expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "mounting");
+
+    // 回到视口内并就绪，保存本地状态
+    notify(keepAlive, true);
+    emit(firstFrame, { type: "ui:ready", height: 260 });
+    await waitFor(() => expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready"));
+    emit(firstFrame, { type: "ui:saveState", state: { __nb_v: 1, user: null, controls: { tabs: { "idx:0": "b" } } } });
+
+    // 仅离开近视口（仍在远视口保活区内）不卸载 iframe（滞回防抖）
+    notify(mount, false);
+    expect(view.container.querySelector("iframe")).toBe(firstFrame);
+
+    // 离开远视口保活区 -> 卸载 iframe 并保留等高静默占位，不展示状态文案
+    notify(keepAlive, false);
+    expect(view.container.querySelector("iframe")).toBeNull();
+    expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(view.container.textContent).toBe("");
+    const placeholder = view.container.querySelector<HTMLElement>('[aria-hidden="true"]:not([data-nb-mono-font])');
+    expect(placeholder).toHaveStyle({ height: "260px" });
+
+    // 仅回到远视口但不进入近视口时不提前重建
+    notify(keepAlive, true);
+    expect(view.container.querySelector("iframe")).toBeNull();
+
+    // 重新进入近视口 -> 以记忆高度与最新保存状态无缝重建
+    notify(mount, true);
+    const wokenFrame = await frameIn(view.container);
+    expect(wokenFrame).not.toBe(firstFrame);
+    expect(wokenFrame).toHaveStyle({ height: "260px" });
+    expect(wokenFrame.srcdoc).toContain("idx:0");
+
+    // 新 iframe 尚未 ui:ready 之前收到偏小的 ui:resize 不得塌陷当前高度
+    emit(wokenFrame, { type: "ui:resize", height: 30 });
+    expect(wokenFrame).toHaveStyle({ height: "260px" });
+
+    // ui:ready 到达后平滑接管并回到 ready
+    emit(wokenFrame, { type: "ui:ready", height: 270 });
+    await waitFor(() => expect(view.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "ready"));
+    expect(wokenFrame).toHaveStyle({ height: "270px" });
+
+    // 源码变化时断开旧观察器并重建新观察器
+    view.rerender(<Card source="<!-- title: Demo --><p>Updated</p>" />);
+    expect(mount.disconnected).toBe(true);
+    expect(keepAlive.disconnected).toBe(true);
+    const nextObs = latestObservers();
+    expect(nextObs.mount).toBeDefined();
+    expect(nextObs.keepAlive).toBeDefined();
+
+    // 卸载时清理当前观察器
+    view.unmount();
+    expect(nextObs.mount.disconnected).toBe(true);
+    expect(nextObs.keepAlive.disconnected).toBe(true);
+
+    // failed 态不会被远视口离开误休眠
+    const failedView = render(<Card source="" readonly />);
+    const failedObs = latestObservers();
+    notify(failedObs.mount, true);
+    await waitFor(() => expect(failedView.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "failed"));
+    notify(failedObs.keepAlive, false);
+    expect(failedView.container.querySelector("[data-interactive-ui-state]")).toHaveAttribute("data-interactive-ui-state", "failed");
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    failedView.unmount();
   });
 });
 

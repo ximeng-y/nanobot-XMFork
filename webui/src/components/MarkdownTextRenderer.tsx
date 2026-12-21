@@ -261,6 +261,23 @@ function remarkSafeHtmlSubset() {
   };
 }
 
+// Streamdown 按插件函数名全局缓存 unified processor，不能在闭包中捕获单次渲染的 children。
+function remarkAnnotateUiHtmlCards() {
+  return (tree: Root, file: { value: unknown }) => {
+    const source = String(file.value ?? "");
+    if (!/ui-html/i.test(source)) return;
+    const blocks = findUiHtmlBlocks(source);
+    const walk = (node: Nodes) => {
+      if (node.type === "code" && node.lang?.toLowerCase() === "ui-html") {
+        const block = blocks.find((item) => item.start === node.position?.start.offset);
+        node.data = { ...node.data, hProperties: { ...node.data?.hProperties, "data-nb-block-index": block?.index ?? -1 } };
+      }
+      if ("children" in node) node.children.forEach(walk);
+    };
+    walk(tree);
+  };
+}
+
 const remarkPlugins: NonNullable<StreamdownProps["remarkPlugins"]> = [
   remarkCjkFriendly,
   remarkBreaks,
@@ -270,6 +287,7 @@ const remarkPlugins: NonNullable<StreamdownProps["remarkPlugins"]> = [
   remarkTexMath,
   remarkSafeHtmlSubset,
   remarkInlineLinkPreviews,
+  remarkAnnotateUiHtmlCards,
 ];
 type MathPlugin = typeof import("@/lib/markdown-math").default;
 let loadedMathPlugin: MathPlugin | undefined;
@@ -536,20 +554,10 @@ export default function MarkdownTextRenderer({
   documentPath,
 }: MarkdownTextRendererProps) {
   const { t } = useTranslation();
-  const uiRemarkPlugins = useMemo<NonNullable<StreamdownProps["remarkPlugins"]>>(() => {
-    const blocks = findUiHtmlBlocks(children);
-    const annotateCards = () => (tree: Root) => {
-      const walk = (node: Nodes) => {
-        if (node.type === "code" && node.lang?.toLowerCase() === "ui-html") {
-          const block = blocks.find((item) => item.start === node.position?.start.offset);
-          node.data = { ...node.data, hProperties: { ...node.data?.hProperties, "data-nb-block-index": block?.index ?? -1 } };
-        }
-        if ("children" in node) node.children.forEach(walk);
-      };
-      walk(tree);
-    };
-    return [...(answerBadges ? [remarkAnswerBadges] : []), ...remarkPlugins, annotateCards];
-  }, [children, answerBadges]);
+  const uiRemarkPlugins = useMemo<NonNullable<StreamdownProps["remarkPlugins"]>>(
+    () => answerBadges ? [remarkAnswerBadges, ...remarkPlugins] : remarkPlugins,
+    [answerBadges],
+  );
   const renderedSource = useMemo(
     () => answerBadges ? hideStreamingAnswerBadgeTail(children, streaming) : children,
     [children, streaming, answerBadges],

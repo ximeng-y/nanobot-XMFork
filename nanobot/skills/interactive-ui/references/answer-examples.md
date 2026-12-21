@@ -16,19 +16,21 @@ Reading problem: the reader needs the overall trend first, then a compact view o
 
 ```ui-html
 <!-- title: Four-week response time sample -->
-<section aria-labelledby="perf-caption" style="display:grid;gap:12px">
-  <h3 id="perf-caption" style="margin:0;font-size:1rem">示例数据：近四周 P95 响应时间</h3>
-  <div class="nb-grid">
-    <div class="nb-stat"><span class="nb-stat-label">第 1 周</span><span class="nb-stat-value">420 ms</span></div>
-    <div class="nb-stat"><span class="nb-stat-label">第 2 周</span><span class="nb-stat-value">380 ms</span></div>
-    <div class="nb-stat"><span class="nb-stat-label">第 3 周</span><span class="nb-stat-value">610 ms</span></div>
-    <div class="nb-stat"><span class="nb-stat-label">第 4 周</span><span class="nb-stat-value">450 ms</span></div>
-  </div>
-  <div style="display:grid;gap:8px" aria-label="P95 响应时间对比">
-    <div><div class="nb-row" style="justify-content:space-between"><span>第 1 周</span><span class="nb-muted">420 ms</span></div><div class="nb-bar"><div class="nb-bar-fill" style="--v:69%"></div></div></div>
-    <div><div class="nb-row" style="justify-content:space-between"><span>第 2 周</span><span class="nb-muted">380 ms</span></div><div class="nb-bar"><div class="nb-bar-fill" style="--v:62%"></div></div></div>
-    <div><div class="nb-row" style="justify-content:space-between"><span>第 3 周</span><span class="nb-muted">610 ms</span></div><div class="nb-bar"><div class="nb-bar-fill" style="--v:100%"></div></div></div>
-    <div><div class="nb-row" style="justify-content:space-between"><span>第 4 周</span><span class="nb-muted">450 ms</span></div><div class="nb-bar"><div class="nb-bar-fill" style="--v:74%"></div></div></div>
+<section aria-labelledby="perf-caption">
+  <h3 id="perf-caption">示例数据：近四周 P95 响应时间</h3>
+  <div class="nb-stack">
+    <div class="nb-grid">
+      <div class="nb-stat"><span class="nb-stat-label">第 1 周</span><span class="nb-stat-value">420 ms</span></div>
+      <div class="nb-stat"><span class="nb-stat-label">第 2 周</span><span class="nb-stat-value">380 ms</span></div>
+      <div class="nb-stat"><span class="nb-stat-label">第 3 周</span><span class="nb-stat-value">610 ms</span></div>
+      <div class="nb-stat"><span class="nb-stat-label">第 4 周</span><span class="nb-stat-value">450 ms</span></div>
+    </div>
+    <div class="nb-stack" style="gap:8px" aria-label="P95 响应时间对比">
+      <div><div class="nb-row" style="justify-content:space-between"><span>第 1 周</span><span class="nb-muted">420 ms</span></div><div class="nb-bar"><div class="nb-bar-fill" style="--v:69%"></div></div></div>
+      <div><div class="nb-row" style="justify-content:space-between"><span>第 2 周</span><span class="nb-muted">380 ms</span></div><div class="nb-bar"><div class="nb-bar-fill" style="--v:62%"></div></div></div>
+      <div><div class="nb-row" style="justify-content:space-between"><span>第 3 周</span><span class="nb-muted">610 ms</span></div><div class="nb-bar"><div class="nb-bar-fill" style="--v:100%"></div></div></div>
+      <div><div class="nb-row" style="justify-content:space-between"><span>第 4 周</span><span class="nb-muted">450 ms</span></div><div class="nb-bar"><div class="nb-bar-fill" style="--v:74%"></div></div></div>
+    </div>
   </div>
 </section>
 ```
@@ -47,23 +49,20 @@ Reading problem: a multi-stage answer needs a readable sequence, detail without 
 
 ```ui-html
 <!-- title: Migration phases -->
-<div class="nb-grid" aria-label="迁移阶段">
-  <div class="nb-card">
-    <span class="nb-badge">阶段 1</span>
-    <h3 style="margin:8px 0 4px;font-size:1rem">准备运行环境</h3>
-    <p class="nb-muted" style="margin:0">复制代码、安装依赖、准备输出目录。</p>
-  </div>
-  <div class="nb-card">
-    <span class="nb-badge">阶段 2</span>
-    <h3 style="margin:8px 0 4px;font-size:1rem">切换调度入口</h3>
-    <p class="nb-muted" style="margin:0">先用手动触发验证，再交给计划任务。</p>
-  </div>
-  <div class="nb-card">
-    <span class="nb-badge nb-badge-accent">阶段 3</span>
-    <h3 style="margin:8px 0 4px;font-size:1rem">观察与收尾</h3>
-    <p class="nb-muted" style="margin:0">核对日志和产物，确认回滚窗口结束。</p>
-  </div>
-</div>
+<ol class="nb-steps" aria-label="迁移阶段">
+  <li class="nb-step">
+    <strong>准备运行环境</strong>
+    <p class="nb-muted">复制代码、安装依赖、准备输出目录。</p>
+  </li>
+  <li class="nb-step">
+    <strong>切换调度入口</strong>
+    <p class="nb-muted">先用手动触发验证，再交给计划任务。</p>
+  </li>
+  <li class="nb-step">
+    <strong>观察与收尾</strong>
+    <p class="nb-muted">核对日志和产物，确认回滚窗口结束。</p>
+  </li>
+</ol>
 ```
 
 迁移不能只把脚本文件复制过去。第一阶段要在服务器上建立独立的虚拟环境，并确认 Python 版本、系统时区、输出目录权限和中文字体等依赖与本地一致；第二阶段先手动执行一次完整任务，检查生成的文件名、编码和汇总数字，再把同一命令交给 `systemd` 定时器或其他现有调度器。
@@ -74,25 +73,21 @@ Reading problem: a multi-stage answer needs a readable sequence, detail without 
   <button class="nb-tab" type="button" aria-selected="true" aria-controls="preflight-panel" data-nb-tab="preflight-panel">上线前</button>
   <button class="nb-tab" type="button" aria-selected="false" aria-controls="rollback-panel" data-nb-tab="rollback-panel">回滚</button>
   <div class="nb-panel" id="preflight-panel" data-nb-panel="preflight-panel">
-    <div class="nb-stack">
-      <p style="margin:0"><strong style="color:var(--nb-fg)">上线前确认</strong></p>
-      <ul style="margin:0">
-        <li>手动运行产物与旧环境逐项一致。</li>
-        <li>日志包含开始时间、耗时和失败原因。</li>
-        <li>输出目录可写，磁盘余量足够。</li>
-        <li>连续两次定时触发均成功。</li>
-      </ul>
-    </div>
+    <p><strong>上线前确认</strong></p>
+    <ul>
+      <li>手动运行产物与旧环境逐项一致。</li>
+      <li>日志包含开始时间、耗时和失败原因。</li>
+      <li>输出目录可写，磁盘余量足够。</li>
+      <li>连续两次定时触发均成功。</li>
+    </ul>
   </div>
   <div class="nb-panel" id="rollback-panel" data-nb-panel="rollback-panel" hidden>
-    <div class="nb-stack">
-      <p style="margin:0"><strong style="color:var(--nb-fg)">回滚步骤</strong></p>
-      <ol style="margin:0">
-        <li>停用服务器上的定时任务。</li>
-        <li>恢复 Windows 任务计划并手动触发一次。</li>
-        <li>对照数据库中最近一次成功时间，确认没有重复写入。</li>
-      </ol>
-    </div>
+    <p><strong>回滚步骤</strong></p>
+    <ol>
+      <li>停用服务器上的定时任务。</li>
+      <li>恢复 Windows 任务计划并手动触发一次。</li>
+      <li>对照数据库中最近一次成功时间，确认没有重复写入。</li>
+    </ol>
   </div>
 </div>
 ```
@@ -113,8 +108,8 @@ Reading problem: the reader needs to understand the responsibilities and informa
 
 ```ui-html
 <!-- title: Retrieval augmented generation flow -->
-<figure style="margin:0;display:grid;gap:10px">
-  <figcaption id="rag-caption" style="color:var(--nb-fg);font-weight:600">示例流程：一次检索增强生成</figcaption>
+<figure>
+  <figcaption id="rag-caption">示例流程：一次检索增强生成</figcaption>
   <svg viewBox="0 0 720 230" role="img" aria-labelledby="rag-caption rag-title rag-desc" style="width:100%;height:auto">
     <title id="rag-title">问题经过检索、上下文组装和生成，最后得到带依据的回答</title>
     <desc id="rag-desc">五个节点依次连接，引用校验会回看检索结果。</desc>
@@ -176,20 +171,20 @@ Reading problem: the reader wants to know what changed, whether to upgrade, and 
 
 ```ui-html
 <!-- title: Example release highlights -->
-<section aria-labelledby="release-caption" style="display:grid;gap:10px">
-  <h3 id="release-caption" style="margin:0;font-size:1rem">示例数据：v2.4.0 关键变化</h3>
+<section aria-labelledby="release-caption">
+  <h3 id="release-caption">示例数据：v2.4.0 关键变化</h3>
   <div class="nb-grid">
     <div class="nb-card">
-      <span class="nb-badge nb-badge-accent">性能</span>
-      <p style="margin:8px 0 0">批量导出速度约为旧版的 1.8 倍。</p>
+      <p><span class="nb-badge nb-badge-accent">性能</span></p>
+      <p>批量导出速度约为旧版的 1.8 倍。</p>
     </div>
     <div class="nb-card">
-      <span class="nb-badge">可靠性</span>
-      <p style="margin:8px 0 0">失败任务可从上次检查点继续。</p>
+      <p><span class="nb-badge">可靠性</span></p>
+      <p>失败任务可从上次检查点继续。</p>
     </div>
     <div class="nb-card">
-      <span class="nb-badge">配置</span>
-      <p style="margin:8px 0 0">旧键名仍可读取，但会产生弃用提示。</p>
+      <p><span class="nb-badge">配置</span></p>
+      <p>旧键名仍可读取，但会产生弃用提示。</p>
     </div>
   </div>
 </section>
@@ -251,9 +246,11 @@ Reading problem: the user needs a compact activity cover that combines a local v
 
 示例请求：为一场城市夜跑活动制作信息封面。以下活动名、日期和地点均为示例数据。
 
+示例活动定于 12 月 20 日 19:30 在滨江广场开跑，全程 5 公里；先用一张紧凑封面汇总核心信息。
+
 ```ui-html
 <!-- title: Example city night run cover -->
-<figure style="margin:0;display:grid;gap:8px">
+<figure>
   <svg viewBox="0 0 720 360" role="img" aria-labelledby="night-run-title night-run-desc" style="width:100%;height:auto;border-radius:14px;display:block">
     <title id="night-run-title">示例城市夜跑活动封面</title>
     <desc id="night-run-desc">主题色渐变夜空、城市轮廓、跑步路线和活动时间地点。</desc>
@@ -285,7 +282,7 @@ Reading problem: the user needs a compact activity cover that combines a local v
     <rect x="48" y="314" width="153" height="30" rx="15" fill="var(--nb-accent)" />
     <text x="124" y="334" fill="var(--nb-accent-fg)" font-size="14" font-weight="700" text-anchor="middle">示例活动信息</text>
   </svg>
-  <figcaption class="nb-muted">封面突出活动名、时间、地点和路线意象，详细说明继续放在正常正文中。</figcaption>
+  <figcaption>封面突出活动名、时间、地点和路线意象，详细说明继续放在正常正文中。</figcaption>
 </figure>
 ```
 
@@ -309,14 +306,14 @@ Reading problem: the user has an event page and a cover image, and needs a reada
 
 ```ui-html
 <!-- title: Example linked city night run cover -->
-<figure style="margin:0;display:grid;gap:10px">
-  <a href="https://example.com/events/city-night-run" style="display:block;color:var(--nb-link)">
+<figure>
+  <a href="https://example.com/events/city-night-run" style="display:block">
     <img src="https://example.com/images/city-night-run-cover.jpg" alt="示例城市夜跑封面：滨江夜景与 5 公里跑步路线，点击查看活动页面" width="720" height="360" style="width:100%;height:auto;aspect-ratio:2 / 1;object-fit:cover;display:block;border-radius:14px">
   </a>
   <figcaption style="display:grid;gap:6px">
     <strong style="color:var(--nb-fg)">城市夜跑 · 示例活动</strong>
-    <span class="nb-muted">12 月 20 日 19:30 · 滨江广场出发 · 全程 5 公里</span>
-    <a href="https://example.com/events/city-night-run" style="color:var(--nb-link)">查看活动来源与报名说明（示例链接）</a>
+    <span>12 月 20 日 19:30 · 滨江广场出发 · 全程 5 公里</span>
+    <a href="https://example.com/events/city-night-run">查看活动来源与报名说明（示例链接）</a>
   </figcaption>
 </figure>
 ```
@@ -331,8 +328,8 @@ When two options trade off along different dimensions, a small coordinate plot c
 
 ```ui-html
 <!-- title: Option trade-offs -->
-<figure style="margin:0;display:grid;gap:10px">
-  <figcaption id="tradeoff-caption" style="color:var(--nb-fg);font-weight:600">Delivery trade-offs</figcaption>
+<figure>
+  <figcaption id="tradeoff-caption">Delivery trade-offs</figcaption>
   <svg viewBox="0 0 560 190" role="img" aria-labelledby="tradeoff-caption tradeoff-title" style="width:100%;height:auto">
     <title id="tradeoff-title">Option A favors speed, while Option B favors flexibility</title>
     <line x1="55" y1="155" x2="520" y2="155" stroke="var(--nb-border)" />
@@ -348,3 +345,78 @@ When two options trade off along different dimensions, a small coordinate plot c
 ```
 
 Choose A when delivery speed is the constraint; choose B when requirements are likely to keep changing.
+
+## Side-by-side option comparison
+
+Reading problem: the reader needs to compare two candidate plans across the same key attributes quickly, without a wide table or dense paragraphs.
+
+示例请求：对比托管云服务与本地自建两种部署方案的关键指标。以下上线周期、费用和运维描述均为示例数据。
+
+**先按运维人力决定部署方式**<!--nb-badge:info-->
+
+如果团队没有专职运维且希望尽快上线，优先选托管云服务；只有在数据必须留在内网或需要深度定制时，再考虑本地自建。
+
+```ui-html
+<!-- title: Side-by-side deployment comparison -->
+<div class="nb-split" aria-label="部署方案对比（示例数据）">
+  <div class="nb-card">
+    <h3>托管云服务 <span class="nb-badge nb-badge-accent">上手快</span></h3>
+    <div class="nb-kv">
+      <div class="nb-kv-row"><span class="nb-kv-key">首期上线</span><span class="nb-kv-val">约 1 天</span></div>
+      <div class="nb-kv-row"><span class="nb-kv-key">示例月费</span><span class="nb-kv-val">¥680 起</span></div>
+      <div class="nb-kv-row"><span class="nb-kv-key">运维负担</span><span class="nb-kv-val">低（自动备份与升级）</span></div>
+      <div class="nb-kv-row"><span class="nb-kv-key">数据位置</span><span class="nb-kv-val">云厂商托管区域</span></div>
+    </div>
+  </div>
+  <div class="nb-card">
+    <h3>本地自建 <span class="nb-badge">可控性强</span></h3>
+    <div class="nb-kv">
+      <div class="nb-kv-row"><span class="nb-kv-key">首期上线</span><span class="nb-kv-val">约 1–2 周</span></div>
+      <div class="nb-kv-row"><span class="nb-kv-key">示例月费</span><span class="nb-kv-val">硬件折旧 + 运维工时</span></div>
+      <div class="nb-kv-row"><span class="nb-kv-key">运维负担</span><span class="nb-kv-val">中高（自行监控与容灾）</span></div>
+      <div class="nb-kv-row"><span class="nb-kv-key">数据位置</span><span class="nb-kv-val">完全留在内网</span></div>
+    </div>
+  </div>
+</div>
+```
+
+前期验证阶段用托管云能更快跑通业务，待合规边界和持续调用量明确后，再评估是否把核心组件迁回内网。
+
+## Revision diff and script-free checklist filtering
+
+Reading problem: the reader wants to review wording changes at a glance and filter a short checklist by category locally without writing any custom script.
+
+示例请求：润色一条发布说明，并把上线前检查项整理成可按类别筛选的清单。以下文案与检查项均为示例数据。
+
+润色后的版本去掉了含糊表述，明确了维护窗口与影响范围；下方清单使用宿主内置筛选属性，点击类别标签即可本地过滤并自动保留当前选中态。
+
+```ui-html
+<!-- title: Revision diff and filterable checklist -->
+<div class="nb-stack">
+  <div class="nb-diff" aria-label="示例文案修订对比">
+    <p><strong>发布说明修订（示例）</strong></p>
+    <p>系统将于今晚进行升级，<del class="nb-diff-del">期间可能会有点不稳定</del><ins class="nb-diff-add">23:00–23:15 导出接口将暂停约 15 分钟</ins>，其余查询功能不受影响。</p>
+  </div>
+  <div class="nb-stack" data-nb-filter-group="release-check" aria-label="可筛选检查项（示例）">
+    <div class="nb-row" role="group" aria-label="按类别筛选">
+      <button class="nb-chip" type="button" data-nb-filter="all" aria-pressed="true">全部</button>
+      <button class="nb-chip" type="button" data-nb-filter="config" aria-pressed="false">配置</button>
+      <button class="nb-chip" type="button" data-nb-filter="verify" aria-pressed="false">验证</button>
+    </div>
+    <div class="nb-card" data-nb-filter-item="config">
+      <p><span class="nb-badge">配置</span></p>
+      <p>备份当前环境变量与旧版配置文件。</p>
+    </div>
+    <div class="nb-card" data-nb-filter-item="verify">
+      <p><span class="nb-badge nb-badge-accent">验证</span></p>
+      <p>维护窗口结束后执行一次导出冒烟测试。</p>
+    </div>
+    <div class="nb-card" data-nb-filter-item="config verify">
+      <p><span class="nb-badge">配置 · 验证</span></p>
+      <p>确认告警通知群已收到维护开始与恢复消息。</p>
+    </div>
+  </div>
+</div>
+```
+
+修订对比把“受影响的功能”和“持续时长”说清楚，便于值班和业务方同步预期；同时涉及多类别的检查项可以在 `data-nb-filter-item` 中以空格分隔多个标签，无需手写筛选脚本。

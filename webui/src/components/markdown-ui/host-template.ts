@@ -516,7 +516,12 @@ export function buildInteractiveHtmlDocument(params: {
   theme(${scriptJson(palette)}, ${dark});
   window.addEventListener("message", event => {
     const data = event.data;
-    if (event.source === parent && data && data.channel === channel && data.instanceId === instanceId && data.type === "host:theme") theme(data.palette, data.dark);
+    if (event.source !== parent || !data || data.channel !== channel || data.instanceId !== instanceId) return;
+    if (data.type === "host:theme") theme(data.palette, data.dark);
+    else if (data.type === "host:flushState" && typeof data.flushId === "string") {
+      if (saveTimer) saveControlsNow();
+      post("ui:stateFlushed", { flushId: data.flushId });
+    }
   });
   const failedImages = new WeakMap();
   const failImage = image => {

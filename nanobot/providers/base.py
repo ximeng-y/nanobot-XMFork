@@ -44,10 +44,15 @@ if TYPE_CHECKING:
     from nanobot.llm_usage.models import LLMCallRecord
 
 STREAM_IDLE_TIMEOUT_ENV = "NANOBOT_STREAM_IDLE_TIMEOUT_S"
-DEFAULT_STREAM_IDLE_TIMEOUT_S = 90.0
+DEFAULT_STREAM_IDLE_TIMEOUT_S = 360.0
 MAX_STREAM_IDLE_TIMEOUT_S = 3600.0
+STREAM_CONNECT_TIMEOUT_S = 15.0
+DEFAULT_STREAM_WRITE_TIMEOUT_S = 90.0
+DEFAULT_STREAM_POOL_TIMEOUT_S = 90.0
 RETRY_AFTER_BUFFER = 1
 CONTEXT_SAFETY_BUFFER = 1024
+
+StreamRequestTimeout = tuple[float, float, float | None, float | None]
 
 RetryEventCallback = Callable[[str], Awaitable[None]]
 LLMCallObserver = Callable[["LLMCallRecord"], None]
@@ -77,6 +82,16 @@ def resolve_stream_idle_timeout_s(
         logger.warning("Clamping {}={!r} to {}", STREAM_IDLE_TIMEOUT_ENV, raw, maximum)
         return maximum
     return value
+
+
+def build_stream_request_timeout(
+    idle_timeout_s: float,
+    *,
+    write_timeout_s: float | None = DEFAULT_STREAM_WRITE_TIMEOUT_S,
+    pool_timeout_s: float | None = DEFAULT_STREAM_POOL_TIMEOUT_S,
+) -> StreamRequestTimeout:
+    """Build a (connect, read, write, pool) timeout tuple for streaming requests."""
+    return (STREAM_CONNECT_TIMEOUT_S, idle_timeout_s, write_timeout_s, pool_timeout_s)
 
 
 @dataclass

@@ -25,6 +25,7 @@ from nanobot.providers.base import (
     LLMProvider,
     LLMResponse,
     ToolCallRequest,
+    build_stream_request_timeout,
     resolve_stream_idle_timeout_s,
     tool_arguments_object_for_replay,
 )
@@ -725,6 +726,11 @@ class GeminiProvider(LLMProvider):
             )
         idle_timeout_s = resolve_stream_idle_timeout_s()
         client = await self._ensure_client()
+        stream_timeout = build_stream_request_timeout(
+            idle_timeout_s,
+            write_timeout_s=client.timeout.write,
+            pool_timeout_s=client.timeout.pool,
+        )
         parts: list[dict[str, Any]] = []
         texts: list[str] = []
         thoughts: list[str] = []
@@ -737,6 +743,7 @@ class GeminiProvider(LLMProvider):
                 self._request_url(model_name, "streamGenerateContent"),
                 json=body,
                 headers=self._default_headers,
+                timeout=stream_timeout,
             ) as response:
                 if response.status_code >= 400:
                     raw = (await response.aread()).decode("utf-8", "replace")

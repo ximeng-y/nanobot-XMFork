@@ -27,6 +27,7 @@ from nanobot.providers.base import (
     ProviderCallContext,
     ProviderConversationState,
     ToolCallRequest,
+    build_stream_request_timeout,
     parse_tool_arguments,
     resolve_stream_idle_timeout_s,
     tool_arguments_json_for_replay,
@@ -1677,7 +1678,7 @@ class OpenAICompatProvider(LLMProvider):
                 # can surface live file-edit progress.
                 kwargs.setdefault("extra_body", {})["tool_stream"] = True
             kwargs["stream"] = True
-            kwargs["timeout"] = idle_timeout_s
+            kwargs["timeout"] = build_stream_request_timeout(idle_timeout_s)
             kwargs["stream_options"] = {"include_usage": True}
             chat_stream = cast(
                 Any,

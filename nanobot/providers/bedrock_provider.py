@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, cast
 
 from nanobot.providers.base import (
+    STREAM_CONNECT_TIMEOUT_S,
     LLMProvider,
     LLMResponse,
     LLMUsage,
@@ -90,7 +91,7 @@ class BedrockProvider(LLMProvider):
         idle_timeout_s = resolve_stream_idle_timeout_s()
         client_kwargs: dict[str, Any] = {
             "config": Config(
-                connect_timeout=idle_timeout_s, read_timeout=idle_timeout_s,
+                connect_timeout=STREAM_CONNECT_TIMEOUT_S, read_timeout=idle_timeout_s,
                 retries={"total_max_attempts": 1},
             ),
         }

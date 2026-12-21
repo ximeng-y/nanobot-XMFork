@@ -17,6 +17,7 @@ from nanobot.providers.base import (
     LLMResponse,
     LLMUsage,
     ToolCallRequest,
+    build_stream_request_timeout,
     resolve_stream_idle_timeout_s,
     tool_arguments_object_for_replay,
 )
@@ -782,7 +783,7 @@ class AnthropicProvider(LLMProvider):
             reasoning_effort, tool_choice,
         )
         idle_timeout_s = resolve_stream_idle_timeout_s()
-        kwargs["timeout"] = idle_timeout_s
+        kwargs["timeout"] = build_stream_request_timeout(idle_timeout_s)
         try:
             async with self._client.messages.stream(**kwargs) as stream:
                 # Idle timeout must track *any* SSE chunk (thinking_delta,

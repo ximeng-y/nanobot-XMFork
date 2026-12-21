@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -357,3 +359,57 @@ async def test_chat_error_maps_retry_metadata() -> None:
     assert result.error_should_retry is True
     assert result.error_code == "throttlingexception"
     assert result.retry_after == 3
+
+
+def test_make_client_uses_fixed_connect_timeout_and_idle_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_configs: list[dict[str, Any]] = []
+    captured_clients: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            captured_configs.append(kwargs)
+
+    class FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def client(self, service_name: str, **kwargs: Any) -> FakeClient:
+            captured_clients.append((service_name, kwargs))
+            return FakeClient()
+
+    fake_boto3 = ModuleType("boto3")
+    fake_boto3.Session = FakeSession  # type: ignore[attr-defined]
+    fake_botocore = ModuleType("botocore")
+    fake_botocore_config = ModuleType("botocore.config")
+    fake_botocore_config.Config = FakeConfig  # type: ignore[attr-defined]
+    fake_botocore.config = fake_botocore_config  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+    monkeypatch.setitem(sys.modules, "botocore", fake_botocore)
+    monkeypatch.setitem(sys.modules, "botocore.config", fake_botocore_config)
+
+    monkeypatch.delenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", raising=False)
+    BedrockProvider(region="us-east-1")
+
+    monkeypatch.setenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", "240")
+    BedrockProvider(region="us-west-2")
+
+    assert captured_configs == [
+        {
+            "connect_timeout": 15.0,
+            "read_timeout": 360.0,
+            "retries": {"total_max_attempts": 1},
+        },
+        {
+            "connect_timeout": 15.0,
+            "read_timeout": 240.0,
+            "retries": {"total_max_attempts": 1},
+        },
+    ]
+    assert captured_clients[0][0] == "bedrock-runtime"
+    assert captured_clients[0][1]["region_name"] == "us-east-1"
+    assert captured_clients[1][0] == "bedrock-runtime"
+    assert captured_clients[1][1]["region_name"] == "us-west-2"

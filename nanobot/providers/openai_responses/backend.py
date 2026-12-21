@@ -14,6 +14,7 @@ from loguru import logger
 from nanobot.providers.base import (
     LLMResponse,
     ProviderConversationState,
+    build_stream_request_timeout,
     resolve_stream_idle_timeout_s,
 )
 from nanobot.providers.images import prepare_inline_images
@@ -255,7 +256,8 @@ class ResponsesBackend:
         on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_response_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> LLMResponse:
-        options: dict[str, Any] = {"timeout": resolve_stream_idle_timeout_s()}
+        idle_timeout_s = resolve_stream_idle_timeout_s()
+        options: dict[str, Any] = {"timeout": build_stream_request_timeout(idle_timeout_s)}
         body = await prepare_inline_images(body)
         if verify is not None:
             options["verify"] = verify
@@ -289,7 +291,7 @@ class ResponsesBackend:
             options["extra_headers"] = extra_headers
         idle_timeout = resolve_stream_idle_timeout_s()
         if body.get("stream"):
-            options["timeout"] = idle_timeout
+            options["timeout"] = build_stream_request_timeout(idle_timeout)
         # Older supported SDKs accept server compaction through extra_body.
         sdk_body = dict(body)
         if "context_management" in sdk_body:

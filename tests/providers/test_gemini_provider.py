@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 
+from nanobot.providers import gemini_provider as gemini_provider_module
 from nanobot.providers.base import LLMResponse
 from nanobot.providers.gemini_provider import GeminiProvider, normalize_base_url
 from nanobot.providers.registry import create_dynamic_spec
@@ -469,3 +470,113 @@ async def test_http_error_surfaces_structured_summary() -> None:
     assert response.error_status_code == 400
     assert response.error_type == "INVALID_ARGUMENT"
     assert "bad signature" in (response.content or "")
+
+
+@pytest.mark.asyncio
+async def test_stream_overrides_connect_and_read_timeout_while_keeping_client_write_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NANOBOT_GEMINI_TIMEOUT_S", "45")
+    monkeypatch.setenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", "240")
+    provider = _provider()
+    original_client = httpx.AsyncClient
+    seen: dict[str, object] = {}
+    body = (
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},"
+        b"\"finishReason\":\"STOP\"}]}\n\n"
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["timeout"] = request.extensions.get("timeout")
+        return httpx.Response(200, content=body)
+
+    def client_factory(**kwargs: object) -> httpx.AsyncClient:
+        return original_client(transport=httpx.MockTransport(handler), **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gemini_provider_module.httpx, "AsyncClient", client_factory)
+
+    try:
+        response = await provider.chat_stream(
+            [{"role": "user", "content": "hi"}], model="gemini-3-pro",
+        )
+    finally:
+        await provider.aclose()
+
+    assert response.content == "ok"
+    assert response.finish_reason == "stop"
+    assert seen["timeout"] == {
+        "connect": 15.0,
+        "read": 240.0,
+        "write": 45.0,
+        "pool": 45.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_stream_uses_default_idle_timeout_and_non_stream_keeps_gemini_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("NANOBOT_GEMINI_TIMEOUT_S", raising=False)
+    original_client = httpx.AsyncClient
+    seen_timeouts: list[object] = []
+    stream_body = (
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"stream-ok\"}]},"
+        b"\"finishReason\":\"STOP\"}]}\n\n"
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(request.extensions.get("timeout"))
+        if "alt=sse" in str(request.url):
+            return httpx.Response(200, content=stream_body)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "chat-ok"}]},
+                        "finishReason": "STOP",
+                    },
+                ],
+            },
+        )
+
+    def client_factory(**kwargs: object) -> httpx.AsyncClient:
+        return original_client(transport=httpx.MockTransport(handler), **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gemini_provider_module.httpx, "AsyncClient", client_factory)
+
+    default_provider = _provider()
+    try:
+        stream_response = await default_provider.chat_stream(
+            [{"role": "user", "content": "hi"}], model="gemini-3-pro",
+        )
+        chat_response = await default_provider.chat(
+            [{"role": "user", "content": "hi"}], model="gemini-3-pro",
+        )
+    finally:
+        await default_provider.aclose()
+
+    assert stream_response.content == "stream-ok"
+    assert chat_response.content == "chat-ok"
+    assert seen_timeouts == [
+        {"connect": 15.0, "read": 360.0, "write": 120.0, "pool": 120.0},
+        {"connect": 120.0, "read": 120.0, "write": 120.0, "pool": 120.0},
+    ]
+
+    monkeypatch.setenv("NANOBOT_GEMINI_TIMEOUT_S", "45")
+    custom_provider = _provider()
+    seen_timeouts.clear()
+    try:
+        custom_chat = await custom_provider.chat(
+            [{"role": "user", "content": "hi"}], model="gemini-3-pro",
+        )
+    finally:
+        await custom_provider.aclose()
+
+    assert custom_chat.content == "chat-ok"
+    assert seen_timeouts == [
+        {"connect": 45.0, "read": 45.0, "write": 45.0, "pool": 45.0},
+    ]

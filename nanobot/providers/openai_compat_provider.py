@@ -18,6 +18,7 @@ from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import urlparse
 
+import httpx
 from loguru import logger
 
 from nanobot.providers.base import (
@@ -27,6 +28,7 @@ from nanobot.providers.base import (
     ProviderCallContext,
     ProviderConversationState,
     ToolCallRequest,
+    build_stream_request_timeout,
     parse_tool_arguments,
     resolve_stream_idle_timeout_s,
     tool_arguments_json_for_replay,
@@ -493,8 +495,6 @@ class OpenAICompatProvider(LLMProvider):
         self._responses_tripped_at: dict[str, float] = {}
 
     def _build_client(self) -> None:
-        import httpx
-
         timeout_s = _openai_compat_timeout_s()
         http_client: httpx.AsyncClient | None = None
         if self._proxy:
@@ -1677,7 +1677,7 @@ class OpenAICompatProvider(LLMProvider):
                 # can surface live file-edit progress.
                 kwargs.setdefault("extra_body", {})["tool_stream"] = True
             kwargs["stream"] = True
-            kwargs["timeout"] = idle_timeout_s
+            kwargs["timeout"] = httpx.Timeout(build_stream_request_timeout(idle_timeout_s))
             kwargs["stream_options"] = {"include_usage": True}
             chat_stream = cast(
                 Any,

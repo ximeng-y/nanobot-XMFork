@@ -403,6 +403,7 @@ async def test_codex_diagnostics_distinguish_compaction_from_following_request(
 
 @pytest.mark.asyncio
 async def test_codex_request_non_200_populates_http_metadata(monkeypatch) -> None:
+    monkeypatch.delenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", raising=False)
     original_client = httpx.AsyncClient
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -415,11 +416,13 @@ async def test_codex_request_non_200_populates_http_metadata(monkeypatch) -> Non
 
     def fake_client(
         *,
-        timeout: int,
+        timeout: Any,
         verify: bool,
         **_kwargs: object,
     ) -> httpx.AsyncClient:
-        assert timeout == 90
+        parsed_timeout = httpx.Timeout(timeout)
+        assert parsed_timeout.connect == 15.0
+        assert parsed_timeout.read == 360.0
         assert verify is True
         return original_client(transport=httpx.MockTransport(handler), timeout=timeout)
 
@@ -487,7 +490,7 @@ async def test_codex_request_marks_rejected_compaction_without_retaining_raw_bod
 async def test_codex_request_honors_stream_idle_timeout_env(monkeypatch) -> None:
     monkeypatch.setenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", "5")
     original_client = httpx.AsyncClient
-    seen: dict[str, int] = {}
+    seen: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -497,7 +500,7 @@ async def test_codex_request_honors_stream_idle_timeout_env(monkeypatch) -> None
 
     def fake_client(
         *,
-        timeout: int,
+        timeout: Any,
         verify: bool,
         **_kwargs: object,
     ) -> httpx.AsyncClient:
@@ -508,7 +511,9 @@ async def test_codex_request_honors_stream_idle_timeout_env(monkeypatch) -> None
 
     await _request_codex("https://codex.example/responses", {}, {"input": []}, verify=True)
 
-    assert seen["timeout"] == 5
+    parsed_timeout = httpx.Timeout(seen["timeout"])
+    assert parsed_timeout.connect == 15.0
+    assert parsed_timeout.read == 5.0
 
 
 @pytest.mark.asyncio

@@ -128,7 +128,8 @@ async def test_openai_compat_stream_ignores_invalid_idle_timeout_env(monkeypatch
 
     assert result.content == "ok"
     stream.close.assert_awaited_once()
-    timeout = httpx.Timeout(create_mock.await_args.kwargs["timeout"])
+    timeout = create_mock.await_args.kwargs["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
     assert timeout.connect == 15.0
     assert timeout.read == 360.0
     assert timeout.write == 90.0
@@ -145,7 +146,8 @@ async def test_anthropic_stream_ignores_invalid_idle_timeout_env(monkeypatch) ->
     result = await provider.chat_stream(messages=[{"role": "user", "content": "hi"}])
 
     assert result.content == "ok"
-    timeout = httpx.Timeout(provider._client.messages.stream.call_args.kwargs["timeout"])
+    timeout = provider._client.messages.stream.call_args.kwargs["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
     assert timeout.connect == 15.0
     assert timeout.read == 360.0
     assert timeout.write == 90.0
@@ -177,7 +179,8 @@ async def test_responses_sdk_request_splits_stream_timeout_and_preserves_non_str
 
     assert stream_result.content == "ok"
     assert stream_result.finish_reason == "stop"
-    stream_timeout = httpx.Timeout(stream_create.await_args.kwargs["timeout"])
+    stream_timeout = stream_create.await_args.kwargs["timeout"]
+    assert isinstance(stream_timeout, httpx.Timeout)
     assert stream_timeout.connect == 15.0
     assert stream_timeout.read == 240.0
     assert stream_timeout.write == 90.0

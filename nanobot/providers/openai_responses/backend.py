@@ -291,7 +291,7 @@ class ResponsesBackend:
             options["extra_headers"] = extra_headers
         idle_timeout = resolve_stream_idle_timeout_s()
         if body.get("stream"):
-            options["timeout"] = build_stream_request_timeout(idle_timeout)
+            options["timeout"] = httpx.Timeout(build_stream_request_timeout(idle_timeout))
         # Older supported SDKs accept server compaction through extra_body.
         sdk_body = dict(body)
         if "context_management" in sdk_body:
